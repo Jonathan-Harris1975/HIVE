@@ -8,14 +8,14 @@ import sys
 # A step name is evidence of the operation that failed, not proof of root cause.
 # The repair agent must reproduce the defect before modifying code.
 ACTIONABLE_CHECK = re.compile(
-    r"\b(test|pytest|vitest|jest|unit|integration|type(?:check)?|mypy|pyright|"
+    r"\b(tests?|pytest|vitest|jest|unit|integration|type(?:check)?|mypy|pyright|"
     r"build|compile|import|module|lint|format|prettier|eslint|ruff|schema|migration|"
     r"lock(?:file)?|dependency|dependencies|audit|vulnerab\w*|codeql|trivy|gitleaks|"
     r"security|actionlint|zizmor|container image|toolchain)\b", re.I)
 # These operations are handled by the existing operational/autofix lanes.
 PLUMBING = re.compile(
     r"\b(autofix|checkout|cache|artifact|runner|wait|attestation|scorecard)\b|"
-    r"\b(?:set up|setup|upload|download|install)\b", re.I)
+    r"\b(?:set[\s-]+up|setup|upload|download|install)\b", re.I)
 EXTERNAL = re.compile(
     r"\b(account|billing|quota|rate.limit|credential|permissions?|token|"
     r"authentication|authorization)\b|"
@@ -23,19 +23,24 @@ EXTERNAL = re.compile(
     re.I)
 # Provider operations alone do not imply a code defect. Named tests, builds and
 # integration checks can be repaired even when their job refers to a provider.
-PROVIDER = re.compile(r"\b(deploy|deployment|koyeb|cloudflare|pages|worker)\b", re.I)
+PROVIDER = re.compile(r"\b(deploy|deployment|koyeb|cloudflare|pages)\b", re.I)
 DETERMINISTIC = re.compile(
-    r"\b(test|pytest|vitest|jest|unit|integration|build|compile|type(?:check)?|"
+    r"\b(tests?|pytest|vitest|jest|unit|integration|build|compile|type(?:check)?|"
     r"mypy|pyright|lint|eslint|ruff|toolchain|schema|lock(?:file)?|actionlint)\b", re.I)
 
 
 def is_repairable(step: str) -> bool:
     if EXTERNAL.search(step) or PLUMBING.search(step):
         return False
-    if PROVIDER.search(step) and (
-        not DETERMINISTIC.search(step) or re.search(r"\b(?:smoke|live|readiness|health)\b", step, re.I)
-    ):
-        return False
+    if PROVIDER.search(step):
+        # Live deploy probes belong to operations. Local provider smoke/unit
+        # tests are repairable unless explicitly identified as live deployment.
+        if not DETERMINISTIC.search(step):
+            return False
+        if re.search(r"\b(?:live|readiness)\b", step, re.I):
+            return False
+        if re.search(r"\b(?:deploy|deployment)\b", step, re.I) and re.search(r"\b(?:smoke|health)\b", step, re.I):
+            return False
     return bool(ACTIONABLE_CHECK.search(step))
 
 
