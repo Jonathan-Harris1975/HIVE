@@ -817,10 +817,13 @@ class DeterministicFailureRoutingTests(unittest.TestCase):
         from kilo_failure_classifier import repairable_failed_steps
         code = ["Run ruff lint", "Run eslint lint", "Verify pinned Node/npm toolchain",
                 "Run pytest", "Build Cloudflare worker bundle", "Run CodeQL security analysis",
-                "Run actionlint", "Validate Renovate dependency config"]
+                "Run actionlint", "Validate Renovate dependency config",
+                "Run Cloudflare worker smoke tests", "Run background worker tests",
+                "Run Cloudflare health check tests"]
         operations = ["Set up Python", "Install dependencies", "Upload test artifact",
                       "Runner lost communication", "Check account quota", "Mint deployment token",
-                      "autofix", "Wait for deployment", "External service unavailable"]
+                      "autofix", "Wait for deployment", "External service unavailable",
+                      "Set-up Python", "Run deployment smoke test", "Run Cloudflare live tests"]
         self.assertEqual(repairable_failed_steps(code + operations), code)
 
     def test_job_context_does_not_suppress_or_create_repair(self):
