@@ -240,7 +240,8 @@ def verified_routine_dependency_update(pr, paths, get, repo, default_branch):
     # Compare complete Git trees, not just a potentially truncated patch.
     delta = {p for p in old.keys() | new.keys()
              if (old.get(p, {}).get("type") != "tree" or new.get(p, {}).get("type") != "tree")
-             and old.get(p) != new.get(p)}
+             and (old.get(p, {}).get("sha"), old.get(p, {}).get("mode"), old.get(p, {}).get("type"))
+             != (new.get(p, {}).get("sha"), new.get(p, {}).get("mode"), new.get(p, {}).get("type"))}
     if delta != files:
         return False
     def read(path, source):
