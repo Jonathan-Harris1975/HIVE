@@ -191,6 +191,20 @@ def requirements_update(before, after):
     return True
 
 
+def lock_consistent_with_input(input_pins, lock_pins):
+    """A generated lock must pin every declared direct dependency to the same version.
+
+    ``requirements_update`` only proves each file changed by an acceptable same-major
+    bump on its own; it never proves the regenerated lock still reflects the declared
+    input. Without this check an input bump of one package could be paired with an
+    unrelated lock bump of another, admitting a lock that no longer demonstrates its
+    input. Extras are compared by name only because the compiled lock is generated
+    with ``--strip-extras``.
+    """
+    return all(name in lock_pins and lock_pins[name][1] == version
+               for name, (_, version, _) in input_pins.items())
+
+
 def tree(get, repo, sha):
     root = get(f"/repos/{repo}/git/commits/{sha}")["tree"]["sha"]
     result = get(f"/repos/{repo}/git/trees/{root}?recursive=1")
@@ -251,6 +265,13 @@ def verified_routine_dependency_update(pr, paths, get, repo, default_branch):
             return False
         if not all(requirements_update(read(p, old), read(p, new)) for p in files):
             return False
+        # The resulting lock must stay consistent with its declared input at the
+        # head tree; otherwise the pair is not a matched set and the lock no
+        # longer demonstrates the input it was generated from.
+        for p, lock in pairs.items():
+            if p in files or lock in files:
+                if not lock_consistent_with_input(requirements(read(p, new))[0], requirements(read(lock, new))[0]):
+                    return False
     else:
         a, z = (load_json(read("package.json", source)) for source in (old, new))
         if not manifest_update(a, z):

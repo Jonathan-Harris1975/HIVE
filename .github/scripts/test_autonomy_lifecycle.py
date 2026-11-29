@@ -1039,6 +1039,45 @@ class RoutineDependencyAdmissionTests(unittest.TestCase):
         evidence[f"{prefix}/pulls/1"]["labels"].append({"name": "autonomy:human-hold"})
         self.assertFalse(verified_routine_dependency_update(pr, paths, evidence.__getitem__, repo, "main"))
 
+    def test_python_lock_must_match_declared_input(self):
+        import base64
+        from routine_dependency_admission import verified_routine_dependency_update
+        repo, b, h = "owner/HIVE", "a" * 40, "b" * 40
+        pr = {"number": 1, "state": "open", "user": {"login": "renovate[bot]"},
+              "labels": [{"name": "dependency:auto-eligible"}],
+              "head": {"sha": h, "ref": "renovate/example", "repo": {"full_name": repo}},
+              "base": {"sha": b, "ref": "main"}}
+        paths = ["requirements.in", "requirements.txt"]
+        prefix = f"/repos/{repo}"
+        def fixture(old_in, new_in, old_lock, new_lock):
+            result = {f"{prefix}/compare/{b}...{h}": {
+                "merge_base_commit": {"sha": b}, "files": [{"filename": p, "status": "modified"} for p in paths]},
+                f"{prefix}/pulls/1": copy.deepcopy(pr), f"{prefix}/commits/main": {"sha": b}}
+            for sha, label, in_text, lock_text in ((b, "old", old_in, old_lock), (h, "new", new_in, new_lock)):
+                root = label + "-root"
+                result[f"{prefix}/git/commits/{sha}"] = {"tree": {"sha": root}}
+                entries = []
+                for i, (p, text) in enumerate(zip(paths, (in_text, lock_text))):
+                    blob = f"{label}-{i}"
+                    value = text.encode()
+                    entries.append({"path": p, "sha": blob, "type": "blob", "mode": "100644"})
+                    result[f"{prefix}/git/blobs/{blob}"] = {"encoding": "base64", "size": len(value),
+                                                           "content": base64.b64encode(value).decode()}
+                result[f"{prefix}/git/trees/{root}?recursive=1"] = {"tree": entries}
+            return result
+        # Consistent: the input and the regenerated lock bump the same package together.
+        consistent = fixture("example==1.2.3\n", "example==1.3.0\n",
+                             "example==1.2.3\n", "example==1.3.0\n")
+        self.assertTrue(verified_routine_dependency_update(pr, paths, consistent.__getitem__, repo, "main"))
+        # Inconsistent: the input bumps example while the lock bumps an unrelated package.
+        mismatched = fixture("example==1.2.3\n", "example==1.3.0\n",
+                             "example==1.2.3\nother==2.0.0\n", "example==1.2.3\nother==2.1.0\n")
+        self.assertFalse(verified_routine_dependency_update(pr, paths, mismatched.__getitem__, repo, "main"))
+        # Inconsistent: the input bumps example but the lock is not regenerated.
+        stale = fixture("example==1.2.3\n", "example==1.3.0\n",
+                        "example==1.2.3\n", "example==1.2.3\n")
+        self.assertFalse(verified_routine_dependency_update(pr, paths, stale.__getitem__, repo, "main"))
+
 
 if __name__ == "__main__":
     unittest.main()
