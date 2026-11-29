@@ -944,6 +944,102 @@ class RoutineActionEvidenceTests(unittest.TestCase):
                     self.assertFalse(verified_routine_action_update(pr, [path], evidence.__getitem__, repo, "main"))
 
 
+class RoutineDependencyAdmissionTests(unittest.TestCase):
+    def test_manifest_version_only_boundary(self):
+        from routine_dependency_admission import manifest_update
+        old = {"dependencies": {"example": "^1.2.3"}, "engines": {"node": "24.21.0"},
+               "scripts": {"test": "node --test"}}
+        new = copy.deepcopy(old)
+        new["dependencies"]["example"] = "^1.3.0"
+        new["engines"]["node"] = "24.22.3"
+        self.assertTrue(manifest_update(old, new))
+        for k, value in (
+            ("dependencies", {"example": "^2.0.0"}),
+            ("dependencies", {"example": "https://example.com/package.tgz"}),
+            ("dependencies", {"example": "^1.3.0", "new": "1.0.0"}),
+            ("scripts", {"test": "true"}),
+            ("engines", {"node": "25.0.0"}),
+        ):
+            altered = copy.deepcopy(new)
+            altered[k] = value
+            self.assertFalse(manifest_update(old, altered))
+
+    def test_python_pin_and_hash_boundaries(self):
+        from routine_dependency_admission import requirements_update
+        a, b = "a" * 64, "b" * 64
+        old = f"example==1.2.3 \\\n    --hash=sha256:{a}\n"
+        new = f"example==1.3.0 \\\n    --hash=sha256:{b}\n"
+        self.assertTrue(requirements_update(old, new))
+        self.assertFalse(requirements_update(old, new.replace("1.3.0", "2.0.0")))
+        self.assertFalse(requirements_update(old, new.replace("1.3.0", "1.2.3")))
+        self.assertFalse(requirements_update(old, "example==1.3.0\n"))
+        self.assertFalse(requirements_update("litellm==1.103.2\n", "litellm==1.104.0\n"))
+        self.assertFalse(requirements_update(old, new + "extra==1.0.0\n"))
+        with self.assertRaises(ValueError):
+            requirements_update(old, new + "--index-url https://example.com\n")
+
+    def test_npm_lock_registry_and_lifecycle_boundaries(self):
+        import base64
+        from routine_dependency_admission import npm_lock_update
+        def entry(v, byte):
+            return {"version": v, "resolved": f"https://registry.npmjs.org/example/-/example-{v}.tgz",
+                    "integrity": "sha512-" + base64.b64encode(bytes([byte]) * 64).decode()}
+        old = {"lockfileVersion": 3, "packages": {"": {"dependencies": {"example": "^1.2.3"}},
+                                                "node_modules/example": entry("1.2.3", 1)}}
+        new = copy.deepcopy(old)
+        new["packages"][""]["dependencies"]["example"] = "^1.3.0"
+        new["packages"]["node_modules/example"] = entry("1.3.0", 2)
+        manifest = {"dependencies": {"example": "^1.3.0"}}
+        self.assertTrue(npm_lock_update(old, new, manifest))
+        for field, val in (("resolved", "https://example.com/package.tgz"), ("hasInstallScript", True),
+                           ("integrity", old["packages"]["node_modules/example"]["integrity"]),
+                           ("bin", {"example": "malicious.js"})):
+            altered = copy.deepcopy(new)
+            altered["packages"]["node_modules/example"][field] = val
+            self.assertFalse(npm_lock_update(old, altered, manifest))
+        altered = copy.deepcopy(new)
+        altered["packages"]["node_modules/new"] = entry("1.0.0", 3)
+        self.assertFalse(npm_lock_update(old, altered, manifest))
+
+    def test_exact_head_and_complete_tree_required(self):
+        import base64
+        from routine_dependency_admission import verified_routine_dependency_update
+        repo, b, h = "owner/HIVE", "a" * 40, "b" * 40
+        pr = {"number": 1, "state": "open", "user": {"login": "renovate[bot]"},
+              "labels": [{"name": "dependency:auto-eligible"}],
+              "head": {"sha": h, "ref": "renovate/example", "repo": {"full_name": repo}},
+              "base": {"sha": b, "ref": "main"}}
+        paths = ["requirements.in", "requirements.txt"]
+        prefix = f"/repos/{repo}"
+        def fixture():
+            result = {f"{prefix}/compare/{b}...{h}": {
+                "merge_base_commit": {"sha": b}, "files": [{"filename": p, "status": "modified"} for p in paths]},
+                f"{prefix}/pulls/1": copy.deepcopy(pr), f"{prefix}/commits/main": {"sha": b}}
+            for sha, label, version in ((b, "old", "1.2.3"), (h, "new", "1.3.0")):
+                root = label + "-root"
+                result[f"{prefix}/git/commits/{sha}"] = {"tree": {"sha": root}}
+                entries = []
+                for i, p in enumerate(paths):
+                    blob = f"{label}-{i}"
+                    value = f"example=={version}\n".encode()
+                    entries.append({"path": p, "sha": blob, "type": "blob", "mode": "100644"})
+                    result[f"{prefix}/git/blobs/{blob}"] = {"encoding": "base64", "size": len(value),
+                                                           "content": base64.b64encode(value).decode()}
+                result[f"{prefix}/git/trees/{root}?recursive=1"] = {"tree": entries}
+            return result
+        evidence = fixture()
+        self.assertTrue(verified_routine_dependency_update(pr, paths, evidence.__getitem__, repo, "main"))
+        evidence[f"{prefix}/commits/main"]["sha"] = "c" * 40
+        self.assertFalse(verified_routine_dependency_update(pr, paths, evidence.__getitem__, repo, "main"))
+        evidence = fixture()
+        evidence[f"{prefix}/git/trees/new-root?recursive=1"]["tree"].append(
+            {"path": "scripts/unsafe.py", "sha": "x", "mode": "100644", "type": "blob"})
+        self.assertFalse(verified_routine_dependency_update(pr, paths, evidence.__getitem__, repo, "main"))
+        evidence = fixture()
+        evidence[f"{prefix}/pulls/1"]["labels"].append({"name": "autonomy:human-hold"})
+        self.assertFalse(verified_routine_dependency_update(pr, paths, evidence.__getitem__, repo, "main"))
+
+
 if __name__ == "__main__":
     unittest.main()
 
