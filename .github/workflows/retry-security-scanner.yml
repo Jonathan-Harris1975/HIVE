@@ -1,0 +1,69 @@
+name: Bounded security scanner recovery
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] metadata-only retry of a current same-repository run; no checkout or execution of PR content
+    workflows: ["Item 6 hardening"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: scanner-recovery-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retry one failed scanner job without accepting failed evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          run="$(gh api "repos/$REPO/actions/runs/$RUN_ID")"
+          if ! jq -e --arg repo "$REPO" \
+            '.name == "Item 6 hardening" and .run_attempt == 1 and .status == "completed" and .conclusion == "failure" and .head_repository.full_name == $repo' <<< "$run" >/dev/null; then
+            echo "Run is stale or not eligible for bounded recovery."
+            exit 0
+          fi
+          sha="$(jq -er '.head_sha' <<< "$run")"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          event="$(jq -er '.event' <<< "$run")"
+          branch="$(jq -er '.head_branch' <<< "$run")"
+          if [ "$event" = "pull_request" ]; then
+            owner="$(printf '%s' "$REPO" | cut -d/ -f1)"
+            if ! gh api --method GET "repos/$REPO/pulls" -f state=open -f "head=$owner:$branch" -F per_page=100 |
+              jq -e --arg sha "$sha" --arg repo "$REPO" --arg base "$DEFAULT_BRANCH" \
+                '[.[] | select(.head.sha == $sha and .head.repo.full_name == $repo and .base.ref == $base and .draft == false)] | length == 1' >/dev/null; then
+              echo "No current matching PR; no retry."
+              exit 0
+            fi
+          elif [ "$branch" = "$DEFAULT_BRANCH" ] && [[ "$event" =~ ^(push|schedule|workflow_dispatch)$ ]]; then
+            current="$(gh api "repos/$REPO/commits/$DEFAULT_BRANCH" --jq '.sha')"
+            [ "$current" = "$sha" ] || exit 0
+          else
+            exit 0
+          fi
+          jobs="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100")"
+          job="$(jq -r '[.jobs[] | select(.name == "zizmor" and .conclusion == "failure")
+            | select([.steps[] | select(.conclusion == "failure") | .name] == ["Audit GitHub Actions with zizmor"])]
+            | if length == 1 then .[0].id else empty end' <<< "$jobs")"
+          [ -n "$job" ] || exit 0
+          [[ "$job" =~ ^[0-9]+$ ]]
+          # A registry failure and a real scanner finding may share a failed step.
+          # A single retry may recover the former; the latter must still fail.
+          gh api --method POST "repos/$REPO/actions/jobs/$job/rerun" >/dev/null
+          echo "Requested one scanner retry; the original gate remains required."
