@@ -141,3 +141,25 @@ async def test_scheduled_flex_falls_back_to_same_model_once(monkeypatch: pytest.
     unsupported = {**base, "model": "openrouter/free"}
     await client._post_json({**unsupported, "_hive_scheduled_flex": True})
     assert calls == [unsupported]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_cooldown_blocks_stream_and_json_across_clients(monkeypatch) -> None:
+    import httpx
+
+    monkeypatch.setattr(OpenRouterClient, "_cooldown_until", {})
+    settings = Settings(OPENROUTER_API_KEY=SYNTHETIC_OPENROUTER_TOKEN)
+    first = OpenRouterClient(settings)
+    second = OpenRouterClient(settings)
+    first._record_rate_limit(httpx.Response(429, headers={"Retry-After": "60"}))
+    assert second._rate_limited()
+    payload = {"model": "test/model", "messages": [{"role": "user", "content": "hello"}]}
+    events = [
+        event async for event in second._stream_route_attempt(
+            payload, url="https://example.invalid", headers={}
+        )
+    ]
+    assert events[0]["status_code"] == 429
+    result = await second._post_json_once(payload)
+    assert result["status_code"] == 429
+    assert result["_retryable_model_error"] is True

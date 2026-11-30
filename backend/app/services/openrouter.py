@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import time
+from email.utils import parsedate_to_datetime
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -38,6 +39,7 @@ class OpenRouterClient:
     _shared_models_cache: ClassVar[dict[str, tuple[float, list[dict[str, Any]]]]] = {}
     _shared_model_ids_cache: ClassVar[dict[str, tuple[float, set[str]]]] = {}
     _shared_cache_locks: ClassVar[dict[str, asyncio.Lock]] = {}
+    _cooldown_until: ClassVar[dict[str, float]] = {}
     _cache_seconds: ClassVar[int] = 10 * 60
     _logged_credential_sources: ClassVar[set[str]] = set()
 
@@ -93,6 +95,23 @@ class OpenRouterClient:
             "X-Title": self.settings.openrouter_app_title,
             "Content-Type": "application/json",
         }
+
+    def _record_rate_limit(self, response: httpx.Response) -> None:
+        raw = response.headers.get("Retry-After", "")
+        try:
+            delay = float(raw)
+        except ValueError:
+            try:
+                delay = parsedate_to_datetime(raw).timestamp() - time.time()
+            except (ValueError, TypeError, OverflowError):
+                delay = 5.0
+        key = self._cache_key()
+        deadline = time.monotonic() + max(1.0, delay)
+        self._cooldown_until[key] = max(self._cooldown_until.get(key, 0.0), deadline)
+        logger.warning("openrouter.rate_limit cooldown_seconds=%.1f", max(1.0, delay))
+
+    def _rate_limited(self) -> bool:
+        return self._cooldown_until.get(self._cache_key(), 0.0) > time.monotonic()
 
     def _attempt_timeout(self) -> httpx.Timeout:
         seconds = max(1.0, float(self.settings.openrouter_attempt_timeout_seconds))
@@ -699,6 +718,9 @@ class OpenRouterClient:
             return result
 
         async for route_name, url, headers, route_payload in self._context_attempts(payload):
+            if self._rate_limited():
+                return with_prior({"_retryable_model_error": True, "status_code": 429,
+                                   "message": "OpenRouter provider cooldown active."})
             try:
                 async with httpx.AsyncClient(timeout=(
                     httpx.Timeout(self.settings.openrouter_flex_timeout_seconds, connect=10.0)
@@ -740,6 +762,10 @@ class OpenRouterClient:
                     continue
                 return with_prior(last_failure)
 
+            if response.status_code == 429:
+                self._record_rate_limit(response)
+                return with_prior({"_retryable_model_error": True, "status_code": 429,
+                                   "message": "OpenRouter provider rate limited."})
             if response.status_code >= 400:
                 message = response.text
                 last_failure = {
@@ -864,6 +890,9 @@ class OpenRouterClient:
         # stream_options.include_usage is required for OpenRouter/OpenAI-compatible
         # streaming to emit a usage object on the final chunk at all; without it,
         # `final_usage` below always stays None regardless of the usage.include flag.
+        if self._rate_limited():
+            yield {"event": "retry_model", "status_code": 429, "message": "OpenRouter provider cooldown active."}
+            return
         request_payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
 
         # Bound connection failures without cutting off healthy providers that pause
@@ -891,6 +920,10 @@ class OpenRouterClient:
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream("POST", url, headers=headers, json=request_payload) as response:
+                    if response.status_code == 429:
+                        self._record_rate_limit(response)
+                        yield {"event": "retry_model", "status_code": 429, "message": "OpenRouter provider rate limited."}
+                        return
                     if response.status_code >= 400:
                         body = await response.aread()
                         message = body.decode("utf-8", errors="replace")

@@ -11,6 +11,7 @@ from app.storage.sql_store import SqlStore
 @pytest.mark.asyncio
 async def test_stream_rate_limit_falls_back_once_without_duplicate_text(monkeypatch):
     from app.services.openrouter import OpenRouterClient
+    monkeypatch.setattr(OpenRouterClient, "_cooldown_until", {})
     settings = Settings(OPENROUTER_API_KEY="test")
     client = OpenRouterClient(settings)
     called = []
@@ -27,7 +28,7 @@ async def test_stream_rate_limit_falls_back_once_without_duplicate_text(monkeypa
         model = json.loads(request.content)["model"]
         called.append(model)
         if model == "primary":
-            return httpx.Response(429, text="rate limited", request=request)
+            return httpx.Response(429, headers={"Retry-After": "5"}, text="rate limited", request=request)
         return httpx.Response(200, request=request, text=(
             'data: {"id":"gen-ok","model":"fallback","choices":[{"delta":{"content":"hello"}}]}\n\n'
             'data: {"id":"gen-ok","model":"fallback","choices":[{"delta":{},"finish_reason":"stop"}],'
@@ -39,6 +40,17 @@ async def test_stream_rate_limit_falls_back_once_without_duplicate_text(monkeypa
     monkeypatch.setattr(client, "_context_attempts", routes)
     monkeypatch.setattr("app.services.openrouter.httpx.AsyncClient",
                         lambda **kwargs: original_client(transport=httpx.MockTransport(serve), trust_env=False))
+    events = [event async for event in client.stream_chat_completion({}, [])]
+    assert called == ["primary"]
+    assert events[-1]["ok"] is False
+    assert not any(event["event"] == "token" for event in events)
+    # Simulate expiry without sleeping or issuing a real provider request.
+    client._cooldown_until[client._cache_key()] = 0.0
+
+    async def recovery_candidates(payload, fallbacks):
+        yield {"model": "fallback"}
+
+    monkeypatch.setattr(client, "_payload_attempts", recovery_candidates)
     events = [event async for event in client.stream_chat_completion({}, [])]
     assert called == ["primary", "fallback"]
     assert [event["content"] for event in events if event["event"] == "token"] == ["hello"]
