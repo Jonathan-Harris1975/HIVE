@@ -685,10 +685,13 @@ class OpenRouterClient:
         # improvement workflow, not by interactive chat or file requests.
         scheduled = payload.get("_hive_scheduled_flex") is True
         clean = {key: value for key, value in payload.items() if key != "_hive_scheduled_flex"}
-        eligible = clean.get("model") in {"openai/gpt-6-luna", "openai/gpt-5.6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol"}
+        model = str(clean.get("model") or "")
+        approved = {"openai/gpt-6-luna", "openai/gpt-5.6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol"}
+        suffix = model.rsplit("-", 1)[-1]
+        eligible = model in approved or (len(suffix) == 8 and suffix.isdigit() and model.rsplit("-", 1)[0] in approved)
         if not (scheduled and eligible and self.settings.openrouter_scheduled_flex_enabled):
             return await self._post_json_once(clean)
-        flex = {**clean, "service_tier": "flex"}
+        flex = {**clean, "service_tier": "flex", "provider": {**(clean.get("provider") or {}), "require_parameters": True}}
         try:
             result = await self._post_json_once(flex)
         except HTTPException as exc:
@@ -698,7 +701,7 @@ class OpenRouterClient:
         if not result.get("_retryable_model_error") or result.get("status_code") not in {400, 404, 408, 429, 502, 503, 504}:
             return result
         # One standard attempt with identical model, context and privacy controls.
-        logger.info("Flex unavailable for scheduled model=%s; retrying standard once", clean.get("model"))
+        logger.info("Flex unavailable for scheduled model=%s status=%s; retrying standard once", clean.get("model"), result.get("status_code"))
         standard = await self._post_json_once({**clean, "service_tier": "default"})
         prior = result.get("hive_prior_context_attempts", [])
         standard["hive_prior_context_attempts"] = [
@@ -727,7 +730,7 @@ class OpenRouterClient:
                     if route_payload.get("service_tier") == "flex" else self._attempt_timeout()
                 )) as client:
                     response = await client.post(
-                        url, headers=headers, json={**route_payload, "stream": False}
+                        url, headers={**headers, "X-OpenRouter-Metadata": "enabled"}, json={**route_payload, "stream": False}
                     )
             except httpx.TimeoutException as exc:
                 logger.info(
@@ -797,6 +800,7 @@ class OpenRouterClient:
             data = response.json()
             self._log_credential_used(route_name)
             if isinstance(data, dict):
+                logger.info("OpenRouter tier requested=%s actual=%s response_id=%s", route_payload.get("service_tier"), data.get("service_tier") or "unconfirmed", data.get("id"))
                 data.setdefault("hive_context_route", route_name)
                 return with_prior(data)
             return data

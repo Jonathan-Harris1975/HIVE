@@ -129,14 +129,14 @@ async def test_scheduled_flex_falls_back_to_same_model_once(monkeypatch: pytest.
     base = {"model": "openai/gpt-6.1-terra", "messages": [], "provider": {"data_collection": "deny"}}
     result = await client._post_json({**base, "_hive_scheduled_flex": True})
     assert result["choices"][0]["message"]["content"] == "ok"
-    assert calls == [{**base, "service_tier": "flex"}, {**base, "service_tier": "default"}]
+    assert calls == [{**base, "service_tier": "flex", "provider": {**base["provider"], "require_parameters": True}}, {**base, "service_tier": "default"}]
     calls.clear()
     await client._post_json(base)
     assert calls == [base]
     calls.clear()
     luna = {**base, "model": "openai/gpt-5.6-luna"}
     await client._post_json({**luna, "_hive_scheduled_flex": True})
-    assert calls == [{**luna, "service_tier": "flex"}, {**luna, "service_tier": "default"}]
+    assert calls == [{**luna, "service_tier": "flex", "provider": {**luna["provider"], "require_parameters": True}}, {**luna, "service_tier": "default"}]
     calls.clear()
     unsupported = {**base, "model": "openrouter/free"}
     await client._post_json({**unsupported, "_hive_scheduled_flex": True})
