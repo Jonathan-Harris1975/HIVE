@@ -8,4 +8,4 @@ Monthly reviews aggregate operational health, usage, costs and execution outcome
 
 ## Image generation
 
-Production image generation is restricted to `meta/muse-image` (primary) and `black-forest-labs/flux-3-image-klein` (fallback). Prefer Flex only where supported. Generation services enforce this allowlist; HIVE exposes the operator policy through `/providers/image-generation-policy`. Catalogue discovery and image analysis remain separate. Daily QA assesses publication readiness; monthly content-quality reviews assess recurring defects and creative improvement.
+Production image generation is restricted to `meta/muse-image` (primary) and `black-forest-labs/flux-3-image-klein` (fallback). Prefer Flex only where supported. Generation services enforce this allowlist; HIVE exposes the operator policy through `/v1/providers/image-generation-policy`. Catalogue discovery and image analysis remain separate. Daily QA assesses publication readiness; monthly content-quality reviews assess recurring defects and creative improvement.
