@@ -8,6 +8,21 @@ from app.services.providers.registry import discover_providers, provider_health_
 
 router = APIRouter(tags=["providers"], dependencies=[Depends(require_admin)])
 
+IMAGE_GENERATION_MODELS = ("meta/muse-image", "black-forest-labs/flux-3-image-klein")
+
+
+@router.get("/providers/image-generation-policy")
+async def get_image_generation_policy() -> dict[str, object]:
+    return {
+        "provider": "openrouter",
+        "primary": IMAGE_GENERATION_MODELS[0],
+        "fallback": IMAGE_GENERATION_MODELS[1],
+        "allowed_models": list(IMAGE_GENERATION_MODELS),
+        "preferred_tier": "flex",
+        "tier_policy": "flex_when_supported",
+        "enforcement": "generation_service",
+    }
+
 
 @router.get("/providers")
 async def get_providers(settings: Settings = Depends(get_settings)) -> dict[str, object]:
