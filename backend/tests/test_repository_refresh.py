@@ -174,7 +174,14 @@ def test_repository_refresh_routes_exist_and_do_not_fall_through_dynamic_reposit
 
     response = TestClient(application).get("/v1/repositories/refresh-config")
     assert response.status_code == 200
-    assert response.json()["enabled"] is True
+    config = response.json()
+    assert config["enabled"] is True
+    assert config["trigger"] == (
+        "MAST hive-repositories-monthly-refresh: second Saturday at 19:00 Europe/London"
+    )
+    assert config["bootstrap_trigger"] == (
+        "MAST hive-repository-snapshot-bootstrap: daily at 08:05 Europe/London (missing snapshots only)"
+    )
 
 
 def test_stored_inflight_refresh_is_failed_cleanly_after_restart(monkeypatch) -> None:

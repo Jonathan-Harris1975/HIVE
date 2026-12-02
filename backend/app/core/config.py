@@ -764,9 +764,9 @@ class Settings(BaseSettings):
     github_repository: str = Field(
         "", validation_alias=AliasChoices("GITHUB_REPOSITORY")
     )
-    # Monthly governed-repository refresh. MAST triggers HIVE after the
-    # second RAMS audit; HIVE downloads fresh GitHub snapshots and runs the
-    # canonical Repository Intelligence pipeline for each repository.
+    # MAST schedules the full governed refresh independently of audit success.
+    # HIVE downloads GitHub snapshots and runs the Repository Intelligence
+    # pipeline. A separate daily bootstrap only restores missing snapshots.
     repository_github_refresh_enabled: bool = Field(
         False, validation_alias=AliasChoices("REPOSITORY_GITHUB_REFRESH_ENABLED")
     )
