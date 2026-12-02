@@ -14,28 +14,31 @@ from app.api.chat import router as chat_router
 from app.api.connectors import router as connectors_router
 from app.api.db import router as db_router
 from app.api.ecosystem import router as ecosystem_router
-from app.api.service_actions import router as service_actions_router
 from app.api.env_audit import router as env_audit_router
 from app.api.execution import router as execution_router
 from app.api.files import router as files_router
+from app.api.github_approvals import router as github_approvals_router
 from app.api.headroom_compress import router as headroom_compress_router
 from app.api.health import router as health_router
 from app.api.model_registry import router as model_registry_router
 from app.api.models import router as models_router
+from app.api.monthly_review import router as monthly_review_router
 from app.api.ops_events import router as ops_events_router
-from app.api.optimisation_engine import qa_ingest_router as optimisation_qa_ingest_router
+from app.api.optimisation_engine import (
+    qa_ingest_router as optimisation_qa_ingest_router,
+)
 from app.api.optimisation_engine import router as optimisation_engine_router
 from app.api.providers import router as providers_router
+from app.api.recovery import router as recovery_router
 from app.api.repositories import router as repositories_router
-from app.api.monthly_review import router as monthly_review_router
 from app.api.repository_council import router as repository_council_router
-from app.api.repository_learning import router as repository_learning_router
-from app.api.repository_intelligence import router as repository_intelligence_router
 from app.api.repository_improvements import router as repository_improvements_router
+from app.api.repository_intelligence import router as repository_intelligence_router
+from app.api.repository_learning import router as repository_learning_router
 from app.api.repository_memory import router as repository_memory_router
 from app.api.repository_qa import router as repository_qa_router
 from app.api.runtime import router as runtime_router
-from app.api.recovery import router as recovery_router
+from app.api.service_actions import router as service_actions_router
 from app.api.system import router as system_router
 from app.api.vectorize import router as vectorize_router
 from app.api.workflow_graphs import router as workflow_graphs_router
@@ -179,6 +182,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(ecosystem_router, prefix="/v1")
     application.include_router(service_actions_router, prefix="/v1")
     application.include_router(execution_router, prefix="/v1")
+    application.include_router(github_approvals_router, prefix="/v1")
     application.include_router(system_router, prefix="/v1")
     application.include_router(recovery_router, prefix="/v1")
     application.include_router(ops_events_router, prefix="/v1")

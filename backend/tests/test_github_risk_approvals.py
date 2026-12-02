@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+import pytest
+from app.core.config import Settings
+from app.services import github_approvals as approvals
+from fastapi import HTTPException
+
+HEAD = "a" * 40
+
+
+def _pr(*, head: str = HEAD, labels: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "number": 42,
+        "title": "Security-sensitive change",
+        "html_url": "https://github.com/Jonathan-Harris1975/HIVE/pull/42",
+        "state": "open",
+        "updated_at": "2026-12-02T10:00:00Z",
+        "user": {"login": "contributor"},
+        "labels": [{"name": label} for label in (labels or ["high-risk"])],
+        "head": {"sha": head, "ref": "security-change"},
+        "base": {"ref": "main"},
+    }
+
+
+def test_high_risk_queue_requires_explicit_label_and_full_current_head() -> None:
+    assert approvals._is_high_risk(_pr())
+    assert approvals._is_high_risk(_pr(labels=["risk:high"]))
+    assert not approvals._is_high_risk(_pr(labels=["high priority"]))
+    assert approvals._summary("Jonathan-Harris1975/HIVE", _pr()) == {
+        "repository": "Jonathan-Harris1975/HIVE",
+        "number": 42,
+        "title": "Security-sensitive change",
+        "url": "https://github.com/Jonathan-Harris1975/HIVE/pull/42",
+        "state": "open",
+        "head_sha": HEAD,
+        "head_branch": "security-change",
+        "base_branch": "main",
+        "author": "contributor",
+        "updated_at": "2026-12-02T10:00:00Z",
+        "labels": ["high-risk"],
+        "risk": "high",
+        "approval_requires_exact_head": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_high_risk_queue_is_disabled_until_acceptance_flag_is_set() -> None:
+    result = await approvals.list_high_risk_pull_requests(Settings(github_token="read-token"))
+    assert result["ok"] is False
+    assert result["error_code"] == "github_risk_approvals_disabled"
+
+
+class _AuditStore:
+    enabled = True
+
+    def __init__(self) -> None:
+        self.items: dict[str, dict[str, Any]] = {}
+
+    def get_metadata(self, *, item_id: str) -> dict[str, Any]:
+        return {"ok": True, "item": self.items.get(item_id)}
+
+    def upsert_metadata(self, **payload: Any) -> dict[str, Any]:
+        self.items[payload["item_id"]] = {"metadata": payload["metadata"]}
+        return {"ok": True}
+
+
+class _Response:
+    def __init__(self, payload: Any, status_code: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status_code
+        self.is_error = status_code >= 400
+
+    def json(self) -> Any:
+        return self._payload
+
+    def raise_for_status(self) -> None:
+        if self.is_error:
+            raise httpx.HTTPStatusError("HTTP error", request=httpx.Request("GET", "https://api.github.com"), response=httpx.Response(self.status_code))
+
+
+class _FakeGitHub:
+    def __init__(self, *, pr: dict[str, Any] | None = None) -> None:
+        self.pr = pr or _pr()
+        self.posted: list[dict[str, Any]] = []
+
+    async def get(self, url: str, **_: Any) -> _Response:
+        if url.endswith("/user"):
+            return _Response({"login": "Jonathan-Harris1975"})
+        if "/pulls/42" in url:
+            return _Response(self.pr)
+        if url.endswith(f"/commits/{HEAD}/status"):
+            return _Response({"state": "success"})
+        if "/check-runs?" in url:
+            return _Response({"check_runs": [{"status": "completed", "conclusion": "success"}]})
+        raise AssertionError(f"Unexpected GitHub GET: {url}")
+
+    async def post(self, url: str, **kwargs: Any) -> _Response:
+        self.posted.append({"url": url, **kwargs})
+        return _Response({"id": 987, "html_url": "https://github.com/review/987"})
+
+
+class _FakeClientContext:
+    def __init__(self, client: _FakeGitHub) -> None:
+        self.client = client
+
+    async def __aenter__(self) -> _FakeGitHub:
+        return self.client
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_owner_review_is_recorded_only_for_current_high_risk_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(
+        github_token="repository-read-token",
+        github_owner_login="Jonathan-Harris1975",
+        github_risk_approvals_enabled=True,
+    )
+    store = _AuditStore()
+    client = _FakeGitHub()
+    monkeypatch.setattr(approvals, "D1MetadataStore", lambda _: store)
+    monkeypatch.setattr(approvals.httpx, "AsyncClient", lambda **_: _FakeClientContext(client))
+
+    result = await approvals.decide_high_risk_pull_request(
+        settings=settings,
+        owner_token="owner-oauth-token",
+        repository="Jonathan-Harris1975/HIVE",
+        number=42,
+        expected_head_sha=HEAD,
+        decision="approve",
+        note="Reviewed the exact security diff.",
+        idempotency_key="i" * 20,
+        request_id="test-request-1234",
+    )
+
+    assert result["ok"] is True
+    assert result["head_sha"] == HEAD
+    assert result["authenticated_actor"] == "Jonathan-Harris1975"
+    assert client.posted[0]["json"]["commit_id"] == HEAD
+    assert client.posted[0]["json"]["event"] == "APPROVE"
+    assert store.items[f"github-pr-review:{'i' * 20}"]["metadata"]["state"] == "submitted"
+
+
+@pytest.mark.asyncio
+async def test_stale_head_is_rejected_before_a_review_or_audit_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(
+        github_token="repository-read-token",
+        github_owner_login="Jonathan-Harris1975",
+        github_risk_approvals_enabled=True,
+    )
+    store = _AuditStore()
+    client = _FakeGitHub(pr=_pr(head="b" * 40))
+    monkeypatch.setattr(approvals, "D1MetadataStore", lambda _: store)
+    monkeypatch.setattr(approvals.httpx, "AsyncClient", lambda **_: _FakeClientContext(client))
+
+    with pytest.raises(HTTPException) as exc:
+        await approvals.decide_high_risk_pull_request(
+            settings=settings,
+            owner_token="owner-oauth-token",
+            repository="Jonathan-Harris1975/HIVE",
+            number=42,
+            expected_head_sha=HEAD,
+            decision="approve",
+            note="Reviewed the exact security diff.",
+            idempotency_key="j" * 20,
+            request_id="test-request-5678",
+        )
+    assert exc.value.status_code == 409
+    assert not client.posted
+    assert not store.items

@@ -754,6 +754,13 @@ class Settings(BaseSettings):
     # Phase 10 - Connector Framework. GitHub is one of the four initial
     # connectors (OpenRouter, Cloudflare R2, Cloudflare AI Search, GitHub).
     github_token: str = Field("", validation_alias=AliasChoices("GITHUB_TOKEN"))
+    # Owner identity used by the high-risk GitHub PR approval service. The
+    # interactive owner token is supplied per request by the authenticated UI
+    # gateway and is never persisted by the backend.
+    github_owner_login: str = Field("", validation_alias=AliasChoices("GITHUB_OWNER_LOGIN"))
+    github_risk_approvals_enabled: bool = Field(
+        False, validation_alias=AliasChoices("GITHUB_RISK_APPROVALS_ENABLED")
+    )
     github_repository: str = Field(
         "", validation_alias=AliasChoices("GITHUB_REPOSITORY")
     )
