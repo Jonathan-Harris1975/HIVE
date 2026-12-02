@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import httpx
 import pytest
+from fastapi import HTTPException
+
 from app.core.config import Settings
 from app.services import github_approvals as approvals
-from fastapi import HTTPException
 
 HEAD = "a" * 40
 
@@ -27,6 +29,7 @@ def _pr(*, head: str = HEAD, labels: list[str] | None = None) -> dict[str, Any]:
 
 def test_high_risk_queue_requires_explicit_label_and_full_current_head() -> None:
     assert approvals._is_high_risk(_pr())
+    assert approvals._is_high_risk(_pr(labels=["autonomy:risk-approval-required"]))
     assert approvals._is_high_risk(_pr(labels=["risk:high"]))
     assert not approvals._is_high_risk(_pr(labels=["high priority"]))
     assert approvals._summary("Jonathan-Harris1975/HIVE", _pr()) == {
@@ -66,6 +69,10 @@ class _AuditStore:
         self.items[payload["item_id"]] = {"metadata": payload["metadata"]}
         return {"ok": True}
 
+    def insert_metadata_if_absent(self, **payload: Any) -> dict[str, Any]:
+        self.items.setdefault(payload["item_id"], {"metadata": payload["metadata"]})
+        return {"ok": True}
+
 
 class _Response:
     def __init__(self, payload: Any, status_code: int = 200) -> None:
@@ -87,14 +94,15 @@ class _FakeGitHub:
         self.posted: list[dict[str, Any]] = []
 
     async def get(self, url: str, **_: Any) -> _Response:
+        await asyncio.sleep(0)
         if url.endswith("/user"):
             return _Response({"login": "Jonathan-Harris1975"})
         if "/pulls/42" in url:
             return _Response(self.pr)
         if url.endswith(f"/commits/{HEAD}/status"):
-            return _Response({"state": "success"})
+            return _Response({"state": "success", "total_count": 1, "statuses": [{"state": "success", "context": "ci-gate"}]})
         if "/check-runs?" in url:
-            return _Response({"check_runs": [{"status": "completed", "conclusion": "success"}]})
+            return _Response({"total_count": 1, "check_runs": [{"name": "ci-gate", "status": "completed", "conclusion": "success"}]})
         raise AssertionError(f"Unexpected GitHub GET: {url}")
 
     async def post(self, url: str, **kwargs: Any) -> _Response:
@@ -143,6 +151,71 @@ async def test_owner_review_is_recorded_only_for_current_high_risk_head(monkeypa
     assert client.posted[0]["json"]["commit_id"] == HEAD
     assert client.posted[0]["json"]["event"] == "APPROVE"
     assert store.items[f"github-pr-review:{'i' * 20}"]["metadata"]["state"] == "submitted"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_concurrent_idempotency_claim_submits_only_one_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(
+        github_token="repository-read-token",
+        github_owner_login="Jonathan-Harris1975",
+        github_risk_approvals_enabled=True,
+    )
+    store = _AuditStore()
+    client = _FakeGitHub()
+    monkeypatch.setattr(approvals, "D1MetadataStore", lambda _: store)
+    monkeypatch.setattr(approvals.httpx, "AsyncClient", lambda **_: _FakeClientContext(client))
+
+    async def decide(request_id: str) -> dict[str, Any] | HTTPException:
+        try:
+            return await approvals.decide_high_risk_pull_request(
+                settings=settings,
+                owner_token="owner-oauth-token",
+                repository="Jonathan-Harris1975/HIVE",
+                number=42,
+                expected_head_sha=HEAD,
+                decision="approve",
+                note="Reviewed the exact security diff.",
+                idempotency_key="r" * 20,
+                request_id=request_id,
+            )
+        except HTTPException as exc:
+            return exc
+
+    results = await asyncio.gather(decide("request-one"), decide("request-two"))
+    assert sum(isinstance(result, dict) and result.get("ok") for result in results) == 1
+    assert sum(isinstance(result, HTTPException) and result.status_code == 409 for result in results) == 1
+    assert len(client.posted) == 1
+
+
+@pytest.mark.asyncio
+async def test_status_gate_paginates_check_runs_and_allows_expected_admission_failure() -> None:
+    class PaginatedGitHub:
+        async def get(self, url: str, **_: Any) -> _Response:
+            if url.endswith(f"/commits/{HEAD}/status"):
+                return _Response({
+                    "state": "failure",
+                    "total_count": 2,
+                    "statuses": [
+                        {"state": "success", "context": "ci-gate"},
+                        {"state": "failure", "context": "Trusted autonomy admission"},
+                    ],
+                })
+            if "&page=1" in url:
+                return _Response({"total_count": 101, "check_runs": [
+                    {"name": f"check-{number}", "status": "completed", "conclusion": "success"}
+                    for number in range(100)
+                ]})
+            if "&page=2" in url:
+                return _Response({"total_count": 101, "check_runs": [
+                    {"name": "Trusted autonomy admission", "status": "completed", "conclusion": "failure"}
+                ]})
+            raise AssertionError(f"Unexpected GitHub GET: {url}")
+
+    ok, message = await approvals._get_status(  # type: ignore[arg-type]
+        PaginatedGitHub(), "token", "Jonathan-Harris1975/HIVE", HEAD
+    )
+    assert ok is True
+    assert "all reported exact-head checks" in message.casefold()
 
 
 @pytest.mark.asyncio

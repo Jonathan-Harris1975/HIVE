@@ -174,6 +174,40 @@ class D1MetadataStore:
             ],
         )
 
+    def insert_metadata_if_absent(
+        self,
+        *,
+        item_id: str,
+        lane: str,
+        source_type: str,
+        source_id: str | None,
+        title: str | None,
+        url: str | None,
+        metadata: dict[str, Any] | None,
+    ) -> dict[str, object]:
+        """Atomically claim a new metadata identity without overwriting an existing row."""
+        if not self.enabled:
+            return {"ok": False, "enabled": False}
+        now = _now()
+        return self.query(
+            """
+            INSERT OR IGNORE INTO hive_ecosystem_metadata
+            (id, lane, source_type, source_id, title, url, metadata_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                item_id,
+                lane,
+                source_type,
+                source_id,
+                title,
+                url,
+                json.dumps(metadata or {}, ensure_ascii=False, default=str),
+                now,
+                now,
+            ],
+        )
+
     def list_metadata(self, *, lane: str | None = None, limit: int = 50) -> dict[str, object]:
         """List recent ecosystem metadata records from D1."""
 

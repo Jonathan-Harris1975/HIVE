@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -13,7 +14,13 @@ from app.services.repository_refresh import github_sources
 from app.storage.d1 import D1MetadataStore
 
 GITHUB_API = "https://api.github.com"
-_HIGH_RISK_LABELS = {"high-risk", "risk:high", "risk/high", "risk-high"}
+_HIGH_RISK_LABELS = {
+    "autonomy:risk-approval-required",
+    "high-risk",
+    "risk:high",
+    "risk/high",
+    "risk-high",
+}
 _SAFE_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SAFE_SHA = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _SAFE_LOGIN = re.compile(r"^[A-Za-z0-9-]{1,39}$")
@@ -156,20 +163,57 @@ async def _get_owner(client: httpx.AsyncClient, token: str, expected_login: str)
 
 async def _get_status(client: httpx.AsyncClient, token: str, slug: str, sha: str) -> tuple[bool, str]:
     combined = await _get_json(client, f"{GITHUB_API}/repos/{slug}/commits/{sha}/status", token)
-    checks = await _get_json(client, f"{GITHUB_API}/repos/{slug}/commits/{sha}/check-runs?per_page=100", token)
-    if not isinstance(combined, dict) or not isinstance(checks, dict):
+    if not isinstance(combined, dict):
         return False, "Exact-head CI evidence is unavailable."
     status_count = combined.get("total_count")
-    if combined.get("state") != "success" and not (combined.get("state") == "pending" and status_count == 0):
+    statuses = combined.get("statuses")
+    if not isinstance(statuses, list) or not isinstance(status_count, int) or len(statuses) < status_count:
+        return False, "Combined exact-head status evidence is incomplete."
+    blocking_statuses = [
+        status for status in statuses
+        if not isinstance(status, dict)
+        or status.get("state") != "success"
+        and not (
+            status.get("context") == "Trusted autonomy admission"
+            and status.get("state") == "failure"
+        )
+    ]
+    if blocking_statuses:
         return False, "Combined commit status is not successful."
-    check_runs = checks.get("check_runs")
-    if not isinstance(check_runs, list) or not check_runs:
-        return False, "No exact-head check runs are available."
+    check_runs: list[dict[str, Any]] = []
+    total_checks: int | None = None
+    page = 1
+    while page <= 100:
+        checks = await _get_json(
+            client,
+            f"{GITHUB_API}/repos/{slug}/commits/{sha}/check-runs?per_page=100&page={page}",
+            token,
+        )
+        if not isinstance(checks, dict) or not isinstance(checks.get("check_runs"), list):
+            return False, "Exact-head check-run evidence is unavailable."
+        page_runs = checks["check_runs"]
+        page_total = checks.get("total_count")
+        if not isinstance(page_total, int) or page_total < 0:
+            return False, "Exact-head check-run count is unavailable."
+        if total_checks is not None and total_checks != page_total:
+            return False, "Exact-head check-run count changed during pagination."
+        total_checks = page_total
+        check_runs.extend(run for run in page_runs if isinstance(run, dict))
+        if len(page_runs) == 0 or len(check_runs) >= total_checks:
+            break
+        page += 1
+    else:
+        return False, "Exact-head check-run pagination exceeded its safe limit."
+    if total_checks is None or len(check_runs) != total_checks or not check_runs:
+        return False, "Exact-head check-run evidence is incomplete."
     unsettled = [
         run for run in check_runs
-        if not isinstance(run, dict)
-        or run.get("status") != "completed"
+        if run.get("status") != "completed"
         or run.get("conclusion") not in {"success", "neutral", "skipped"}
+        and not (
+            run.get("name") == "Trusted autonomy admission"
+            and run.get("conclusion") == "failure"
+        )
     ]
     if unsettled:
         return False, "One or more exact-head checks are incomplete or failing."
@@ -219,6 +263,7 @@ async def decide_high_risk_pull_request(
     if not store.enabled:
         return {"ok": False, "error_code": "audit_store_not_configured", "message": "Durable D1 audit storage is required before a review can be submitted."}
     audit_id = f"github-pr-review:{idempotency_key}"
+    claim_token = uuid.uuid4().hex
     prior = store.get_metadata(item_id=audit_id)
     if not prior.get("ok"):
         raise HTTPException(503, detail="Durable audit history could not be read; no GitHub review was submitted.")
@@ -265,11 +310,12 @@ async def decide_high_risk_pull_request(
             "head_sha": expected_head_sha,
             "authenticated_actor": str(owner.get("login")),
             "request_id": request_id,
+            "claim_token": claim_token,
             "note": note.strip(),
             "status_evidence": status_message,
             "created_at": now,
         }
-        saved = store.upsert_metadata(
+        saved = store.insert_metadata_if_absent(
             item_id=audit_id,
             lane=_AUDIT_LANE,
             source_type=_AUDIT_TYPE,
@@ -280,6 +326,13 @@ async def decide_high_risk_pull_request(
         )
         if not saved.get("ok"):
             raise HTTPException(503, detail="The durable audit record could not be written; no GitHub review was submitted.")
+        claimed = store.get_metadata(item_id=audit_id)
+        if not claimed.get("ok"):
+            raise HTTPException(503, detail="The durable audit claim could not be verified; no GitHub review was submitted.")
+        claimed_item = claimed.get("item")
+        claimed_metadata = claimed_item.get("metadata") if isinstance(claimed_item, dict) else None
+        if not isinstance(claimed_metadata, dict) or claimed_metadata.get("claim_token") != claim_token:
+            raise HTTPException(409, detail="Another request already claimed this idempotency key; no duplicate review was submitted.")
 
         event = "APPROVE" if decision == "approve" else "REQUEST_CHANGES"
         payload = {
