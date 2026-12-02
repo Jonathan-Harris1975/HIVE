@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 
 from app.core.config import Settings
-from app.core.governed_repositories import DEFAULT_RECOVERY_D1_DATABASES, canonical_governed_repository_id
+from app.core.governed_repositories import (
+    DEFAULT_RECOVERY_D1_DATABASES,
+    canonical_governed_repository_id,
+)
 from app.services.autonomous_recovery_sql import CREATE_COORDINATION_SCHEMA
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 class D1MetadataStore:
@@ -171,6 +174,40 @@ class D1MetadataStore:
             ],
         )
 
+    def insert_metadata_if_absent(
+        self,
+        *,
+        item_id: str,
+        lane: str,
+        source_type: str,
+        source_id: str | None,
+        title: str | None,
+        url: str | None,
+        metadata: dict[str, Any] | None,
+    ) -> dict[str, object]:
+        """Atomically claim a new metadata identity without overwriting an existing row."""
+        if not self.enabled:
+            return {"ok": False, "enabled": False}
+        now = _now()
+        return self.query(
+            """
+            INSERT OR IGNORE INTO hive_ecosystem_metadata
+            (id, lane, source_type, source_id, title, url, metadata_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                item_id,
+                lane,
+                source_type,
+                source_id,
+                title,
+                url,
+                json.dumps(metadata or {}, ensure_ascii=False, default=str),
+                now,
+                now,
+            ],
+        )
+
     def list_metadata(self, *, lane: str | None = None, limit: int = 50) -> dict[str, object]:
         """List recent ecosystem metadata records from D1."""
 
@@ -204,6 +241,24 @@ class D1MetadataStore:
         for row in rows:
             row["metadata"] = _json_or_none(row.pop("metadata_json", None))
         return {"ok": True, "enabled": True, "count": len(rows), "items": rows}
+
+    def get_metadata(self, *, item_id: str) -> dict[str, object]:
+        """Read one ecosystem record by its primary key."""
+        if not self.enabled:
+            return {"ok": False, "enabled": False}
+        result = self.query(
+            """SELECT id, lane, source_type, source_id, title, url, metadata_json, created_at, updated_at
+               FROM hive_ecosystem_metadata WHERE id = ? LIMIT 1""",
+            [item_id],
+        )
+        if not result.get("ok"):
+            return result
+        rows = _extract_d1_rows(result.get("result"))
+        if not rows:
+            return {"ok": True, "enabled": True, "item": None}
+        row = rows[0]
+        row["metadata"] = _json_or_none(row.pop("metadata_json", None))
+        return {"ok": True, "enabled": True, "item": row}
 
 
     def search_metadata(self, *, query: str, lane: str | None = None, limit: int = 50) -> dict[str, object]:

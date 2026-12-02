@@ -59,6 +59,7 @@ Important configuration groups include:
 - **Embeddings:** `EMBEDDINGS_ENABLED`, `EMBEDDINGS_PROVIDER`, `EMBEDDINGS_ACCOUNT_ID`, `EMBEDDINGS_API_TOKEN`, `EMBEDDINGS_MODEL`, dimensions, timeout and batch-size settings.
 - **Persistence:** production database settings, optional D1, and the private R2 Model Registry pending-operation lane/prefix.
 - **Retrieval/providers:** OpenRouter, Vectorize, AI Search and optional compatible-provider settings.
+- **GitHub owner reviews:** `GITHUB_TOKEN` provides server-side read/check access; `GITHUB_OWNER_LOGIN` pins the only eligible human reviewer; `GITHUB_RISK_APPROVALS_ENABLED` remains false until owner-authenticated non-production acceptance passes. The OAuth client ID/secret live in HIVE-UI Worker configuration, never in HIVE or Vite variables.
 
 Never put live provider/storage/database credentials in repository files, browser-exposed variables, logs or test fixtures. Deterministic tests use mocks/stubs only.
 
@@ -105,6 +106,9 @@ R2 and embeddings integrations are deliberately defensive:
 | `GET /v1/buckets` | Accessible bucket registry |
 | `POST /v1/optimisation/decisions` | Record reversible optimisation decision |
 | `GET /v1/environment/audit` | Environment drift audit |
+| `GET /v1/github-approvals` | Live, explicit-high-risk PR queue across governed repositories |
+| `POST /v1/github-approvals/decision` | Revalidate PR state and record an owner-authenticated GitHub review for an exact full SHA |
+| `GET /v1/github-approvals/audit` | Durable audit trail for submitted owner reviews |
 
 Unless explicitly documented otherwise, `/v1/*` routes require `Authorization: Bearer <ADMIN_BEARER_TOKEN>`.
 

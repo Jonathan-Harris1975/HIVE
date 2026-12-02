@@ -27,24 +27,22 @@ FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde6
 RUN npm install --global npm@11.19.1 \
     && npm cache clean --force
 
-# npm 11.19.1 still bundles brace-expansion 5.0.9 and undici 6.28.0, which the
-# production Trivy HIGH/CRITICAL gate correctly rejects (CVE-2026-102276,
-# CVE-2026-102278 and CVE-2026-19534). No published npm release refreshes those
-# transitive copies yet, so replace them in place here. The patched versions
-# stay inside their consumers' semver ranges (minimatch's ^5.0.5 for
-# brace-expansion, node-gyp's ^6.25.0 for undici), and the assertion fails the
-# build if npm's bundled layout ever stops matching this assumption.
+# npm 11.19.1 bundles vulnerable transitive copies of brace-expansion,
+# undici and tar. Replace them in place with patched releases. The first two
+# stay inside their consumers' semver ranges. tar 8 includes the security fixes
+# for the newly published node-tar advisories; Node 24 is supported by tar 8.
+# The version assertions fail the build if npm's bundled layout changes.
 RUN npm_dir=/usr/local/lib/node_modules/npm \
     && patch_dir="$(mktemp -d)" \
-    && npm pack brace-expansion@5.0.12 undici@6.29.1 --pack-destination "$patch_dir" --silent \
-    && for entry in brace-expansion:5.0.12 undici:6.29.1; do \
+    && npm pack brace-expansion@5.0.12 undici@6.29.1 tar@8.0.5 --pack-destination "$patch_dir" --silent \
+    && for entry in brace-expansion:5.0.12 undici:6.29.1 tar:8.0.5; do \
          name="${entry%%:*}"; version="${entry##*:}"; \
          rm -rf "${npm_dir}/node_modules/${name}"; \
          mkdir -p "${npm_dir}/node_modules/${name}"; \
          tar -xzf "${patch_dir}/${name}-${version}.tgz" -C "${npm_dir}/node_modules/${name}" --strip-components=1; \
        done \
     && rm -rf "$patch_dir" \
-    && node -e "const base='/usr/local/lib/node_modules/npm/node_modules'; for (const [name, expected] of [['brace-expansion','5.0.12'],['undici','6.29.1']]) { const {version} = require(base + '/' + name + '/package.json'); if (version !== expected) { throw new Error(name + ' is ' + version + ', expected ' + expected); } }"
+    && node -e "const base='/usr/local/lib/node_modules/npm/node_modules'; for (const [name, expected] of [['brace-expansion','5.0.12'],['undici','6.29.1'],['tar','8.0.5']]) { const {version} = require(base + '/' + name + '/package.json'); if (version !== expected) { throw new Error(name + ' is ' + version + ', expected ' + expected); } }"
 
 FROM python:3.14.8-slim-bookworm@sha256:44e000a07b48bef1517a2b14adc93c17af728ca98858b5e24c6e1b18de1b2ef2 AS runtime
 
