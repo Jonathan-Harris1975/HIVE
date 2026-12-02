@@ -63,7 +63,7 @@ jobs:
           min-severity: medium
           min-confidence: medium
           online-audits: false
-          version: "1.30.1"
+          version: "1.33.1"
 
       - name: Create seeded unsafe Actions canary
         shell: bash
@@ -93,7 +93,7 @@ jobs:
           min-severity: medium
           min-confidence: medium
           online-audits: false
-          version: "1.30.1"
+          version: "1.33.1"
 
       - name: Require seeded zizmor detection and remove canary
         if: always()
