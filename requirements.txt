@@ -62,7 +62,7 @@ fastapi==0.165.0
     # via -r requirements.in
 fastuuid==0.14.0
     # via litellm
-filelock==4.3.1
+filelock==4.3.2
     # via
     #   -r requirements.in
     #   headroom-ai

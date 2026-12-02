@@ -18,7 +18,7 @@ beautifulsoup4==4.15.0
 # Direct security pin: retain prior fixes and address CVE-2026-126190, CVE-2026-126191, and GHSA-8jvp-3x96-xpqw.
 soupsieve==4.1.3
 # Direct security pin: fix CVE-2026-112940.
-filelock==4.3.1
+filelock==4.3.2
 headroom-ai==0.45.0
 # Keep filelock 4.x compatible; newer LiteLLM pins require filelock<4.
 litellm==1.103.2
