@@ -91,12 +91,14 @@ class _Response:
 class _FakeGitHub:
     def __init__(self, *, pr: dict[str, Any] | None = None) -> None:
         self.pr = pr or _pr()
+        self.login = "Jonathan-Harris1975"
+        self.review_response: _Response | None = None
         self.posted: list[dict[str, Any]] = []
 
     async def get(self, url: str, **_: Any) -> _Response:
         await asyncio.sleep(0)
         if url.endswith("/user"):
-            return _Response({"login": "Jonathan-Harris1975"})
+            return _Response({"login": self.login})
         if "/pulls/42" in url:
             return _Response(self.pr)
         if url.endswith(f"/commits/{HEAD}/status"):
@@ -107,7 +109,15 @@ class _FakeGitHub:
 
     async def post(self, url: str, **kwargs: Any) -> _Response:
         self.posted.append({"url": url, **kwargs})
-        return _Response({"id": 987, "html_url": "https://github.com/review/987"})
+        if self.review_response is not None:
+            return self.review_response
+        submitted = kwargs["json"]
+        return _Response({
+            "id": 987,
+            "commit_id": submitted["commit_id"],
+            "state": "APPROVED" if submitted["event"] == "APPROVE" else "CHANGES_REQUESTED",
+            "user": {"login": self.login},
+        })
 
 
 class _FakeClientContext:
@@ -245,3 +255,90 @@ async def test_stale_head_is_rejected_before_a_review_or_audit_mutation(monkeypa
     assert exc.value.status_code == 409
     assert not client.posted
     assert not store.items
+
+
+def _decision_args() -> dict[str, Any]:
+    return {
+        "settings": Settings(
+            github_token="repository-read-token",
+            github_owner_login="Jonathan-Harris1975",
+            github_risk_approvals_enabled=True,
+        ),
+        "owner_token": "test-owner-token",
+        "repository": "Jonathan-Harris1975/HIVE",
+        "number": 42,
+        "expected_head_sha": HEAD,
+        "decision": "approve",
+        "note": "Reviewed exact change.",
+        "idempotency_key": "s" * 20,
+        "request_id": "test-request-replay",
+    }
+
+
+def _mock_approval_dependencies(monkeypatch: pytest.MonkeyPatch) -> tuple[_AuditStore, _FakeGitHub]:
+    store = _AuditStore()
+    client = _FakeGitHub()
+    monkeypatch.setattr(approvals, "D1MetadataStore", lambda _: store)
+    monkeypatch.setattr(approvals.httpx, "AsyncClient", lambda **_: _FakeClientContext(client))
+    return store, client
+
+
+@pytest.mark.asyncio
+async def test_verified_replay_reauthenticates_owner_and_binds_note(monkeypatch: pytest.MonkeyPatch) -> None:
+    store, client = _mock_approval_dependencies(monkeypatch)
+    args = _decision_args()
+    first = await approvals.decide_high_risk_pull_request(**args)
+    assert store.items[first["audit_id"]]["metadata"]["github_review_verified"] is True
+
+    client.login = "another-user"
+    with pytest.raises(HTTPException) as exc:
+        await approvals.decide_high_risk_pull_request(**args)
+    assert exc.value.status_code == 403
+    client.login = "Jonathan-Harris1975"
+    with pytest.raises(HTTPException) as exc:
+        await approvals.decide_high_risk_pull_request(**{**args, "note": "Different review note."})
+    assert exc.value.status_code == 409
+    replay = await approvals.decide_high_risk_pull_request(**args)
+    assert replay["replayed"] is True
+    assert replay["review_url"] == first["review_url"]
+    assert len(client.posted) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides", [
+    {"id": None},
+    {"commit_id": "b" * 40},
+    {"state": "PENDING"},
+    {"user": {"login": "another-user"}},
+])
+async def test_unverified_github_review_stays_unresolved_without_duplicate(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any]
+) -> None:
+    store, client = _mock_approval_dependencies(monkeypatch)
+    client.review_response = _Response({
+        "id": 987,
+        "commit_id": HEAD,
+        "state": "APPROVED",
+        "user": {"login": "Jonathan-Harris1975"},
+        **overrides,
+    })
+    args = _decision_args()
+    with pytest.raises(HTTPException) as exc:
+        await approvals.decide_high_risk_pull_request(**args)
+    assert exc.value.status_code == 502
+    item = store.items[f"github-pr-review:{args['idempotency_key']}"]["metadata"]
+    assert item["state"] == "submitting"
+    assert "github_review_verified" not in item
+    with pytest.raises(HTTPException) as exc:
+        await approvals.decide_high_risk_pull_request(**args)
+    assert exc.value.status_code == 409
+    assert len(client.posted) == 1
+
+
+@pytest.mark.asyncio
+async def test_rejection_requires_verified_changes_requested_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, client = _mock_approval_dependencies(monkeypatch)
+    args = _decision_args()
+    reviewed = await approvals.decide_high_risk_pull_request(**{**args, "decision": "request_changes"})
+    assert reviewed["decision"] == "request_changes"
+    assert client.posted[0]["json"]["event"] == "REQUEST_CHANGES"
