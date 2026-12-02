@@ -88,7 +88,8 @@ def refresh_configuration(settings: Settings) -> dict[str, object]:
         "unexpected_repository_ids": unexpected_repository_ids,
         "branch": settings.repository_github_branch.strip() or "main",
         "github_token_configured": token_configured,
-        "trigger": "MAST post-audit job aims-audit-pipeline +15 minutes",
+        "trigger": "MAST hive-repositories-monthly-refresh: second Saturday at 19:00 Europe/London",
+        "bootstrap_trigger": "MAST hive-repository-snapshot-bootstrap: daily at 08:05 Europe/London (missing snapshots only)",
         "source_error": source_error,
     }
 

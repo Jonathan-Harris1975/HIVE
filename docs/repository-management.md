@@ -21,6 +21,8 @@ Current Repository Memory and Intelligence are snapshot-specific. Each current a
 
 `POST /v1/repositories/refresh-all` processes configured governed repositories independently. The job is complete only after every configured repository has a terminal result. Each result exposes download and ingestion status plus pipeline component state. The overall job cannot report success while a governed repository has failed or non-current required intelligence.
 
+MAST schedules the full refresh on the second Saturday of each month at 19:00 Europe/London, independently of the AIMS audit. Its daily 08:05 bootstrap calls `POST /v1/repositories/refresh-all?missing_only=true` and does not replace existing snapshots. Estate readiness compares evidence against the registered snapshot, not against the latest GitHub branch head. To verify current GitHub heads before the next scheduled full refresh, use the authenticated full refresh route, poll its returned job, and compare each result's source commit with the corresponding branch head.
+
 After restart/rehydration, snapshot identity is preserved from the durable manifest. Reindex/setup and GitHub refresh must rebuild current Memory/Intelligence rather than allowing an older report to become current by accident.
 
 ## Controlled repository improvements
