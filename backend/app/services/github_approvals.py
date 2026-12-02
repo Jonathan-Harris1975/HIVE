@@ -267,23 +267,24 @@ async def decide_high_risk_pull_request(
     prior = store.get_metadata(item_id=audit_id)
     if not prior.get("ok"):
         raise HTTPException(503, detail="Durable audit history could not be read; no GitHub review was submitted.")
-    if prior.get("item"):
-        item = prior["item"]
-        metadata = item.get("metadata") if isinstance(item, dict) else None
-        if isinstance(metadata, dict) and any((
-            metadata.get("repository") != repository,
-            metadata.get("pull_request") != number,
-            metadata.get("head_sha") != expected_head_sha,
-            metadata.get("decision") != decision,
-        )):
-            raise HTTPException(409, detail="The idempotency key is already bound to a different review request.")
-        if isinstance(metadata, dict) and metadata.get("state") == "submitted":
-            return {"ok": True, "replayed": True, "decision": metadata.get("decision"), "review_url": metadata.get("review_url"), "audit_id": audit_id}
-        raise HTTPException(409, detail="An earlier attempt with this idempotency key is unresolved; refresh GitHub before retrying.")
-
     timeout = httpx.Timeout(15.0, connect=5.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         owner = await _get_owner(client, owner_token, expected_login)
+        if prior.get("item"):
+            item = prior["item"]
+            metadata = item.get("metadata") if isinstance(item, dict) else None
+            if isinstance(metadata, dict) and any((
+                metadata.get("repository") != repository,
+                metadata.get("pull_request") != number,
+                metadata.get("head_sha") != expected_head_sha,
+                metadata.get("decision") != decision,
+                metadata.get("note") != note.strip(),
+                str(metadata.get("authenticated_actor") or "").casefold() != expected_login.casefold(),
+            )):
+                raise HTTPException(409, detail="The idempotency key is already bound to a different review request.")
+            if isinstance(metadata, dict) and metadata.get("state") == "submitted" and metadata.get("github_review_verified") is True:
+                return {"ok": True, "replayed": True, "decision": metadata.get("decision"), "review_url": metadata.get("review_url"), "audit_id": audit_id}
+            raise HTTPException(409, detail="An earlier attempt with this idempotency key is unresolved; refresh GitHub before retrying.")
         fresh = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", settings.github_token.strip())
         if not isinstance(fresh, dict) or fresh.get("state") != "open":
             raise HTTPException(409, detail="The pull request is no longer open; refresh the queue.")
@@ -370,11 +371,31 @@ async def decide_high_risk_pull_request(
             review = response.json()
         except ValueError as exc:
             raise HTTPException(502, detail="GitHub review outcome is unknown. Reconcile GitHub and the audit record before retrying.") from exc
+        review_id = review.get("id") if isinstance(review, dict) else None
+        reviewer = review.get("user") if isinstance(review, dict) else None
+        reviewer_login = reviewer.get("login") if isinstance(reviewer, dict) else None
+        expected_state = "APPROVED" if decision == "approve" else "CHANGES_REQUESTED"
+        if (
+            response.status_code not in {200, 201}
+            or not isinstance(review, dict)
+            or type(review_id) is not int
+            or review_id <= 0
+            or review.get("commit_id") != expected_head_sha
+            or review.get("state") != expected_state
+            or not isinstance(reviewer_login, str)
+            or reviewer_login.casefold() != expected_login.casefold()
+        ):
+            # Keep the existing durable claim unresolved. An ambiguous response
+            # must never be reported as success or allow a duplicate review.
+            raise HTTPException(
+                502, detail="GitHub review could not be verified. Reconcile GitHub and the audit record before retrying."
+            )
         audit_metadata.update({
             "state": "submitted",
+            "github_review_verified": True,
             "submitted_at": datetime.now(UTC).isoformat(),
-            "review_id": review.get("id") if isinstance(review, dict) else None,
-            "review_url": review.get("html_url") if isinstance(review, dict) else None,
+            "review_id": review_id,
+            "review_url": f"https://github.com/{repository}/pull/{number}#pullrequestreview-{review_id}",
         })
         persisted = store.upsert_metadata(item_id=audit_id, lane=_AUDIT_LANE, source_type=_AUDIT_TYPE,
             source_id=f"{repository}#{number}", title=f"{decision.title()}: {repository}#{number}",
