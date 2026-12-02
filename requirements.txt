@@ -32,7 +32,7 @@ attrs==26.1.0
     #   referencing
 beautifulsoup4==4.15.0
     # via -r requirements.in
-boto3==1.44.12
+boto3==1.44.15
     # via
     #   -r requirements.in
     #   litellm
