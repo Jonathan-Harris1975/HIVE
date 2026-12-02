@@ -21,7 +21,7 @@ soupsieve==4.1.3
 filelock==4.3.1
 headroom-ai==0.45.0
 # Keep filelock 4.x compatible; newer LiteLLM pins require filelock<4.
-litellm==1.103.2
+litellm==1.113.0
 # Direct security pin: 1.2.1 fixes GHSA-6v7p-g79w-8964.
 msgpack==1.2.4
 psycopg[binary]==3.3.9
