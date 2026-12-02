@@ -2,7 +2,7 @@
 fastapi==0.165.0
 # Direct pin keeps Starlette above all audited 2026 request/form parsing advisory floors.
 starlette==1.10.0
-uvicorn[standard]==0.54.0
+uvicorn[standard]==0.55.0
 httpx==0.29.0
 # Direct security pin: retain the audited fixes for CVE-2026-63374, CVE-2026-64847 and CVE-2026-63349.
 anyio==4.16.0
