@@ -200,6 +200,87 @@ async def _github_get(
     raise RuntimeError("GitHub retry loop exited unexpectedly")
 
 
+async def _github_targeted_release_runs(
+    client: httpx.AsyncClient,
+    *,
+    encoded_repo: str,
+    branch: str,
+    sha: str,
+    gate_names: tuple[str, ...],
+    deployment_name: str,
+) -> list[dict[str, Any]] | None:
+    """Resolve the latest exact-head release gates without crawling auxiliary runs."""
+
+    actions_url = f"https://api.github.com/repos/{encoded_repo}/actions"
+    definitions = await _github_get(
+        client, f"{actions_url}/workflows", params={"per_page": GITHUB_RUNS_PER_PAGE}
+    )
+    if definitions.status_code != 200 or definitions.links.get("next"):
+        return None
+    payload = definitions.json()
+    workflows = payload.get("workflows") if isinstance(payload, dict) else None
+    if not isinstance(workflows, list):
+        return None
+
+    async def fetch(name: str) -> list[dict[str, Any]] | None:
+        matching = [
+            workflow for workflow in workflows
+            if isinstance(workflow, dict) and workflow.get("name") == name
+        ]
+        if len(matching) != 1 or matching[0].get("state") != "active":
+            return []
+        workflow_id = matching[0].get("id")
+        if type(workflow_id) is not int or workflow_id <= 0:
+            return None
+        next_url = f"{actions_url}/workflows/{workflow_id}/runs"
+        params: dict[str, str | int] | None = {
+            "branch": branch,
+            "head_sha": sha,
+            "per_page": GITHUB_RUNS_PER_PAGE,
+        }
+        skipped_run: dict[str, Any] | None = None
+        for _page in range(GITHUB_RUNS_MAX_PAGES):
+            response = await _github_get(client, next_url, params=params)
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+            runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
+            if not isinstance(runs, list):
+                return None
+            for run in runs:
+                if not isinstance(run, dict) or (
+                    run.get("name") != name
+                    or run.get("workflow_id") != workflow_id
+                    or run.get("head_sha") != sha
+                    or run.get("head_branch") != branch
+                ):
+                    continue
+                if name == deployment_name and (
+                    str(run.get("status") or "").lower() == "completed"
+                    and str(run.get("conclusion") or "").lower() == "skipped"
+                ):
+                    if skipped_run is None:
+                        skipped_run = run
+                    continue
+                return [run]
+            next_link = response.links.get("next", {}).get("url")
+            if not next_link:
+                break
+            # Preserve the exact filter and bound ourselves rather than following arbitrary URLs.
+            params = {
+                "branch": branch,
+                "head_sha": sha,
+                "per_page": GITHUB_RUNS_PER_PAGE,
+                "page": _page + 2,
+            }
+        return [skipped_run] if skipped_run else []
+
+    retrieved = await asyncio.gather(*(fetch(name) for name in gate_names))
+    if any(results is None for results in retrieved):
+        return None
+    return [run for results in retrieved if results is not None for run in results]
+
+
 async def _github_repo_evidence(
     client: httpx.AsyncClient,
     *,
@@ -235,6 +316,8 @@ async def _github_repo_evidence(
             "deployment": {"workflow": DEPLOYMENT_WORKFLOWS[repo_id], "status": "unavailable"},
         }
 
+    deployment_name = DEPLOYMENT_WORKFLOWS[repo_id]
+    gate_names = (*REQUIRED_WORKFLOWS[repo_id], deployment_name)
     runs: list[dict[str, Any]] = []
     exhausted = False
     release_evidence_found = False
@@ -291,20 +374,34 @@ async def _github_repo_evidence(
             additional_workflows_complete = True
             exhausted = True
             break
+        total_count = raw_runs.get("total_count") if isinstance(raw_runs, dict) else None
+        if type(total_count) is int and total_count > GITHUB_RUNS_PER_PAGE * GITHUB_RUNS_MAX_PAGES:
+            break
         next_url = str(next_link)
         next_params = None
 
-    # Missing smoke-only evidence must never degrade an otherwise complete release gate.
+    # Do not let unrelated repair/diagnostic runs bury required exact-head gates.
+    # Missing smoke-only evidence still cannot degrade a complete release gate.
     if not exhausted and not release_evidence_found:
-        return {
-            "configured": True,
-            "state": "DEGRADED",
-            "reason": "GitHub workflow evidence exceeded the safe 1,000-run pagination window.",
-            "sha": sha,
-            "required_workflows": {},
-            "verification_status": "UNAVAILABLE",
-            "deployment": {"workflow": DEPLOYMENT_WORKFLOWS[repo_id], "status": "unavailable"},
-        }
+        targeted_runs = await _github_targeted_release_runs(
+            client,
+            encoded_repo=encoded_repo,
+            branch=branch,
+            sha=sha,
+            gate_names=gate_names,
+            deployment_name=deployment_name,
+        )
+        if targeted_runs is None:
+            return {
+                "configured": True,
+                "state": "DEGRADED",
+                "reason": "GitHub workflow evidence exceeded the safe pagination window; targeted evidence was unavailable.",
+                "sha": sha,
+                "required_workflows": {},
+                "verification_status": "UNAVAILABLE",
+                "deployment": {"workflow": deployment_name, "status": "unavailable"},
+            }
+        runs = targeted_runs + [run for run in runs if run.get("name") not in gate_names]
 
     def latest(name: str, *, allow_skipped_fallback: bool = False) -> dict[str, Any] | None:
         matching = [
@@ -339,7 +436,6 @@ async def _github_repo_evidence(
             "run_id": run.get("id") if run else None,
         }
 
-    deployment_name = DEPLOYMENT_WORKFLOWS[repo_id]
     deployment_run = latest(deployment_name, allow_skipped_fallback=True)
     deployment_state, deployment_status = _run_state(deployment_run)
     gate_states.append(deployment_state)

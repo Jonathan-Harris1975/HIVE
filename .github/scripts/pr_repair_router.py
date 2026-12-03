@@ -411,19 +411,28 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
                 raise RuntimeError("Could not persist exact-head implementation reuse evidence")
         print(f"PR #{number} already has implementation PR #{implementation}; repair that branch instead.")
         return 'implementation-active'
-    trigger_secret = trigger_secret_for(kind)
-    url = os.environ.get(trigger_secret, "")
-    if not valid_kilo_webhook_url(url):
-        raise RuntimeError(f"Configure {trigger_secret} with this repository's Kilo Cloud Agent webhook trigger")
-
     source = pr["html_url"]
-    existing_kilo_pr = pr.get("user", {}).get("login") == KILO_IMPLEMENTER
-    destination = ("Update this existing Kilo PR branch; do not open a replacement PR. " if existing_kilo_pr else
-                   f"Fetch and branch from source PR head {sha}; create one implementation PR to {DEFAULT} "
-                   f"including {source} in its PR body. Preserve the source PR's exact commit ancestry. ")
     blocker_prefixes = tuple(BLOCKER_TRIGGER_SECRETS)
     blocker_prefix = next((prefix for prefix in blocker_prefixes if kind.startswith(prefix)), None)
     blocker_recovery = blocker_prefix is not None
+    head_ref = str(pr.get("head", {}).get("ref", ""))
+    expected_base = str(pr.get("base", {}).get("sha", ""))
+    if (
+        not re.fullmatch(r"[0-9a-f]{40}", sha)
+        or not re.fullmatch(r"[0-9a-f]{40}", expected_base)
+        or not head_ref or head_ref == DEFAULT
+        or re.fullmatch(r"autonomy/repair-[0-9]+", head_ref)
+    ):
+        print(f"PR #{number} has no verifiable non-carrier repair target; no handoff sent.")
+        return "changed-before-dispatch"
+    destination = (
+        f"Update the existing source PR branch {head_ref} in place. "
+        f"Verify the same-repository PR, its unchanged head {sha} and base {expected_base}, and check out that existing branch. "
+        "Only push a normal fast-forward update to that verified head branch, after re-reading the remote head. "
+        "Do not create any branch or pull request, even if the source branch cannot be updated. "
+        "Never force-push, change the PR base or overwrite intervening work. "
+        "Stop and report an exact blocker if the existing branch cannot be safely updated. "
+    )
     if blocker_recovery:
         base_sha = kind[len(blocker_prefix):]
         if not re.fullmatch(r"[0-9a-f]{40}", base_sha):
@@ -434,9 +443,8 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
                 {x.get('name') for x in fresh.get('labels', [])} & {'hold', 'do-not-merge', 'needs-manual-review', 'autonomy:human-hold'}):
             print(f"PR #{number} or its base moved before dispatch; defer to the next sweep.")
             return 'changed-before-dispatch'
-        destination = (
-            f"Update the existing source PR branch {pr['head']['ref']} in place. "
-            f"Fetch current source head {sha} and target base {base_sha}; refuse if either moved. "
+        destination += (
+            f"Fetch the target base {base_sha}; refuse if it moved. "
             "For a merge conflict or behind branch, merge the target base, resolve by preserving both changes' intent, "
             "retain scanner/reporting and safety tests, validate and push a normal fast-forward update. "
             "Never force-push, overwrite unrelated work, or open a replacement PR. "
@@ -461,8 +469,28 @@ def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
         "without opening a speculative PR."
     )
     instruction = machine_contract() + "\n\n" + instruction
+    fresh = pr_details(int(number))
+    if (
+        not fresh
+        or fresh.get("head", {}).get("sha") != sha
+        or fresh.get("head", {}).get("ref") != head_ref
+        or fresh.get("base", {}).get("sha") != expected_base
+        or {x.get("name") for x in fresh.get("labels", [])} & {
+            "hold", "do-not-merge", "needs-manual-review", "autonomy:human-hold",
+            "autonomy:council-freeze", "needs-human-review", "do not merge",
+        }
+    ):
+        print(f"PR #{number} moved or was held before dispatch; no repair request sent.")
+        return "changed-before-dispatch"
+    trigger_secret = trigger_secret_for(kind)
+    url = os.environ.get(trigger_secret, "")
+    if not valid_kilo_webhook_url(url):
+        raise RuntimeError(f"Configure {trigger_secret} with this repository's Kilo Cloud Agent webhook trigger")
+
     payload = {"repository": REPO, "source_pr": source, "source_sha": sha,
-               "kind": kind, "task": instruction, "findings": findings[:12]}
+               "kind": kind, "task": instruction, "findings": findings[:12],
+               "repair_mode": "existing-pr-only", "target_branch": head_ref,
+               "target_base_sha": expected_base, "allow_new_pull_request": False}
     # Persist the deduplication marker before the external side effect. If the
     # acknowledgement update fails after Kilo accepts the request, a rerun still
     # sees this reservation and cannot dispatch a competing repair.

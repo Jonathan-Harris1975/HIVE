@@ -629,3 +629,90 @@ async def test_release_evidence_distinguishes_status_for_every_repository(
     assert result["deployment"]["status"] == "success"
     if expected_state != "GREEN":
         assert target in result["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "state", "verification_status", "expected_deployment_status"),
+    [
+        ("success", "GREEN", "VERIFIED", "success"),
+        ("failed", "BLOCKED", "FAILED", "success"),
+        ("pending", "DEGRADED", "IN_PROGRESS", "success"),
+        ("stale-deployment", "DEGRADED", "UNVERIFIED", "skipped"),
+        ("ambiguous-workflow", "DEGRADED", "AWAITING_EVIDENCE", "success"),
+    ],
+)
+async def test_crowded_exact_head_uses_bounded_workflow_specific_evidence(
+    scenario, state, verification_status, expected_deployment_status,
+):
+    sha = "a" * 40
+    deployment = production_manager.DEPLOYMENT_WORKFLOWS["RAMS"]
+    workflow_ids = dict(enumerate((*production_manager.REQUIRED_WORKFLOWS["RAMS"], deployment), 1))
+    calls = {"aggregate": 0, "targeted": 0}
+
+    def run(workflow_id, run_id, *, branch="main", head=sha, status="completed", conclusion="success"):
+        return {
+            "id": run_id, "workflow_id": workflow_id, "name": workflow_ids[workflow_id],
+            "head_sha": head, "head_branch": branch, "status": status, "conclusion": conclusion,
+        }
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/commits/main"):
+            return httpx.Response(200, json={"sha": sha})
+        if path.endswith("/actions/runs"):
+            calls["aggregate"] += 1
+            return httpx.Response(
+                200,
+                headers={"Link": '<https://api.github.com/repositories/42/actions/runs?page=2>; rel="next"'},
+                json={
+                    "total_count": 2500,
+                    "workflow_runs": [
+                        {"id": 8001, "name": "Auxiliary diagnostics", "head_sha": sha,
+                         "status": "completed", "conclusion": "failure"},
+                        # A global sample cannot override the result from the exact workflow ID.
+                        run(1, 9000),
+                    ],
+                },
+            )
+        if path.endswith("/actions/workflows"):
+            definitions = [
+                {"id": workflow_id, "name": name, "state": "active"}
+                for workflow_id, name in workflow_ids.items()
+            ]
+            if scenario == "ambiguous-workflow":
+                definitions += [{"id": 99, "name": workflow_ids[1], "state": "active"}]
+            return httpx.Response(200, json={"workflows": definitions})
+        calls["targeted"] += 1
+        assert request.url.params["branch"] == "main"
+        assert request.url.params["head_sha"] == sha
+        workflow_id = int(path.rsplit("/", 2)[-2])
+        if workflow_ids[workflow_id] == deployment:
+            return httpx.Response(200, json={"workflow_runs": [
+                run(workflow_id, 1100, conclusion="skipped"),
+                run(workflow_id, 1099, head="b" * 40),
+                run(workflow_id, 1098, branch="untrusted-topic"),
+                *([] if scenario == "stale-deployment" else [run(workflow_id, 1097)]),
+            ]})
+        outcome = "failure" if scenario == "failed" and workflow_id == 1 else "success"
+        rows = [
+            run(workflow_id, 799, status="in_progress", conclusion=None)
+        ] if scenario == "pending" and workflow_id == 1 else []
+        return httpx.Response(200, json={"workflow_runs": [
+            *rows, run(workflow_id, workflow_id + 700, conclusion=outcome),
+        ]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await production_manager._github_repo_evidence(
+            client, repo_id="RAMS", branch="main",
+        )
+
+    assert calls == {"aggregate": 1, "targeted": 4 if scenario == "ambiguous-workflow" else 5}
+    assert result["state"] == state
+    assert result["verification_status"] == verification_status
+    assert result["deployment"]["status"] == expected_deployment_status
+    assert result["deployment"]["run_id"] == (1100 if scenario == "stale-deployment" else 1097)
+    assert result["additional_workflows_complete"] is False
+    assert result["additional_workflow_failures"] == [
+        {"workflow": "Auxiliary diagnostics", "status": "failure", "run_id": 8001},
+    ]

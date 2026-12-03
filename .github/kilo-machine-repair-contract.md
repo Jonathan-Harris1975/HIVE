@@ -15,7 +15,7 @@ Before editing:
 - if the source head or default branch moved, re-fetch and re-evaluate before editing;
 - if the requested repair is stale, already fixed, superseded or non-reproducible, stop and report that instead of making speculative changes.
 
-For a source PR repair, update an existing authorised Kilo implementation branch in place when the task says to do so; otherwise create exactly one implementation PR against the default branch and include the exact source_pr URL in its body.
+For an existing source PR, the only permitted target is its current same-repository head branch, on the supplied exact head and base. Update it in place with a fast-forward push after re-verifying both tips. Do not create a branch or another PR. If you cannot safely write to that one existing branch, report the blocker without opening a replacement. The separate carrier-only path below applies only to a default-branch incident with no implementation PR.
 
 For a carrier PR repair, treat the carrier as failure evidence rather than implementation code. Create exactly one implementation branch and PR for the verified defect, and include the exact carrier_pr URL in its body.
 
