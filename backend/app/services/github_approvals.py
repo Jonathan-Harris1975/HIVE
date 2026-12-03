@@ -58,6 +58,19 @@ def _allowed_repositories(settings: Settings) -> dict[str, str]:
     }
 
 
+def _pilot_target(settings: Settings) -> tuple[str, int, str] | None:
+    raw = settings.github_risk_approvals_pilot_target.strip()
+    if not raw:
+        return None
+    match = re.fullmatch(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})@([0-9a-fA-F]{40})", raw)
+    if not match:
+        raise HTTPException(503, detail="GitHub approval pilot target is invalid; no review is available.")
+    repository, number, sha = match.groups()
+    if repository not in _allowed_repositories(settings).values():
+        raise HTTPException(503, detail="GitHub approval pilot target is outside the governed repositories.")
+    return repository, int(number), sha.lower()
+
+
 async def _get_json(client: httpx.AsyncClient, url: str, token: str) -> Any:
     try:
         response = await client.get(url, headers=_headers(token))
@@ -122,7 +135,19 @@ async def list_high_risk_pull_requests(settings: Settings) -> dict[str, Any]:
     repositories = _allowed_repositories(settings)
     if not repositories:
         return {"ok": False, "error_code": "github_sources_not_configured", "message": "No governed GitHub repositories are configured."}
+    pilot = _pilot_target(settings)
     timeout = httpx.Timeout(15.0, connect=5.0)
+    if pilot:
+        slug, number, sha = pilot
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            pr = await _get_json(client, f"{GITHUB_API}/repos/{slug}/pulls/{number}", token)
+        item = _summary(slug, pr) if isinstance(pr, dict) and _is_high_risk(pr) else None
+        items = [item] if item and (item["number"], item["state"], item["head_sha"].lower()) == (number, "open", sha) else []
+        return {
+            "ok": True, "items": items, "count": len(items), "repositories_checked": 1,
+            "checked_at": datetime.now(UTC).isoformat(), "source": "live_github_api",
+            "decision_policy": "Production pilot: only the configured repository, PR and exact head can be reviewed.",
+        }
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             batches = await asyncio.gather(*(
@@ -249,6 +274,9 @@ async def decide_high_risk_pull_request(
     repos = set(_allowed_repositories(settings).values())
     if repository not in repos:
         raise HTTPException(404, detail="Repository is outside the governed ecosystem.")
+    pilot = _pilot_target(settings)
+    if pilot is not None and pilot != (repository, number, expected_head_sha.lower()):
+        raise HTTPException(403, detail="This PR or commit is outside the GitHub approval pilot.")
     expected_login = settings.github_owner_login.strip()
     if not _SAFE_LOGIN.fullmatch(expected_login):
         return {"ok": False, "error_code": "owner_login_not_configured", "message": "GITHUB_OWNER_LOGIN is not configured."}

@@ -59,7 +59,7 @@ Important configuration groups include:
 - **Embeddings:** `EMBEDDINGS_ENABLED`, `EMBEDDINGS_PROVIDER`, `EMBEDDINGS_ACCOUNT_ID`, `EMBEDDINGS_API_TOKEN`, `EMBEDDINGS_MODEL`, dimensions, timeout and batch-size settings.
 - **Persistence:** production database settings, optional D1, and the private R2 Model Registry pending-operation lane/prefix.
 - **Retrieval/providers:** OpenRouter, Vectorize, AI Search and optional compatible-provider settings.
-- **GitHub owner reviews:** `GITHUB_TOKEN` provides server-side read/check access; `GITHUB_OWNER_LOGIN` pins the only eligible human reviewer; `GITHUB_RISK_APPROVALS_ENABLED` remains false until owner-authenticated non-production acceptance passes. The OAuth client ID/secret live in HIVE-UI Worker configuration, never in HIVE or Vite variables.
+- **GitHub owner reviews:** `GITHUB_TOKEN` provides server-side read/check access; `GITHUB_OWNER_LOGIN` pins the only eligible human reviewer; `GITHUB_RISK_APPROVALS_ENABLED` remains false until owner-authenticated non-production acceptance passes. The OAuth client ID/secret live in HIVE-UI Worker configuration, never in HIVE or Vite variables. For an explicitly authorised live pilot, configure `GITHUB_RISK_APPROVALS_PILOT_TARGET=owner/repo#number@full-head-sha` before enabling the flags. The queue and all review writes are restricted to that exact PR and revision. Use a governed PR not authored by the approving owner. Disable both flags after the pilot; clearing the target while enabled restores the broader governed queue.
 
 Never put live provider/storage/database credentials in repository files, browser-exposed variables, logs or test fixtures. Deterministic tests use mocks/stubs only.
 
