@@ -73,4 +73,6 @@ The Production Manager deliberately reuses the controls already in place:
 - HIVE operational-event ingestion;
 - Repository QA/Council/Intelligence evidence.
 
+High-volume repair or diagnostic runs can exceed the aggregate workflow-history window for a single commit. HIVE then checks the named required workflows by their unique active GitHub workflow IDs, still restricted to the exact branch and SHA. Only the separate, non-gating workflow diagnostics are marked incomplete; unavailable, ambiguous or non-green release evidence cannot certify production.
+
 This avoids a second source of truth. HIVE is the production authority; the underlying checks remain the evidence.
