@@ -360,6 +360,53 @@ async def test_pilot_queue_is_exact_head_and_does_not_scan_other_repositories(mo
 
 
 @pytest.mark.asyncio
+async def test_estate_visibility_does_not_extend_pilot_review_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    slugs = ["Jonathan-Harris1975/HIVE", "Jonathan-Harris1975/MAST"]
+    monkeypatch.setattr(approvals, "github_sources", lambda _: dict(zip(["hive", "mast"], slugs, strict=True)))
+    monkeypatch.setattr(approvals.httpx, "AsyncClient", lambda **_: _FakeClientContext(None))
+
+    async def page(_client: Any, url: str, _token: str) -> list[dict[str, Any]]:
+        assert "state=open" in url
+        if "/HIVE/" in url:
+            return [_pr()]
+        return [{**_pr(head="b" * 40), "number": 43, "html_url": f"https://github.com/{slugs[1]}/pull/43"}]
+
+    monkeypatch.setattr(approvals, "_get_json", page)
+    settings = Settings(
+        github_token="read-token",
+        github_risk_approvals_enabled=True,
+        github_risk_approvals_pilot_target=f"{slugs[0]}#42@{HEAD}",
+    )
+    result = await approvals.list_high_risk_pull_requests(settings, include_read_only=True)
+    assert result["repositories_checked"] == 2
+    assert [(item["number"], item["review_in_hive"]) for item in result["items"]] == [(42, True), (43, False)]
+
+    async def incomplete(_client: Any, url: str, _token: str) -> Any:
+        return [_pr()] if "/HIVE/" in url else None
+
+    monkeypatch.setattr(approvals, "_get_json", incomplete)
+    result = await approvals.list_high_risk_pull_requests(settings, include_read_only=True)
+    assert result["error_code"] == "github_read_failed"
+    assert "count" not in result
+
+
+@pytest.mark.asyncio
+async def test_repo_queue_finds_high_risk_review_beyond_first_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    requested: list[str] = []
+
+    async def page(_client: Any, url: str, _token: str) -> list[dict[str, Any]]:
+        requested.append(url)
+        if url.endswith("&page=1"):
+            return [{**_pr(labels=["routine"]), "number": number} for number in range(1, 101)]
+        return [{**_pr(), "number": 101}]
+
+    monkeypatch.setattr(approvals, "_get_json", page)
+    rows = await approvals._list_repo_prs(None, "read-token", "Jonathan-Harris1975/HIVE")
+    assert [item["number"] for item in rows] == [101]
+    assert len(requested) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("target", "status"), [
     ("Jonathan-Harris1975/HIVE#43@" + HEAD, 403),
     ("Jonathan-Harris1975/HIVE#42@" + "b" * 40, 403),
