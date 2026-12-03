@@ -342,3 +342,39 @@ async def test_rejection_requires_verified_changes_requested_state(monkeypatch: 
     reviewed = await approvals.decide_high_risk_pull_request(**{**args, "decision": "request_changes"})
     assert reviewed["decision"] == "request_changes"
     assert client.posted[0]["json"]["event"] == "REQUEST_CHANGES"
+
+@pytest.mark.asyncio
+async def test_pilot_queue_is_exact_head_and_does_not_scan_other_repositories(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeGitHub()
+    monkeypatch.setattr(approvals.httpx, "AsyncClient", lambda **_: _FakeClientContext(fake))
+    settings = Settings(
+        github_token="read-token",
+        github_risk_approvals_enabled=True,
+        github_risk_approvals_pilot_target=f"Jonathan-Harris1975/HIVE#42@{HEAD}",
+    )
+    result = await approvals.list_high_risk_pull_requests(settings)
+    assert result["count"] == 1
+    assert result["repositories_checked"] == 1
+    fake.pr = _pr(head="b" * 40)
+    assert (await approvals.list_high_risk_pull_requests(settings))["count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("target", "status"), [
+    ("Jonathan-Harris1975/HIVE#43@" + HEAD, 403),
+    ("Jonathan-Harris1975/HIVE#42@" + "b" * 40, 403),
+    ("invalid", 503),
+    ("outside/repo#42@" + HEAD, 503),
+])
+async def test_pilot_refuses_out_of_scope_before_any_external_work(target: str, status: int) -> None:
+    settings = Settings(
+        github_risk_approvals_enabled=True,
+        github_risk_approvals_pilot_target=target,
+    )
+    with pytest.raises(HTTPException) as exc:
+        await approvals.decide_high_risk_pull_request(
+            settings=settings, owner_token="", repository="Jonathan-Harris1975/HIVE",
+            number=42, expected_head_sha=HEAD, decision="approve",
+            note="Pilot review", idempotency_key="pilot-test-key-0001", request_id="test",
+        )
+    assert exc.value.status_code == status
