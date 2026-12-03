@@ -88,10 +88,16 @@ async def _get_json(client: httpx.AsyncClient, url: str, token: str) -> Any:
 
 
 async def _list_repo_prs(client: httpx.AsyncClient, token: str, slug: str) -> list[dict[str, Any]]:
-    payload = await _get_json(client, f"{GITHUB_API}/repos/{slug}/pulls?state=open&per_page=100", token)
-    if not isinstance(payload, list):
-        return []
-    return [item for item in payload if isinstance(item, dict) and _is_high_risk(item)]
+    items: list[dict[str, Any]] = []
+    for page in range(1, 11):
+        url = f"{GITHUB_API}/repos/{slug}/pulls?state=open&per_page=100&page={page}"
+        payload = await _get_json(client, url, token)
+        if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
+            raise ValueError("Incomplete GitHub pull request list.")
+        items.extend(item for item in payload if _is_high_risk(item) and not item.get("draft"))
+        if len(payload) < 100:
+            return items
+    raise ValueError("GitHub pull request page limit reached.")
 
 
 def _summary(slug: str, pr: dict[str, Any]) -> dict[str, Any] | None:
@@ -126,7 +132,9 @@ def _summary(slug: str, pr: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-async def list_high_risk_pull_requests(settings: Settings) -> dict[str, Any]:
+async def list_high_risk_pull_requests(
+    settings: Settings, *, include_read_only: bool = False,
+) -> dict[str, Any]:
     if not settings.github_risk_approvals_enabled:
         return {"ok": False, "error_code": "github_risk_approvals_disabled", "message": "The owner-authenticated high-risk review feature is disabled pending production acceptance."}
     token = settings.github_token.strip()
@@ -137,7 +145,7 @@ async def list_high_risk_pull_requests(settings: Settings) -> dict[str, Any]:
         return {"ok": False, "error_code": "github_sources_not_configured", "message": "No governed GitHub repositories are configured."}
     pilot = _pilot_target(settings)
     timeout = httpx.Timeout(15.0, connect=5.0)
-    if pilot:
+    if pilot and not include_read_only:
         slug, number, sha = pilot
         async with httpx.AsyncClient(timeout=timeout) as client:
             pr = await _get_json(client, f"{GITHUB_API}/repos/{slug}/pulls/{number}", token)
@@ -149,22 +157,39 @@ async def list_high_risk_pull_requests(settings: Settings) -> dict[str, Any]:
             "decision_policy": "Production pilot: only the configured repository, PR and exact head can be reviewed.",
         }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            batches = await asyncio.gather(*(
-                _list_repo_prs(client, token, slug) for slug in repositories.values()
-            ))
-    except (httpx.HTTPError, ValueError) as exc:
-        return {"ok": False, "error_code": "github_read_failed", "message": "High-risk PR state could not be refreshed from GitHub.", "detail": str(exc)[:300]}
-    items = [summary for slug, prs in zip(repositories.values(), batches, strict=True) for pr in prs if (summary := _summary(slug, pr))]
-    items.sort(key=lambda item: (item["repository"].casefold(), item["number"]))
+        async with asyncio.timeout(12), httpx.AsyncClient(timeout=timeout) as client:
+            batches = await asyncio.gather(
+                *(_list_repo_prs(client, token, slug) for slug in repositories.values()),
+                return_exceptions=True,
+            )
+        indexed: dict[tuple[str, int], dict[str, Any]] = {}
+        for slug, prs in zip(repositories.values(), batches, strict=True):
+            if isinstance(prs, BaseException):
+                raise ValueError("Could not list all governed repositories.") from prs
+            for pr in prs:
+                item = _summary(slug, pr)
+                if not item or item["state"] != "open":
+                    raise ValueError("Incomplete GitHub review target.")
+                exact = (slug, item["number"], item["head_sha"].lower())
+                item["review_in_hive"] = pilot is None or pilot == exact
+                key = (slug, item["number"])
+                if key in indexed and indexed[key]["head_sha"] != item["head_sha"]:
+                    raise ValueError("GitHub review target moved while listing.")
+                indexed[key] = item
+    except (HTTPException, httpx.HTTPError, TimeoutError, ValueError):
+        return {"ok": False, "error_code": "github_read_failed", "message": "High-risk PR state could not be refreshed from GitHub."}
     return {
         "ok": True,
-        "items": items,
-        "count": len(items),
+        "items": sorted(indexed.values(), key=lambda item: (item["repository"].casefold(), item["number"])),
+        "count": len(indexed),
         "repositories_checked": len(repositories),
         "checked_at": datetime.now(UTC).isoformat(),
         "source": "live_github_api",
-        "decision_policy": "Owner OAuth identity, high-risk label and exact current head SHA are revalidated immediately before a review is submitted.",
+        "decision_policy": (
+            "Production pilot: only its exact target can be reviewed in HIVE. Review other items on GitHub."
+            if pilot else
+            "Owner OAuth identity, high-risk label and exact current head SHA are revalidated immediately before a review is submitted."
+        ),
     }
 
 

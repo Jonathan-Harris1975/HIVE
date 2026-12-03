@@ -24,9 +24,12 @@ class GitHubRiskDecisionRequest(BaseModel):
 
 
 @router.get("/github-approvals")
-async def github_approval_queue(settings: Settings = Depends(get_settings)) -> dict[str, object]:
+async def github_approval_queue(
+    include_read_only: bool = Query(False),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
     """Return a freshly fetched queue of explicitly labelled high-risk PRs."""
-    return await list_high_risk_pull_requests(settings)
+    return await list_high_risk_pull_requests(settings, include_read_only=include_read_only)
 
 
 @router.get("/github-approvals/audit")
