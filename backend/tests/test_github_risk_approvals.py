@@ -425,3 +425,49 @@ async def test_pilot_refuses_out_of_scope_before_any_external_work(target: str, 
             note="Pilot review", idempotency_key="pilot-test-key-0001", request_id="test",
         )
     assert exc.value.status_code == status
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides", [
+    {"draft": True},
+    {"user": {"login": "jonathan-harris1975"}},
+    {"user": None},
+])
+async def test_ineligible_owner_review_target_is_rejected_before_audit_claim(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any]
+) -> None:
+    store, client = _mock_approval_dependencies(monkeypatch)
+    client.pr = {**_pr(), **overrides}
+    with pytest.raises(HTTPException) as exc:
+        await approvals.decide_high_risk_pull_request(**_decision_args())
+    assert exc.value.status_code == 409
+    assert not client.posted
+    assert not store.items
+
+
+@pytest.mark.asyncio
+async def test_full_governed_queue_can_expose_all_eight_repositories(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        github_token="read-token",
+        github_risk_approvals_enabled=True,
+        github_risk_approvals_pilot_target="",
+    )
+    expected = {
+        "AIMS", "AIMS-UI", "MAST", "HIVE", "HIVE-UI", "RAMS", "IRS",
+        "jonathan-harris-website",
+    }
+    sources = approvals._allowed_repositories(settings)
+    assert {slug.split("/", 1)[1] for slug in sources.values()} == expected
+    monkeypatch.setattr(approvals.httpx, "AsyncClient", lambda **_: _FakeClientContext(None))
+
+    async def page(_client: Any, url: str, _token: str) -> list[dict[str, Any]]:
+        slug = url.split("/repos/", 1)[1].split("/pulls?", 1)[0]
+        return [{**_pr(), "html_url": f"https://github.com/{slug}/pull/42"}]
+
+    monkeypatch.setattr(approvals, "_get_json", page)
+    result = await approvals.list_high_risk_pull_requests(settings, include_read_only=True)
+    assert result["ok"] is True
+    assert result["repositories_checked"] == result["count"] == 8
+    assert all(item["review_in_hive"] for item in result["items"])
+
