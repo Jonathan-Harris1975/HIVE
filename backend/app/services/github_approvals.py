@@ -341,6 +341,14 @@ async def decide_high_risk_pull_request(
         fresh = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", settings.github_token.strip())
         if not isinstance(fresh, dict) or fresh.get("state") != "open":
             raise HTTPException(409, detail="The pull request is no longer open; refresh the queue.")
+        if fresh.get("draft"):
+            raise HTTPException(409, detail="Draft pull requests cannot receive a high-risk decision.")
+        author = fresh.get("user")
+        author_login = author.get("login") if isinstance(author, dict) else None
+        if not isinstance(author_login, str) or not author_login:
+            raise HTTPException(409, detail="The pull request author could not be verified.")
+        if author_login.casefold() == expected_login.casefold():
+            raise HTTPException(409, detail="GitHub does not permit owners to review their own pull requests.")
         actual_head = fresh.get("head", {}).get("sha") if isinstance(fresh.get("head"), dict) else None
         if actual_head != expected_head_sha:
             raise HTTPException(409, detail="The pull request head changed. Refresh the queue and review the new SHA.")
