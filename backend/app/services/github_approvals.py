@@ -10,6 +10,7 @@ import httpx
 from fastapi import HTTPException
 
 from app.core.config import Settings
+from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES
 from app.services.repository_refresh import github_sources
 from app.storage.d1 import D1MetadataStore
 
@@ -24,6 +25,7 @@ _HIGH_RISK_LABELS = {
 _SAFE_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SAFE_SHA = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _SAFE_LOGIN = re.compile(r"^[A-Za-z0-9-]{1,39}$")
+_GOVERNED_WRITE_REPOSITORIES = frozenset(slug.casefold() for slug in DEFAULT_GITHUB_SOURCES.values())
 _AUDIT_LANE = "github_pr_risk_approvals"
 _AUDIT_TYPE = "github_pr_risk_approval"
 
@@ -66,9 +68,33 @@ def _pilot_target(settings: Settings) -> tuple[str, int, str] | None:
     if not match:
         raise HTTPException(503, detail="GitHub approval pilot target is invalid; no review is available.")
     repository, number, sha = match.groups()
-    if repository not in _allowed_repositories(settings).values():
+    if (
+        repository not in _allowed_repositories(settings).values()
+        or repository.casefold() not in _GOVERNED_WRITE_REPOSITORIES
+    ):
         raise HTTPException(503, detail="GitHub approval pilot target is outside the governed repositories.")
     return repository, int(number), sha.lower()
+
+
+def _write_scope(settings: Settings) -> tuple[str, tuple[str, int, str] | None]:
+    pilot = _pilot_target(settings)
+    if pilot and settings.github_risk_approvals_governed_writes_enabled:
+        # Keep visibility if possible, but never broaden a configured pilot implicitly.
+        return "read_only", None
+    if pilot:
+        return "pilot", pilot
+    if settings.github_risk_approvals_governed_writes_enabled:
+        return "governed", None
+    return "read_only", None
+
+
+def _review_in_hive(
+    mode: str, pilot: tuple[str, int, str] | None, item: dict[str, Any],
+) -> bool:
+    if item["base_branch"] != "main" or item["repository"].casefold() not in _GOVERNED_WRITE_REPOSITORIES:
+        return False
+    exact = (item["repository"], item["number"], item["head_sha"].lower())
+    return mode == "governed" or (mode == "pilot" and pilot == exact)
 
 
 async def _get_json(client: httpx.AsyncClient, url: str, token: str) -> Any:
@@ -143,17 +169,20 @@ async def list_high_risk_pull_requests(
     repositories = _allowed_repositories(settings)
     if not repositories:
         return {"ok": False, "error_code": "github_sources_not_configured", "message": "No governed GitHub repositories are configured."}
-    pilot = _pilot_target(settings)
+    write_scope, pilot = _write_scope(settings)
     timeout = httpx.Timeout(15.0, connect=5.0)
     if pilot and not include_read_only:
         slug, number, sha = pilot
         async with httpx.AsyncClient(timeout=timeout) as client:
             pr = await _get_json(client, f"{GITHUB_API}/repos/{slug}/pulls/{number}", token)
-        item = _summary(slug, pr) if isinstance(pr, dict) and _is_high_risk(pr) else None
+        item = _summary(slug, pr) if isinstance(pr, dict) and _is_high_risk(pr) and not pr.get("draft") else None
+        if item:
+            item["review_in_hive"] = _review_in_hive(write_scope, pilot, item)
         items = [item] if item and (item["number"], item["state"], item["head_sha"].lower()) == (number, "open", sha) else []
         return {
             "ok": True, "items": items, "count": len(items), "repositories_checked": 1,
             "checked_at": datetime.now(UTC).isoformat(), "source": "live_github_api",
+            "write_scope": write_scope,
             "decision_policy": "Production pilot: only the configured repository, PR and exact head can be reviewed.",
         }
     try:
@@ -170,8 +199,7 @@ async def list_high_risk_pull_requests(
                 item = _summary(slug, pr)
                 if not item or item["state"] != "open":
                     raise ValueError("Incomplete GitHub review target.")
-                exact = (slug, item["number"], item["head_sha"].lower())
-                item["review_in_hive"] = pilot is None or pilot == exact
+                item["review_in_hive"] = _review_in_hive(write_scope, pilot, item)
                 key = (slug, item["number"])
                 if key in indexed and indexed[key]["head_sha"] != item["head_sha"]:
                     raise ValueError("GitHub review target moved while listing.")
@@ -185,11 +213,12 @@ async def list_high_risk_pull_requests(
         "repositories_checked": len(repositories),
         "checked_at": datetime.now(UTC).isoformat(),
         "source": "live_github_api",
-        "decision_policy": (
-            "Production pilot: only its exact target can be reviewed in HIVE. Review other items on GitHub."
-            if pilot else
-            "Owner OAuth identity, high-risk label and exact current head SHA are revalidated immediately before a review is submitted."
-        ),
+        "write_scope": write_scope,
+        "decision_policy": {
+            "pilot": "Production pilot: only its exact target can be reviewed in HIVE.",
+            "governed": "HIVE verifies owner identity, high-risk label and exact head before recording a review. Repository automation handles eligible merges.",
+            "read_only": "HIVE review writes are not enabled. The queue is read-only.",
+        }[write_scope],
     }
 
 
@@ -297,10 +326,12 @@ async def decide_high_risk_pull_request(
         raise HTTPException(422, detail="A concise review note is required (maximum 1000 characters).")
 
     repos = set(_allowed_repositories(settings).values())
-    if repository not in repos:
+    if repository not in repos or repository.casefold() not in _GOVERNED_WRITE_REPOSITORIES:
         raise HTTPException(404, detail="Repository is outside the governed ecosystem.")
-    pilot = _pilot_target(settings)
-    if pilot is not None and pilot != (repository, number, expected_head_sha.lower()):
+    write_scope, pilot = _write_scope(settings)
+    if write_scope == "read_only":
+        raise HTTPException(403, detail="HIVE review writes are not enabled for governed repositories.")
+    if write_scope == "pilot" and pilot != (repository, number, expected_head_sha.lower()):
         raise HTTPException(403, detail="This PR or commit is outside the GitHub approval pilot.")
     expected_login = settings.github_owner_login.strip()
     if not _SAFE_LOGIN.fullmatch(expected_login):
@@ -347,8 +378,12 @@ async def decide_high_risk_pull_request(
         author_login = author.get("login") if isinstance(author, dict) else None
         if not isinstance(author_login, str) or not author_login:
             raise HTTPException(409, detail="The pull request author could not be verified.")
-        if author_login.casefold() == expected_login.casefold():
-            raise HTTPException(409, detail="GitHub does not permit owners to review their own pull requests.")
+        owner_authored = author_login.casefold() == expected_login.casefold()
+        if owner_authored and (decision != "approve" or write_scope != "governed"):
+            raise HTTPException(409, detail="GitHub does not permit this review on your own pull request.")
+        head_repo = fresh.get("head", {}).get("repo") if isinstance(fresh.get("head"), dict) else None
+        if owner_authored and (not isinstance(head_repo, dict) or head_repo.get("full_name") != repository):
+            raise HTTPException(409, detail="Owner approval commands require a branch in the same repository.")
         actual_head = fresh.get("head", {}).get("sha") if isinstance(fresh.get("head"), dict) else None
         if actual_head != expected_head_sha:
             raise HTTPException(409, detail="The pull request head changed. Refresh the queue and review the new SHA.")
@@ -401,14 +436,22 @@ async def decide_high_risk_pull_request(
             "commit_id": expected_head_sha,
             "event": event,
             "body": (
-                f"Trusted autonomy owner decision for exact head `{expected_head_sha}`.\n\n"
+                (f"<!-- hive-approved-merge:{expected_head_sha} -->\n" if decision == "approve" else "")
+                + f"Trusted autonomy owner decision for exact head `{expected_head_sha}`.\n\n"
                 f"{note.strip()}\n\n"
                 f"HIVE checked exact-head CI immediately before submission: {status_message}"
             ),
         }
+        decision_path = f"pulls/{number}/reviews"
+        if owner_authored:
+            # GitHub disallows self-review. Record the explicit owner action
+            # using the exact-head command understood by repository admission.
+            # Keep the review note in the durable audit, not in this comment.
+            decision_path = f"issues/{number}/comments"
+            payload = {"body": f"/risk-approve-and-merge {expected_head_sha}"}
         try:
             response = await client.post(
-                f"{GITHUB_API}/repos/{repository}/pulls/{number}/reviews",
+                f"{GITHUB_API}/repos/{repository}/{decision_path}",
                 headers=_headers(owner_token),
                 json=payload,
             )
@@ -441,8 +484,10 @@ async def decide_high_risk_pull_request(
             or not isinstance(review, dict)
             or type(review_id) is not int
             or review_id <= 0
-            or review.get("commit_id") != expected_head_sha
-            or review.get("state") != expected_state
+            or (owner_authored and review.get("body") != payload["body"])
+            or (not owner_authored and (
+                review.get("commit_id") != expected_head_sha or review.get("state") != expected_state
+            ))
             or not isinstance(reviewer_login, str)
             or reviewer_login.casefold() != expected_login.casefold()
         ):
@@ -451,12 +496,14 @@ async def decide_high_risk_pull_request(
             raise HTTPException(
                 502, detail="GitHub review could not be verified. Reconcile GitHub and the audit record before retrying."
             )
+        receipt_anchor = "issuecomment" if owner_authored else "pullrequestreview"
         audit_metadata.update({
             "state": "submitted",
+            "github_decision_kind": "owner_approval_comment" if owner_authored else "review",
             "github_review_verified": True,
             "submitted_at": datetime.now(UTC).isoformat(),
             "review_id": review_id,
-            "review_url": f"https://github.com/{repository}/pull/{number}#pullrequestreview-{review_id}",
+            "review_url": f"https://github.com/{repository}/pull/{number}#{receipt_anchor}-{review_id}",
         })
         persisted = store.upsert_metadata(item_id=audit_id, lane=_AUDIT_LANE, source_type=_AUDIT_TYPE,
             source_id=f"{repository}#{number}", title=f"{decision.title()}: {repository}#{number}",

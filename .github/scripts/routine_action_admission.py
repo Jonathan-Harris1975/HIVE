@@ -17,11 +17,19 @@ SHA = re.compile(r"[0-9a-f]{40}")
 WORKFLOW = re.compile(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml")
 
 
+HARDEN_RUNNER = "step-security/harden-runner"
+HARDEN_RELEASE = re.compile(r"v2\.[0-9]+\.[0-9]+")
+HARDEN_LINE = re.compile(
+    r"(?P<prefix>[ \t]*(?:- )?uses:[ \t]+)"
+    r"step-security/harden-runner@(?P<sha>[0-9a-f]{40}) # v2(?P<end>\r?\n?)"
+)
+
+
 def version(tag):
     return tuple(int(n) for n in tag[1:].split("."))
 
 
-def action_pin_updates(before, after):
+def action_pin_updates(before, after, harden_release=None):
     """Return exact changed action/tag/SHA tuples, or None for any other edit."""
     old, new = before.splitlines(keepends=True), after.splitlines(keepends=True)
     if len(old) != len(new):
@@ -32,7 +40,16 @@ def action_pin_updates(before, after):
             continue
         left, right = ACTION_LINE.fullmatch(a), ACTION_LINE.fullmatch(b)
         if not left or not right:
-            return None
+            left, right = HARDEN_LINE.fullmatch(a), HARDEN_LINE.fullmatch(b)
+            if (harden_release is None or not left or not right
+                    or any(left[k] != right[k] for k in ("prefix", "end"))
+                    or left["sha"] == right["sha"]):
+                return None
+            old_tag, new_tag = (harden_release(m["sha"]) for m in (left, right))
+            if not old_tag or not new_tag or version(new_tag) <= version(old_tag):
+                return None
+            updates.add((HARDEN_RUNNER, new_tag, right["sha"]))
+            continue
         if any(left[k] != right[k] for k in ("prefix", "action", "end")):
             return None
         previous, proposed = version(left["tag"]), version(right["tag"])
@@ -51,6 +68,54 @@ def tag_matches(get, upstream, tag, expected_sha):
             return False
         obj = get(f"/repos/{upstream}/git/tags/{obj['sha']}")["object"]
     return False
+
+
+def harden_runner_release_resolver(get):
+    """Resolve a rolling-comment pin to one signed, immutable v2 release."""
+    tag_rows = None
+    cache = {}
+
+    def resolve(sha):
+        nonlocal tag_rows
+        if sha in cache:
+            return cache[sha]
+        if tag_rows is None:
+            tag_rows = []
+            for page in range(1, 5):
+                path = f"/repos/{HARDEN_RUNNER}/tags?per_page=100&page={page}"
+                batch = get(path)
+                if not isinstance(batch, list) or len(batch) > 100:
+                    raise ValueError("invalid harden-runner tag list")
+                tag_rows.extend(batch)
+                if len(batch) < 100:
+                    break
+            else:
+                raise ValueError("harden-runner tag list exceeded proof budget")
+        tags = {
+            row["name"] for row in tag_rows
+            if HARDEN_RELEASE.fullmatch(row["name"]) and row["commit"]["sha"] == sha
+        }
+        if len(tags) != 1:
+            cache[sha] = None
+            return None
+        tag = tags.pop()
+        release = get(f"/repos/{HARDEN_RUNNER}/releases/tags/{tag}")
+        commit = get(f"/repos/{HARDEN_RUNNER}/git/commits/{sha}")
+        verification = commit.get("verification", {})
+        cache[sha] = tag if (
+            release.get("tag_name") == tag
+            and release.get("immutable") is True
+            and release.get("draft") is False
+            and release.get("prerelease") is False
+            and release.get("published_at")
+            and commit.get("sha") == sha
+            and verification.get("verified") is True
+            and verification.get("reason") == "valid"
+            and tag_matches(get, HARDEN_RUNNER, tag, sha)
+        ) else None
+        return cache[sha]
+
+    return resolve
 
 
 def workflow_tree(get, repo, commit):
@@ -105,10 +170,13 @@ def verified_routine_action_update(pr, paths, get, repo, default_branch):
         return False
     before = workflow_tree(get, repo, base_sha)
     after = workflow_tree(get, repo, head_sha)
+    harden_release = harden_runner_release_resolver(get)
     updates = set()
     for path in paths:
         name = path.rsplit("/", 1)[-1]
-        changes = action_pin_updates(blob_text(get, repo, before[name]), blob_text(get, repo, after[name]))
+        changes = action_pin_updates(
+            blob_text(get, repo, before[name]), blob_text(get, repo, after[name]), harden_release
+        )
         if not changes:
             return False
         updates.update(changes)

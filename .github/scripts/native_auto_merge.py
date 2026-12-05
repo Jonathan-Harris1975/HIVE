@@ -7,6 +7,7 @@ current admission or hold condition no longer authorizes merging.
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -113,33 +114,99 @@ def merge_method() -> str:
     return "SQUASH"
 
 
-def enable(pr_node_id: str, number: int, sha: str) -> bool:
+def required_admission_rule_active() -> bool:
+    branch = urllib.parse.quote(DEFAULT_BRANCH, safe="")
+    rules = request("GET", f"/repos/{REPO}/rules/branches/{branch}?per_page=100")
+    return (
+        isinstance(rules, list)
+        and len(rules) < 100
+        and any(rule.get("type") == "pull_request" for rule in rules)
+        and any(
+            rule.get("type") == "required_status_checks" and any(
+                check.get("context") == ADMISSION_CHECK and check.get("integration_id") == 15368
+                for check in rule.get("parameters", {}).get("required_status_checks", [])
+            )
+            for rule in rules
+        )
+    )
+
+
+def merge_refusal(exc: RuntimeError) -> str | None:
+    """Recognize only GitHub's exact native enablement race/clean responses."""
+    errors = getattr(exc, "errors", None)
+    if errors is None and str(exc).startswith("GitHub GraphQL error: "):
+        # Older copies wrap the GraphQL envelope in RuntimeError.
+        try:
+            errors = ast.literal_eval(str(exc).split(": ", 1)[1])
+        except (ValueError, SyntaxError):
+            return None
+    for state in ("unstable", "clean"):
+        reason = f"pull request is in {state} status"
+        valid_messages = {reason, f"pull request {reason}"}
+        if isinstance(errors, list) and len(errors) == 1:
+            error = errors[0]
+            if (
+                isinstance(error, dict)
+                and error.get("type", "UNPROCESSABLE") == "UNPROCESSABLE"
+                and error.get("path", ["enablePullRequestAutoMerge"]) == ["enablePullRequestAutoMerge"]
+                and str(error.get("message", "")).strip().rstrip(".").casefold() in valid_messages
+            ):
+                return state
+        prefix = "GitHub API HTTP 422: "
+        if str(exc).startswith(prefix) and str(exc)[len(prefix):].strip().rstrip(".").casefold() in valid_messages:
+            return state
+    return None
+
+
+def protected_clean_merge(number: int, sha: str, method: str) -> str:
+    # An already-clean PR cannot have native auto-merge armed. Re-read the
+    # PR and the protection; do not use the earlier snapshot to merge.
+    path = f"/repos/{REPO}/pulls/{number}"
+    fresh = request("GET", path)
+    labels = {label["name"] for label in fresh.get("labels", [])}
+    if (
+        fresh.get("state") != "open"
+        or fresh.get("draft")
+        or fresh.get("base", {}).get("ref") != DEFAULT_BRANCH
+        or (fresh.get("head") or {}).get("sha") != sha
+        or fresh.get("mergeable") is not True
+        or fresh.get("mergeable_state") != "clean"
+        or "autonomy:admitted" not in labels
+        or bool(labels & BLOCKING_LABELS)
+        or not admission_check(number, sha)[0]
+        or not required_admission_rule_active()
+    ):
+        return "deferred"
+    # The repository-scoped Actions token goes through the ordinary protected
+    # GitHub merge endpoint; never use a caller/owner token, or admin bypass.
+    receipt = request("PUT", path + "/merge", {"sha": sha, "merge_method": method.lower()})
+    if not isinstance(receipt, dict) or receipt.get("merged") is not True:
+        raise RuntimeError(f"GitHub declined protected merge for PR #{number}")
+    return "merged"
+
+
+def enable(pr_node_id: str, number: int, sha: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("Native merge requires the exact admitted head SHA")
     method = merge_method()
     try:
-        graphql(
-            "mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: " + method + "}) { pullRequest { number } } }",
-            {"id": pr_node_id},
+        result = graphql(
+            "mutation($id: ID!, $sha: GitObjectID!, $method: PullRequestMergeMethod!) { "
+            "enablePullRequestAutoMerge(input: {pullRequestId: $id, expectedHeadOid: $sha, mergeMethod: $method}) "
+            "{ pullRequest { number } } }",
+            {"id": pr_node_id, "sha": sha, "method": method},
         )
     except RuntimeError as exc:
-        # GitHub can briefly report an otherwise mergeable PR as unstable while
-        # required checks settle. Let a later trusted reconciliation retry.
-        if "in unstable status" in str(exc):
-            print("GitHub reports an unstable PR status; deferring native auto-merge until a later reconciliation.")
-            return False
-        if "in clean status" in str(exc):
-            # GitHub rejects enabling auto-merge when no required checks remain
-            # pending. Its protected merge endpoint still enforces branch rules;
-            # the exact admitted head SHA prevents a changed PR being merged.
-            result = request(
-                "PUT", f"/repos/{REPO}/pulls/{number}/merge",
-                {"sha": sha, "merge_method": method.lower()},
-            )
-            if not result.get("merged"):
-                raise RuntimeError(f"GitHub declined protected merge for PR #{number}")
-            print(f"Merged admitted clean PR #{number} at exact head {sha}.")
-            return True
+        refusal = merge_refusal(exc)
+        if refusal == "unstable":
+            return "deferred"
+        if refusal == "clean":
+            return protected_clean_merge(number, sha, method)
         raise
-    return True
+    response = (result or {}).get("enablePullRequestAutoMerge") or {}
+    if (response.get("pullRequest") or {}).get("number") != number:
+        raise RuntimeError("GitHub did not confirm native auto-merge enablement for this PR")
+    return "armed"
 
 
 def disable(pr_node_id: str) -> None:
@@ -188,10 +255,13 @@ def reconcile(pr_summary: dict[str, Any]) -> None:
 
     if eligible:
         if active_request is None:
-            if enable(node_id, number, sha):
+            outcome = enable(node_id, number, sha)
+            if outcome == "armed":
                 print(f"Enabled GitHub native auto-merge for admitted PR #{number} at {sha}.")
-            else:
-                print(f"Deferred GitHub native auto-merge for admitted PR #{number} at {sha}; checks are still settling.")
+            elif outcome == "merged":
+                print(f"GitHub confirmed protected merge for admitted PR #{number} at {sha}.")
+            elif outcome == "deferred":
+                print(f"Deferred native auto-merge for admitted PR #{number}; awaiting GitHub reconciliation.")
         return
 
     # Only cancel requests associated with an autonomy admission label or

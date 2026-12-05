@@ -761,6 +761,9 @@ class Settings(BaseSettings):
     github_risk_approvals_enabled: bool = Field(
         False, validation_alias=AliasChoices("GITHUB_RISK_APPROVALS_ENABLED")
     )
+    github_risk_approvals_governed_writes_enabled: bool = Field(
+        False, validation_alias=AliasChoices("GITHUB_RISK_APPROVALS_GOVERNED_WRITES_ENABLED")
+    )
     github_risk_approvals_pilot_target: str = Field(
         "", validation_alias=AliasChoices("GITHUB_RISK_APPROVALS_PILOT_TARGET")
     )

@@ -132,11 +132,15 @@ class _FakeClientContext:
 
 
 @pytest.mark.asyncio
-async def test_owner_review_is_recorded_only_for_current_high_risk_head(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("repository", list(approvals.DEFAULT_GITHUB_SOURCES.values()))
+async def test_owner_review_is_recorded_only_for_current_high_risk_head(
+    monkeypatch: pytest.MonkeyPatch, repository: str,
+) -> None:
     settings = Settings(
         github_token="repository-read-token",
         github_owner_login="Jonathan-Harris1975",
         github_risk_approvals_enabled=True,
+        github_risk_approvals_governed_writes_enabled=True,
     )
     store = _AuditStore()
     client = _FakeGitHub()
@@ -146,7 +150,7 @@ async def test_owner_review_is_recorded_only_for_current_high_risk_head(monkeypa
     result = await approvals.decide_high_risk_pull_request(
         settings=settings,
         owner_token="owner-oauth-token",
-        repository="Jonathan-Harris1975/HIVE",
+        repository=repository,
         number=42,
         expected_head_sha=HEAD,
         decision="approve",
@@ -158,8 +162,11 @@ async def test_owner_review_is_recorded_only_for_current_high_risk_head(monkeypa
     assert result["ok"] is True
     assert result["head_sha"] == HEAD
     assert result["authenticated_actor"] == "Jonathan-Harris1975"
+    assert len(client.posted) == 1
+    assert client.posted[0]["url"] == f"{approvals.GITHUB_API}/repos/{repository}/pulls/42/reviews"
     assert client.posted[0]["json"]["commit_id"] == HEAD
     assert client.posted[0]["json"]["event"] == "APPROVE"
+    assert client.posted[0]["json"]["body"].splitlines()[0] == f"<!-- hive-approved-merge:{HEAD} -->"
     assert store.items[f"github-pr-review:{'i' * 20}"]["metadata"]["state"] == "submitted"
 
 
@@ -169,6 +176,7 @@ async def test_duplicate_concurrent_idempotency_claim_submits_only_one_review(mo
         github_token="repository-read-token",
         github_owner_login="Jonathan-Harris1975",
         github_risk_approvals_enabled=True,
+        github_risk_approvals_governed_writes_enabled=True,
     )
     store = _AuditStore()
     client = _FakeGitHub()
@@ -234,6 +242,7 @@ async def test_stale_head_is_rejected_before_a_review_or_audit_mutation(monkeypa
         github_token="repository-read-token",
         github_owner_login="Jonathan-Harris1975",
         github_risk_approvals_enabled=True,
+        github_risk_approvals_governed_writes_enabled=True,
     )
     store = _AuditStore()
     client = _FakeGitHub(pr=_pr(head="b" * 40))
@@ -263,6 +272,7 @@ def _decision_args() -> dict[str, Any]:
             github_token="repository-read-token",
             github_owner_login="Jonathan-Harris1975",
             github_risk_approvals_enabled=True,
+            github_risk_approvals_governed_writes_enabled=True,
         ),
         "owner_token": "test-owner-token",
         "repository": "Jonathan-Harris1975/HIVE",
@@ -429,7 +439,7 @@ async def test_pilot_refuses_out_of_scope_before_any_external_work(target: str, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("overrides", [
     {"draft": True},
-    {"user": {"login": "jonathan-harris1975"}},
+    {"user": {"login": "jonathan-harris1975"}},  # missing same-repo source proof
     {"user": None},
 ])
 async def test_ineligible_owner_review_target_is_rejected_before_audit_claim(
@@ -451,7 +461,7 @@ async def test_full_governed_queue_can_expose_all_eight_repositories(
     settings = Settings(
         github_token="read-token",
         github_risk_approvals_enabled=True,
-        github_risk_approvals_pilot_target="",
+        github_risk_approvals_governed_writes_enabled=True,
     )
     expected = {
         "AIMS", "AIMS-UI", "MAST", "HIVE", "HIVE-UI", "RAMS", "IRS",
@@ -471,3 +481,56 @@ async def test_full_governed_queue_can_expose_all_eight_repositories(
     assert result["repositories_checked"] == result["count"] == 8
     assert all(item["review_in_hive"] for item in result["items"])
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflicting_pilot", [False, True])
+async def test_missing_or_conflicting_write_scope_preserves_visibility_without_writes(
+    monkeypatch: pytest.MonkeyPatch, conflicting_pilot: bool,
+) -> None:
+    async def page(_client: Any, _url: str, _token: str) -> list[dict[str, Any]]:
+        return [_pr()]
+
+    monkeypatch.setattr(approvals, "_get_json", page)
+    monkeypatch.setattr(approvals.httpx, "AsyncClient", lambda **_: _FakeClientContext(None))
+    settings = Settings(
+        github_token="read-token",
+        github_risk_approvals_enabled=True,
+        github_risk_approvals_governed_writes_enabled=conflicting_pilot,
+        github_risk_approvals_pilot_target=f"Jonathan-Harris1975/HIVE#42@{HEAD}" if conflicting_pilot else "",
+    )
+    result = await approvals.list_high_risk_pull_requests(settings, include_read_only=True)
+    assert result["write_scope"] == "read_only"
+    assert result["count"] == 8
+    assert not any(item["review_in_hive"] for item in result["items"])
+    with pytest.raises(HTTPException) as exc:
+        await approvals.decide_high_risk_pull_request(**{**_decision_args(), "settings": settings})
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_alternate_source_cannot_widen_governed_review_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    alternate = "Jonathan-Harris1975/not-a-governed-repository"
+    monkeypatch.setattr(approvals, "github_sources", lambda _: {"HIVE": alternate})
+    with pytest.raises(HTTPException) as exc:
+        await approvals.decide_high_risk_pull_request(**{**_decision_args(), "repository": alternate})
+    assert exc.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_self_authored_approval_posts_exact_comment_under_owner_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    store, client = _mock_approval_dependencies(monkeypatch)
+    args = _decision_args()
+    repository = args["repository"]
+    client.pr = {**_pr(), "user": {"login": client.login}, "head": {"sha": HEAD, "repo": {"full_name": repository}}}
+    client.review_response = _Response({
+        "id": 42, "user": {"login": client.login}, "body": f"/risk-approve-and-merge {HEAD}",
+    }, status_code=201)
+    result = await approvals.decide_high_risk_pull_request(**args)
+    assert len(client.posted) == 1
+    assert client.posted[0]["url"].endswith("/issues/42/comments")
+    assert client.posted[0]["json"] == {"body": f"/risk-approve-and-merge {HEAD}"}
+    assert result["review_url"].endswith("#issuecomment-42")
+    meta = store.items[result["audit_id"]]["metadata"]
+    assert meta["github_decision_kind"] == "owner_approval_comment"
+    assert meta["head_sha"] == HEAD
