@@ -552,7 +552,7 @@ def sensitive_file(path: str) -> bool:
     return True
 
 
-def has_operator_risk_approval(number: int, sha: str) -> bool:
+def has_operator_risk_approval(number: int, sha: str, *, hive_merge_only: bool = False) -> bool:
     """Require a repository-owner approval explicitly bound to this exact PR head."""
     owner_login = REPO.split("/", 1)[0]
     owner_reviews: list[dict[str, Any]] = []
@@ -599,8 +599,14 @@ def has_operator_risk_approval(number: int, sha: str) -> bool:
         and latest_review_time is not None
         and unexpired(latest_review_time)
     ):
-        return True
+        if not hive_merge_only:
+            return True
+        first = str(latest_review.get("body") or "").partition("\n")[0].rstrip("\r")
+        if first == f"<!-- hive-approved-merge:{sha} -->":
+            return True
 
+    approved_merge_command = f"/risk-approve-and-merge {sha}"
+    commands = {approved_merge_command} if hive_merge_only else {approved_merge_command, f"/risk-approve {sha}"}
     owner_comments: list[dict[str, Any]] = []
     for page in range(1, 11):
         chunk = get(f"/repos/{REPO}/issues/{number}/comments?per_page=100&page={page}")
@@ -609,7 +615,7 @@ def has_operator_risk_approval(number: int, sha: str) -> bool:
         owner_comments.extend(
             item for item in chunk
             if item.get("user", {}).get("login") == owner_login
-            and " ".join(str(item.get("body") or "").split()) == f"/risk-approve {sha}"
+            and " ".join(str(item.get("body") or "").split()) in commands
         )
         if len(chunk) < 100:
             break
@@ -875,6 +881,16 @@ def admit_manual_pr(pr: dict[str, Any]) -> None:
         "The trusted default-branch workflow verified exact-head CI/security evidence, current holds, and required owner approval for any high-risk paths. Manual UI/API merges remain subject to the active server-side ruleset.",
     )
     VERIFIED_ADMISSION_HEADS.add((number, sha))
+    if (
+        is_same_repo(current)
+        and RISK_APPROVAL_LABEL not in issue_labels(current)
+        and has_operator_risk_approval(number, sha, hive_merge_only=True)
+        and "autonomy:admitted" not in issue_labels(current)
+    ):
+        # Only the actual owner's latest revision-bound approving review
+        # can opt this manual PR into the existing protected merge controller.
+        add_labels(number, ["autonomy:admitted"])
+        log(f"Queued HIVE-approved PR #{number} at exact head {sha[:12]} for protected merge.")
     log(f"Published Trusted autonomy admission for manual PR #{number} at {sha[:12]}.")
 
 
