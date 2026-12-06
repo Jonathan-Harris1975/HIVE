@@ -16,6 +16,9 @@ from app.services.lifecycle_reports import (
     list_weekly_reports,
     verified_open_review_snapshot,
     render_weekly_html,
+    read_latest_weekly_report,
+    read_repository_html,
+    read_weekly_html,
 )
 
 
@@ -59,6 +62,66 @@ class LifecycleReportTests(unittest.TestCase):
         blocked = build_weekly_overview(inputs, 2026, 42, current_heads={repo: "a" * 40 for repo in REPOSITORIES})
         self.assertEqual(blocked["overall_status"], "SERVICE_BLOCKED")
         self.assertFalse(blocked["evidence_complete"])
+
+    def test_weekly_coverage_gap_does_not_certify_or_hide_other_gaps(self):
+        heads = {repo: "a" * 40 for repo in REPOSITORIES}
+        inputs = {repo: [row(repo, codecov_status="unknown")] for repo in REPOSITORIES}
+        report = build_weekly_overview(inputs, 2026, 42, current_heads=heads)
+        self.assertEqual(report["overall_status"], "COVERAGE_UNVERIFIED")
+        self.assertFalse(report["evidence_complete"])
+        self.assertTrue(all(item["status"] == "COVERAGE_UNVERIFIED" for item in report["repositories"]))
+        self.assertTrue(all(item["missing_fields"] == ["codecov_status"] for item in report["repositories"]))
+        self.assertTrue(all(item["latest_evidence"]["codecov_status"] == "unknown" for item in report["repositories"]))
+        for change, expected in [
+            ({"deployment_verified": False}, "UNKNOWN"),
+            ({"deployed_sha": "b" * 40}, "UNKNOWN"),
+            ({"ci_gate": "unknown"}, "UNKNOWN"),
+            ({"codecov_status": "running"}, "UNKNOWN"),
+            ({"codecov_status": "fail"}, "UNKNOWN"),
+            ({"human_hold": True}, "UNKNOWN"),
+            ({"head_sha": "b" * 40}, "UNKNOWN"),
+            ({"dast_status": "fail"}, "SERVICE_BLOCKED"),
+            ({"final_state": "REVIEW_REQUIRED"}, "REVIEW_REQUIRED"),
+        ]:
+            with self.subTest(change=change):
+                inputs["HIVE"] = [row("HIVE", **{"codecov_status": "unknown", **change})]
+                report = build_weekly_overview(inputs, 2026, 42, current_heads=heads)
+                self.assertEqual(next(item for item in report["repositories"] if item["repository"] == "HIVE")["status"], expected)
+                self.assertEqual(report["overall_status"], expected)
+                self.assertFalse(report["evidence_complete"])
+
+    def test_flat_historical_snapshot_clarifies_coverage_and_recovers_html_from_json(self):
+        heads = {repo: "a" * 40 for repo in REPOSITORIES}
+        inputs = {repo: [row(repo, codecov_status="unknown")] for repo in REPOSITORIES}
+        old = build_weekly_overview(inputs, 2026, 42, current_heads=heads)
+        old["overall_status"] = "UNKNOWN"
+        for item in old["repositories"]:
+            item.update(status="UNKNOWN", evidence_issue="incomplete_evidence")
+        stored = json.dumps(old).encode()
+        class Storage:
+            @staticmethod
+            def read_object(key, **kwargs):
+                if key.endswith("W42.json"):
+                    return SimpleNamespace(content=stored)
+                if key.endswith("W42-HIVE.html"):
+                    return SimpleNamespace(content=b"<html>Old UNKNOWN</html>")
+                raise FileNotFoundError(key)
+
+        _, result = read_latest_weekly_report(Storage, 2026, 42)
+        self.assertEqual(result["overall_status"], "COVERAGE_UNVERIFIED")
+        self.assertEqual(json.loads(stored)["overall_status"], "UNKNOWN")
+        self.assertIn("Coverage not verified", read_weekly_html(Storage, 2026, 42))
+        self.assertIn("HIVE weekly overview", read_repository_html(Storage, 2026, 42, "HIVE"))
+        self.assertIn("Coverage not verified", read_repository_html(Storage, 2026, 42, "HIVE"))
+        self.assertIn("IRS weekly overview", read_repository_html(Storage, 2026, 42, "IRS"))
+        with self.assertRaises(ValueError):
+            read_repository_html(Storage, 2026, 42, "elsewhere")
+
+        with patch.object(Storage, "read_object", side_effect=[
+            SimpleNamespace(content=b"<html>Stored report</html>"),
+            ValueError("Invalid JSON report"),
+        ]):
+            self.assertEqual(read_repository_html(Storage, 2026, 42, "HIVE"), "<html>Stored report</html>")
 
     def test_review_items_are_created_only_for_terminal_human_decisions(self):
         candidate = row("HIVE", final_state="REVIEW_REQUIRED", failure_class="repair_exhausted", pr_number=22, proposed_solution="Fix the verified timeout handling.", repair_prompt="Inspect and patch the retry timeout.")
