@@ -158,7 +158,7 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
         if latest:
             flattened.append(latest)
     repositories = [_weekly_coverage_detail(row) for row in repositories]
-    overall = _weekly_overall([row["status"] for row in repositories])
+    overall = _weekly_overall([str(row["status"]) for row in repositories])
     security_failures = sum(1 for rec in flattened for key in ("socket_status", "codeql_status", "gitleaks_status", "trivy_status", "dast_status") if rec.get(key) == "fail")
     return {
         "schema_version": 1,
