@@ -37,7 +37,7 @@ def _valid_record(value: Any, repository: str) -> bool:
     )
 
 
-def _state(record: dict[str, Any] | None) -> str:
+def _state(record: dict[str, Any] | None, *, include_coverage: bool = True) -> str:
     if not record:
         return "UNKNOWN"
     state = record.get("final_state", "UNKNOWN")
@@ -46,7 +46,9 @@ def _state(record: dict[str, Any] | None) -> str:
     # DAST runs monthly, so it is reported but does not gate weekly CI completeness.
     if record.get("dast_status") == "fail":
         return "SERVICE_BLOCKED"
-    statuses = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
+    statuses: tuple[str, ...] = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
+    if not include_coverage:
+        statuses = tuple(field for field in statuses if field != "codecov_status")
     raw_reasons = record.get("not_applicable_reasons")
     reasons: dict[str, Any] = raw_reasons if isinstance(raw_reasons, dict) else {}
     if any(record.get(field) not in {"pass", "not_applicable"} for field in statuses):
@@ -62,6 +64,54 @@ def _state(record: dict[str, Any] | None) -> str:
     if state in {"REVIEW_REQUIRED", "SERVICE_BLOCKED", "RECOVERING"}:
         return state
     return "GREEN"
+
+
+def _weekly_overall(states: list[str]) -> str:
+    for status in ("SERVICE_BLOCKED", "REVIEW_REQUIRED", "RECOVERING"):
+        if status in states:
+            return status
+    if states and all(state == "GREEN" for state in states):
+        return "GREEN"
+    if "COVERAGE_UNVERIFIED" in states and all(state in {"GREEN", "COVERAGE_UNVERIFIED"} for state in states):
+        return "COVERAGE_UNVERIFIED"
+    return "UNKNOWN"
+
+
+def _weekly_coverage_detail(row: dict[str, Any]) -> dict[str, Any]:
+    """Clarify a coverage-only gap, without upgrading any evidence or gate."""
+    record: Any = row.get("latest_evidence")
+    repository_name = row.get("repository")
+    if (row.get("status") == "UNKNOWN"
+            and row.get("evidence_issue") == "incomplete_evidence"
+            and row.get("missing_fields") == ["codecov_status"]
+            and isinstance(repository_name, str)
+            and _valid_record(record, repository_name)
+            and isinstance(record, dict)
+            and record.get("head_sha") == row.get("current_sha")
+            and record.get("codecov_status") == "unknown"
+            and _state(record, include_coverage=False) == "GREEN"):
+        return {**row, "status": "COVERAGE_UNVERIFIED", "evidence_issue": "coverage_not_verified"}
+    return row
+
+
+def _project_stored_coverage(report: dict[str, Any]) -> dict[str, Any]:
+    """Apply the same display distinction to flat historical snapshots without rewriting R2."""
+    rows = report.get("repositories")
+    if report.get("scope") != "current_heads_at_observation" or not isinstance(rows, list):
+        return report
+    if any(not isinstance(row, dict) for row in rows):
+        return report
+    detailed = [_weekly_coverage_detail(row) for row in rows]
+    if detailed == rows:
+        return report
+    overall = report.get("overall_status")
+    if overall == "UNKNOWN" and len(detailed) == len(REPOSITORIES) and {row.get("repository") for row in detailed} == set(REPOSITORIES):
+        overall = _weekly_overall([str(row.get("status")) for row in detailed])
+    return {**report, "repositories": detailed, "overall_status": overall}
+
+
+def _status_label(status: Any) -> Any:
+    return "Coverage not verified" if status == "COVERAGE_UNVERIFIED" else status
 
 
 def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str, Any]]], year: int, week: int, generated_at: str | None = None, *, current_heads: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -107,8 +157,8 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
         })
         if latest:
             flattened.append(latest)
-    states = [row["status"] for row in repositories]
-    overall = "SERVICE_BLOCKED" if "SERVICE_BLOCKED" in states else "REVIEW_REQUIRED" if "REVIEW_REQUIRED" in states else "RECOVERING" if "RECOVERING" in states else "GREEN" if all(state == "GREEN" for state in states) else "UNKNOWN"
+    repositories = [_weekly_coverage_detail(row) for row in repositories]
+    overall = _weekly_overall([str(row["status"]) for row in repositories])
     security_failures = sum(1 for rec in flattened for key in ("socket_status", "codeql_status", "gitleaks_status", "trivy_status", "dast_status") if rec.get(key) == "fail")
     return {
         "schema_version": 1,
@@ -143,12 +193,21 @@ def render_weekly_html(report: dict[str, Any]) -> str:
     repositories = []
     issues = []
     for row in report.get("repositories", []):
+        repository = row.get("repository")
+        report_link = "Not available"
+        if repository in REPOSITORIES:
+            expected_href = (
+                "/v1/system/lifecycle-reports/repository-html"
+                f"?year={period['iso_year']}&week={period['iso_week']}&repository={repository}"
+            )
+            if row.get("report_url") == expected_href:
+                report_link = f'<a href="/api{esc(expected_href)}">Open report</a>'
         repositories.append(
             "<tr><th scope=\"row\">{}</th><td><span class=\"status\">{}</span></td>"
-            "<td>{}</td><td>{}</td><td><a href=\"{}\">Open report</a></td></tr>".format(
-                esc(row.get("repository")), esc(row.get("status")),
+            "<td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                esc(repository), esc(_status_label(row.get("status"))),
                 esc(row.get("evidence_count", 0)), esc(row.get("current_sha") or "unavailable"),
-                esc(row.get("report_url") or "#"),
+                report_link,
             )
         )
         if row.get("evidence_issue"):
@@ -206,7 +265,7 @@ th{{background:#eaf0f8}} ul{{padding-left:1.4rem}} li{{margin:.35rem 0}} code{{o
 .metrics li{{display:flex;justify-content:space-between;gap:.5rem;background:white;border:1px solid #dbe2ee;border-radius:.5rem;padding:.65rem}}
 </style></head><body>
 <h1>{esc(title)}</h1><p class="meta">All eight repositories · Generated {esc(report.get('generated_at'))} · Scope: {esc(report.get('scope'))}</p>
-<div class="summary"><strong>Overall status: {esc(report.get('overall_status'))}</strong><span>Evidence complete: {('yes' if report.get('evidence_complete') else 'no')}</span></div>
+<div class="summary"><strong>Overall status: {esc(_status_label(report.get('overall_status')))}</strong><span>Evidence complete: {('yes' if report.get('evidence_complete') else 'no')}</span></div>
 <h2>Repository overview</h2><table><thead><tr><th>Repository</th><th>Status</th><th>Evidence records</th><th>Current head SHA</th><th>Report</th></tr></thead><tbody>{''.join(repositories)}</tbody></table>
 {issue_section}<h2>Weekly metrics</h2><ul class="metrics">{metrics}</ul>{council_section}
 </body></html>\n"""
@@ -232,8 +291,26 @@ def read_repository_html(storage: R2Storage, year: int, week: int, repository: s
     if repository not in REPOSITORIES:
         raise ValueError("Unknown governed repository")
     key = f"reports/weekly/{year}-W{week:02d}-{repository}.html"
-    body = storage.read_object(key, max_bytes=2 * 1024 * 1024, bucket=BUCKET).content
-    return body.decode("utf-8")
+    try:
+        body = storage.read_object(key, max_bytes=2 * 1024 * 1024, bucket=BUCKET).content.decode("utf-8")
+    except FileNotFoundError:
+        body = None
+    try:
+        _, report = read_latest_weekly_report(storage, year, week)
+    except (FileNotFoundError, RuntimeError, ValueError):
+        if body is not None:
+            return body
+        raise
+    rows = report.get("repositories")
+    row = next(
+        (row for row in rows if isinstance(row, dict) and row.get("repository") == repository),
+        None,
+    ) if isinstance(rows, list) else None
+    if row is not None and (body is None or row.get("status") == "COVERAGE_UNVERIFIED"):
+        return render_repository_html(report, row)
+    if body is None:
+        raise FileNotFoundError(key)
+    return body
 
 
 def _requires_human_review(record: dict[str, Any]) -> bool:
@@ -492,7 +569,7 @@ def read_latest_weekly_report(storage: R2Storage, year: int, week: int) -> tuple
     report = json.loads(storage.read_object(key, max_bytes=2 * 1024 * 1024, bucket=BUCKET).content)
     if not isinstance(report, dict):
         raise ValueError("Weekly report must be an object")
-    return key, report
+    return key, _project_stored_coverage(report)
 
 
 def read_weekly_html(storage: R2Storage, year: int, week: int) -> str:
@@ -503,7 +580,10 @@ def read_weekly_html(storage: R2Storage, year: int, week: int) -> str:
         body = storage.read_object(key, max_bytes=2 * 1024 * 1024, bucket=BUCKET).content.decode("utf-8")
     except (FileNotFoundError, RuntimeError, AttributeError, UnicodeDecodeError):
         return render_weekly_html(report)
-    expected = f'data-generated-at="{html.escape(str(report.get("generated_at") or ""), quote=True)}"'
+    rows = report.get("repositories")
+    if isinstance(rows, list) and any(isinstance(row, dict) and row.get("status") == "COVERAGE_UNVERIFIED" for row in rows):
+        return render_weekly_html(report)
+    expected = f'data-generated-at="{html.escape(str(report.get("generated_at") or ""), quote=True)}"' '' .rstrip()
     return body if expected in body else render_weekly_html(report)
 
 
