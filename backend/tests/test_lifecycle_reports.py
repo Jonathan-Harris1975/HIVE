@@ -97,6 +97,11 @@ class LifecycleReportTests(unittest.TestCase):
         old["overall_status"] = "UNKNOWN"
         for item in old["repositories"]:
             item.update(status="UNKNOWN", evidence_issue="incomplete_evidence")
+            item["report_url"] = (
+                "/v1/system/lifecycle-reports/repository-html"
+                f"?year=2026&week=42&repository={item['repository']}"
+            )
+        old["repositories"][-1]["report_url"] = "https://untrusted.example/"
         stored = json.dumps(old).encode()
         class Storage:
             @staticmethod
@@ -110,7 +115,10 @@ class LifecycleReportTests(unittest.TestCase):
         _, result = read_latest_weekly_report(Storage, 2026, 42)
         self.assertEqual(result["overall_status"], "COVERAGE_UNVERIFIED")
         self.assertEqual(json.loads(stored)["overall_status"], "UNKNOWN")
-        self.assertIn("Coverage not verified", read_weekly_html(Storage, 2026, 42))
+        overview = read_weekly_html(Storage, 2026, 42)
+        self.assertIn("Coverage not verified", overview)
+        self.assertIn('/api/v1/system/lifecycle-reports/repository-html?year=2026&amp;week=42&amp;repository=HIVE', overview)
+        self.assertNotIn("untrusted.example", overview)
         self.assertIn("HIVE weekly overview", read_repository_html(Storage, 2026, 42, "HIVE"))
         self.assertIn("Coverage not verified", read_repository_html(Storage, 2026, 42, "HIVE"))
         self.assertIn("IRS weekly overview", read_repository_html(Storage, 2026, 42, "IRS"))

@@ -190,12 +190,21 @@ def render_weekly_html(report: dict[str, Any]) -> str:
     repositories = []
     issues = []
     for row in report.get("repositories", []):
+        repository = row.get("repository")
+        report_link = "Not available"
+        if repository in REPOSITORIES:
+            expected_href = (
+                "/v1/system/lifecycle-reports/repository-html"
+                f"?year={period['iso_year']}&week={period['iso_week']}&repository={repository}"
+            )
+            if row.get("report_url") == expected_href:
+                report_link = f'<a href="/api{esc(expected_href)}">Open report</a>'
         repositories.append(
             "<tr><th scope=\"row\">{}</th><td><span class=\"status\">{}</span></td>"
-            "<td>{}</td><td>{}</td><td><a href=\"{}\">Open report</a></td></tr>".format(
-                esc(row.get("repository")), esc(_status_label(row.get("status"))),
+            "<td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                esc(repository), esc(_status_label(row.get("status"))),
                 esc(row.get("evidence_count", 0)), esc(row.get("current_sha") or "unavailable"),
-                esc(row.get("report_url") or "#"),
+                report_link,
             )
         )
         if row.get("evidence_issue"):
