@@ -119,7 +119,7 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
     observation = dt.datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
     if observation.tzinfo is None:
         raise ValueError("Report observation time must include a timezone")
-    repositories = []
+    repositories: list[dict[str, Any]] = []
     flattened: list[dict[str, Any]] = []
     for name in REPOSITORIES:
         valid = [item for item in records_by_repository.get(name, ()) if _valid_record(item, name)]
