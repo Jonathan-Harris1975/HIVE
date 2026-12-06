@@ -46,7 +46,7 @@ def _state(record: dict[str, Any] | None, *, include_coverage: bool = True) -> s
     # DAST runs monthly, so it is reported but does not gate weekly CI completeness.
     if record.get("dast_status") == "fail":
         return "SERVICE_BLOCKED"
-    statuses = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
+    statuses: tuple[str, ...] = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
     if not include_coverage:
         statuses = tuple(field for field in statuses if field != "codecov_status")
     raw_reasons = record.get("not_applicable_reasons")
@@ -79,13 +79,16 @@ def _weekly_overall(states: list[str]) -> str:
 
 def _weekly_coverage_detail(row: dict[str, Any]) -> dict[str, Any]:
     """Clarify a coverage-only gap, without upgrading any evidence or gate."""
-    record = row.get("latest_evidence")
+    record: Any = row.get("latest_evidence")
+    repository_name = row.get("repository")
     if (row.get("status") == "UNKNOWN"
             and row.get("evidence_issue") == "incomplete_evidence"
             and row.get("missing_fields") == ["codecov_status"]
-            and _valid_record(record, row.get("repository"))
-            and record["head_sha"] == row.get("current_sha")
-            and record["codecov_status"] == "unknown"
+            and isinstance(repository_name, str)
+            and _valid_record(record, repository_name)
+            and isinstance(record, dict)
+            and record.get("head_sha") == row.get("current_sha")
+            and record.get("codecov_status") == "unknown"
             and _state(record, include_coverage=False) == "GREEN"):
         return {**row, "status": "COVERAGE_UNVERIFIED", "evidence_issue": "coverage_not_verified"}
     return row
