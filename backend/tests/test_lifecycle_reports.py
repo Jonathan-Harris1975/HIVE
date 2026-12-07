@@ -90,6 +90,31 @@ class LifecycleReportTests(unittest.TestCase):
                 self.assertEqual(report["overall_status"], expected)
                 self.assertFalse(report["evidence_complete"])
 
+    def test_weekly_display_separates_deployment_checks_coverage_and_council(self):
+        heads = {repo: "a" * 40 for repo in REPOSITORIES}
+        differing = {
+            "AIMS": row("AIMS", ci_gate="unknown", codecov_status="unknown"),
+            "HIVE": row("HIVE", deployment_verified=False),
+            "HIVE-UI": row("HIVE-UI", head_sha="b" * 40, deployed_sha="b" * 40),
+            "RAMS": row("RAMS", deployment_status="fail", trivy_status="fail", codecov_status="running"),
+            "IRS": row("IRS", dast_status="fail"),
+        }
+        report = build_weekly_overview({name: [rec] for name, rec in differing.items()}, 2026, 42, current_heads=heads)
+        by_repo = {item["repository"]: item["evidence_summary"] for item in report["repositories"]}
+        self.assertEqual(by_repo["AIMS"], {"deployment": "verified", "required_checks": "unverified", "coverage": "unverified"})
+        self.assertEqual(by_repo["HIVE"], {"deployment": "unverified", "required_checks": "pass", "coverage": "pass"})
+        self.assertEqual(by_repo["HIVE-UI"], {"deployment": "unverified", "required_checks": "unverified", "coverage": "unverified"})
+        self.assertEqual(by_repo["RAMS"], {"deployment": "fail", "required_checks": "fail", "coverage": "running"})
+        self.assertEqual(by_repo["IRS"], {"deployment": "verified", "required_checks": "pass", "coverage": "pass"})
+        self.assertEqual(report["overall_status"], "SERVICE_BLOCKED")
+        report["council_evidence"] = [{"repository": "AIMS", "status": "NOT_READY"}]
+        output = render_weekly_html(report)
+        self.assertIn("Deployment: <strong>Verified at observation</strong>", output)
+        self.assertIn("Required CI/security: <strong>Not verified</strong>", output)
+        self.assertIn("Coverage: <strong>Not verified</strong>", output)
+        self.assertIn("<h2>Council evidence</h2>", output)
+        self.assertIn("NOT_READY", output)
+
     def test_flat_historical_snapshot_clarifies_coverage_and_recovers_html_from_json(self):
         heads = {repo: "a" * 40 for repo in REPOSITORIES}
         inputs = {repo: [row(repo, codecov_status="unknown")] for repo in REPOSITORIES}
@@ -97,6 +122,7 @@ class LifecycleReportTests(unittest.TestCase):
         old["overall_status"] = "UNKNOWN"
         for item in old["repositories"]:
             item.update(status="UNKNOWN", evidence_issue="incomplete_evidence")
+            item.pop("evidence_summary")
             item["report_url"] = (
                 "/v1/system/lifecycle-reports/repository-html"
                 f"?year=2026&week=42&repository={item['repository']}"
@@ -115,6 +141,8 @@ class LifecycleReportTests(unittest.TestCase):
         _, result = read_latest_weekly_report(Storage, 2026, 42)
         self.assertEqual(result["overall_status"], "COVERAGE_UNVERIFIED")
         self.assertEqual(json.loads(stored)["overall_status"], "UNKNOWN")
+        self.assertNotIn("evidence_summary", json.loads(stored)["repositories"][0])
+        self.assertEqual(result["repositories"][0]["evidence_summary"]["deployment"], "verified")
         overview = read_weekly_html(Storage, 2026, 42)
         self.assertIn("Coverage not verified", overview)
         self.assertIn('/api/v1/system/lifecycle-reports/repository-html?year=2026&amp;week=42&amp;repository=HIVE', overview)
