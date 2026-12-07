@@ -1,13 +1,13 @@
 # Autonomous Repository Policy
 
-Authoritative MAST-aware HIVE schedule: **Renovate Saturday 08:30–11:00; CI Saturday 11:00–13:30; DAST monthly on the 1st at 02:21; Repository Council Sunday 16:00–18:30 Europe/London**.
+Authoritative MAST-aware HIVE schedule: **Renovate Saturday 08:30–11:00; CI Saturday 11:00–13:30; DAST monthly on the 1st at 02:21 Europe/London**. Repository Council is on demand only.
 
 ## Weekend orchestration
-`.github/workflows/weekend-phase-launcher.yml` is the sole scheduled dispatcher for the MAST-aware CI/DAST/Council slots. `.github/workflows/weekend-orchestrator.yml` is manual proving/recovery only and must not move or duplicate those scheduled phases:
+`.github/workflows/weekend-phase-launcher.yml` is the sole scheduled dispatcher for the MAST-aware CI and DAST slots. `.github/workflows/weekend-orchestrator.yml` is manual proving/recovery only and must not move or duplicate those scheduled phases:
 1. **Settle.** Wait until GitHub native auto-merge has completed: no admitted, repair, human-hold or Renovate automation PR is open and no PR run is in flight. Trusted automation is nudged every 15 minutes to reconcile exact-head checks and auto-merge. Limit: 3 hours, then `HUMAN_HOLD`.
 2. **Verify.** Dispatch CI, CodeQL and Security on the settled default-branch SHA, then confirm the exact-SHA Koyeb deployment. CodeQL, Security, Lychee, Scorecard and the Codecov upload run here, not on every push or PR.
 3. **Repair.** A failure goes through the existing carrier-PR and Kilo path. Once the repair has merged, the orchestrator settles and verifies again (two repair attempts at most, then `HUMAN_HOLD`).
-4. **Council.** The scheduled Council remains owned by the phase launcher in the Sunday 16:00–18:30 slot. A manual recovery run must not release Council before 16:00 London. Renovate updates still under the two-day release age are reported as `PENDING_MINIMUM_AGE` and roll into the next weekend automatically.
+4. **Council.** Start Repository Council only for a specific concern using the phase launcher's manual `council` choice. The separate manual recovery orchestrator retains its timing and readiness guards. Renovate updates still under the two-day release age are reported as `PENDING_MINIMUM_AGE` and roll into the next weekend automatically.
 
 A manual run defaults to a dry run (everything except releasing the Council) with the time guard skipped; use it to prove the sequence before the first live weekend.
 
