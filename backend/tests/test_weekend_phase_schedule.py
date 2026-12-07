@@ -31,3 +31,16 @@ def test_trusted_weekend_sweeps_keep_two_reconciliation_slots_per_hour() -> None
 
     assert '- cron: "12,42 22-23 * * 6"' in workflow
     assert '- cron: "12,42 0-5 * * 0"' in workflow
+
+
+def test_repository_council_can_only_be_selected_by_manual_dispatch() -> None:
+    workflow = LAUNCHER.read_text(encoding="utf-8")
+    manual, scheduled = workflow.split('case "$phase" in', 1)[1].split("else", 1)
+    assert 'council) workflow="council.yml"' in manual
+
+    scheduled_resolver = scheduled.split('if [ -z "$phase" ]', 1)[0]
+    assert 'workflow="council.yml"' not in scheduled_resolver
+    assert "council-recovery" not in workflow
+
+    crons = re.findall(r'^\s*- cron: "([^"]+)"\s*$', workflow, re.MULTILINE)
+    assert crons and not any(cron.split()[-1] == "0" for cron in crons)
