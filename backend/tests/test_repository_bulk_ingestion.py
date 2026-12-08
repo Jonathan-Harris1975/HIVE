@@ -142,6 +142,24 @@ def test_bulk_duplicate_and_updated_snapshot_outcomes(monkeypatch, tmp_path) -> 
     assert updated["results"][0]["fingerprint"] != first["results"][0]["fingerprint"]
 
 
+
+def test_replacement_snapshot_does_not_inherit_previous_commit_sha(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("owner-HIVE-abcdef1/app.py", "VALUE = 1\n")
+    first = rm.register_repository(
+        buffer.getvalue(), settings=settings, source_filename="HIVE-main.zip"
+    )
+    assert first.source_commit_sha == "abcdef1"
+
+    replacement = rm.register_repository(
+        _zip("HIVE", "VALUE = 2\n"), settings=settings, source_filename="HIVE-main.zip"
+    )
+    assert replacement.fingerprint != first.fingerprint
+    assert replacement.source_commit_sha is None
+
+
 def test_bulk_rejects_traversal_and_oversized_batch(monkeypatch, tmp_path) -> None:
     settings = _settings(tmp_path, repository_bulk_max_total_bytes=300)
     client = _client(settings)
