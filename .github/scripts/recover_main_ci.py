@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dispatch CI once for a current main commit with no exact-SHA CI run.
+"""Restore missing required gate evidence for the current main commit.
 
 Trusted default-branch code only. A failed or pending CI run is evidence and is
 never retried here; this repairs only GitHub's suppressed merge push events.
@@ -11,7 +11,12 @@ import urllib.request
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
-CI_NAME = os.environ.get("MAIN_CI_NAME", "")
+REQUIRED_WORKFLOWS = (
+    ("CI", "ci.yml"),
+    ("CodeQL", "codeql.yml"),
+    ("Security and repository quality", "security.yml"),
+    ("Item 6 hardening", "item6-hardening.yml"),
+)
 
 
 def api(method, path, payload=None):
@@ -28,9 +33,10 @@ def api(method, path, payload=None):
 
 
 def recover():
-    if not REPO or not TOKEN or not CI_NAME:
-        raise RuntimeError("GITHUB_REPOSITORY, GITHUB_TOKEN and MAIN_CI_NAME are required")
+    if not REPO or not TOKEN:
+        raise RuntimeError("GITHUB_REPOSITORY and GITHUB_TOKEN are required")
     sha = api("GET", f"/repos/{REPO}/git/ref/heads/main")["object"]["sha"]
+    recorded = set()
     for event in ("push", "workflow_dispatch"):
         query = urllib.parse.urlencode({"head_sha": sha, "event": event, "per_page": 100})
         runs = api("GET", f"/repos/{REPO}/actions/runs?{query}")
@@ -38,13 +44,16 @@ def recover():
             # Never infer an absent gate from a partial run listing.
             print(f"Main {sha}: {event} workflow listing incomplete; no dispatch")
             return False
-        if any(run["name"] == CI_NAME for run in runs["workflow_runs"]):
-            print(f"Main {sha}: exact-commit CI already recorded; no dispatch")
-            return False
+        recorded.update(run["name"] for run in runs["workflow_runs"])
+    missing = [(name, workflow) for name, workflow in REQUIRED_WORKFLOWS if name not in recorded]
+    if not missing:
+        print(f"Main {sha}: every required exact-commit workflow is recorded; no dispatch")
+        return False
     # A race can move main during the read. A dispatched run checks out the new
     # main and is assessed against its own exact SHA, never the previous one.
-    api("POST", f"/repos/{REPO}/actions/workflows/ci.yml/dispatches", {"ref": "main"})
-    print(f"Dispatched {CI_NAME} for unevaluated main {sha}; release remains pending")
+    for name, workflow in missing:
+        api("POST", f"/repos/{REPO}/actions/workflows/{workflow}/dispatches", {"ref": "main"})
+        print(f"Dispatched {name} for unevaluated main {sha}; release remains pending")
     return True
 
 

@@ -45,10 +45,9 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - name: Recover exact-main CI evidence when no run exists
+      - name: Recover missing required exact-main gate evidence
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          MAIN_CI_NAME: CI
         run: python .github/scripts/recover_main_ci.py
 
   reconcile:
