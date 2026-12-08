@@ -167,7 +167,7 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
         "generated_at": observed_at,
         "scope": "current_heads_at_observation",
         "overall_status": overall,
-        "evidence_complete": len(flattened) == len(REPOSITORIES) and all(row["status"] != "UNKNOWN" and not row["missing_fields"] for row in repositories),
+        "evidence_complete": len(flattened) == len(REPOSITORIES) and all(row["status"] == "GREEN" and not row["missing_fields"] for row in repositories),
         "repositories": repositories,
         "metrics": {
             "prs_processed": sum(1 for rec in flattened if rec.get("pr_number") is not None),
@@ -275,12 +275,13 @@ th{{background:#eaf0f8}} ul{{padding-left:1.4rem}} li{{margin:.35rem 0}} code{{o
 def render_repository_html(report: dict[str, Any], row: dict[str, Any]) -> str:
     """Render one repository's weekly overview using the shared report template."""
     repository = str(row.get("repository") or "")
+    status = row.get("status", "UNKNOWN")
     focused = {
         **report,
         "report_id": f"{report.get('report_id')}-{repository}",
         "repository_focus": repository,
-        "overall_status": row.get("status", "UNKNOWN"),
-        "evidence_complete": row.get("status") != "UNKNOWN" and not row.get("missing_fields"),
+        "overall_status": status,
+        "evidence_complete": status == "GREEN" and not row.get("missing_fields"),
         "repositories": [row],
     }
     return render_weekly_html(focused)
