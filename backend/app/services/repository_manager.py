@@ -454,7 +454,8 @@ def register_repository(
         created_at=created_at,
         updated_at=now,
         indexed_version=indexed_version,
-        source_commit_sha=source_commit_sha or (previous.manifest.source_commit_sha if previous else None),
+        # An archive without commit provenance must not inherit an earlier archive's SHA.
+        source_commit_sha=source_commit_sha,
     )
 
     workdir = root / repository_id
