@@ -21,6 +21,20 @@ WEEKLY_REQUIRED_CHECKS = ("ci_gate", "socket_status", "codeql_status", "gitleaks
 FINAL_STATES = {"GREEN", "RECOVERING", "REVIEW_REQUIRED", "SERVICE_BLOCKED", "UNKNOWN"}
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _WEEKLY_REPORT_LOCK = threading.Lock()
+_SNAPSHOT_METRIC_ALIASES = {
+    "prs_processed": "pull_request_observations",
+    "autonomous_merges": "merge_flag_observations",
+    "autofix_repairs": "autofix_flag_observations",
+    "kilo_repairs": "kilo_trigger_observations",
+    "fallback_repairs": "fallback_flag_observations",
+    "failed_or_exhausted_repairs": "review_required_or_service_blocked_observations",
+    "human_interventions": "human_hold_observations",
+}
+_MEASUREMENT_NOTE = (
+    "Unverified. Current-head records are snapshots, not a complete ledger of eligible "
+    "maintenance actions. A merge flag or Kilo trigger does not establish an unattended "
+    "outcome, and a human hold is not evidence that an operator acted."
+)
 
 
 def _valid_record(value: Any, repository: str) -> bool:
@@ -132,6 +146,42 @@ def _weekly_row_detail(row: dict[str, Any]) -> dict[str, Any]:
     return {**_weekly_coverage_detail(row), "evidence_summary": _weekly_evidence_summary(row)}
 
 
+def _with_autonomy_measurement(report: dict[str, Any]) -> dict[str, Any]:
+    """Legacy summary flags cannot establish an attributable operation denominator."""
+    metrics = dict(report["metrics"]) if isinstance(report.get("metrics"), dict) else {}
+    for previous, observation in _SNAPSHOT_METRIC_ALIASES.items():
+        if previous in metrics:
+            value = metrics.pop(previous)
+            if report.get("scope") == "current_heads_at_observation":
+                metrics.setdefault(observation, value)
+    rows = report.get("repositories")
+    observed: set[str] = set()
+    if report.get("scope") == "current_heads_at_observation" and isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            repository, record = row.get("repository"), row.get("latest_evidence")
+            if (isinstance(repository, str) and repository in REPOSITORIES
+                    and isinstance(record, dict) and record.get("head_sha") == row.get("current_sha")
+                    and _valid_record(record, repository)):
+                observed.add(repository)
+    return {
+        **report, "metrics": metrics,
+        "maintenance_autonomy": {
+            "status": "unverified",
+            "exact_head_snapshot_repositories": len(observed),
+            "governed_repositories": len(REPOSITORIES),
+            "eligible_operations": None,
+            "autonomous_operations": None,
+            "human_assisted_operations": None,
+            "unresolved_operations": None,
+            "excluded_no_op_operations": None,
+            "autonomy_percent": None,
+            "reason": "operation_ledger_with_actor_and_terminal_evidence_unavailable",
+        },
+    }
+
+
 def _project_stored_weekly_details(report: dict[str, Any]) -> dict[str, Any]:
     """Project independent evidence observations onto historical snapshots without rewriting R2."""
     rows = report.get("repositories")
@@ -198,7 +248,7 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
     repositories = [_weekly_row_detail(row) for row in repositories]
     overall = _weekly_overall([str(row["status"]) for row in repositories])
     security_failures = sum(1 for rec in flattened for key in ("socket_status", "codeql_status", "gitleaks_status", "trivy_status", "dast_status") if rec.get(key) == "fail")
-    return {
+    return _with_autonomy_measurement({
         "schema_version": 1,
         "report_id": f"weekly-{year}-W{week:02d}",
         "period": {"iso_year": year, "iso_week": week},
@@ -208,22 +258,25 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
         "evidence_complete": len(flattened) == len(REPOSITORIES) and all(row["status"] == "GREEN" and not row["missing_fields"] for row in repositories),
         "repositories": repositories,
         "metrics": {
-            "prs_processed": sum(1 for rec in flattened if rec.get("pr_number") is not None),
-            "autonomous_merges": sum(1 for rec in flattened if rec.get("merged") is True),
-            "autofix_repairs": sum(1 for rec in flattened if rec.get("autofix_used") is True),
-            "kilo_repairs": sum(1 for rec in flattened if rec.get("kilo_triggered") is True),
-            "fallback_repairs": sum(1 for rec in flattened if rec.get("fallback_used") is True),
-            "failed_or_exhausted_repairs": sum(1 for rec in flattened if rec.get("final_state") in {"REVIEW_REQUIRED", "SERVICE_BLOCKED"}),
+            "pull_request_observations": sum(1 for rec in flattened if rec.get("pr_number") is not None),
+            "merge_flag_observations": sum(1 for rec in flattened if rec.get("merged") is True),
+            "autofix_flag_observations": sum(1 for rec in flattened if rec.get("autofix_used") is True),
+            "kilo_trigger_observations": sum(1 for rec in flattened if rec.get("kilo_triggered") is True),
+            "fallback_flag_observations": sum(1 for rec in flattened if rec.get("fallback_used") is True),
+            "review_required_or_service_blocked_observations": sum(
+                1 for rec in flattened if rec.get("final_state") in {"REVIEW_REQUIRED", "SERVICE_BLOCKED"}
+            ),
             "security_blockers": security_failures,
             "deployment_failures": sum(1 for rec in flattened if rec.get("deployment_status") == "fail"),
-            "human_interventions": sum(1 for rec in flattened if rec.get("human_hold") is True),
+            "human_hold_observations": sum(1 for rec in flattened if rec.get("human_hold") is True),
             "stale_automation_state": sum(1 for rec in flattened if rec.get("failure_class") == "stale_automation_state"),
         },
-    }
+    })
 
 
 def render_weekly_html(report: dict[str, Any]) -> str:
     """Render the stored report as a self-contained, script-free HTML document."""
+    report = _with_autonomy_measurement(report)
     period = report["period"]
     title = f"{report.get('repository_focus') or 'HIVE'} weekly overview · {period['iso_year']} W{period['iso_week']:02d}"
     def esc(value: Any) -> str:
@@ -301,7 +354,7 @@ def render_weekly_html(report: dict[str, Any]) -> str:
     issue_section = f"<h2>Missing or stale evidence</h2><ul>{''.join(issues)}</ul>" if issues else ""
     council_section = f"<h2>Council evidence</h2><ul>{council}</ul>" if council else ""
     return f"""<!doctype html>
-<html lang="en" data-evidence-summary="1" data-report-id="{esc(report.get('report_id'))}" data-generated-at="{esc(report.get('generated_at'))}">
+<html lang="en" data-evidence-summary="1" data-autonomy-measurement="1" data-report-id="{esc(report.get('report_id'))}" data-generated-at="{esc(report.get('generated_at'))}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light"><title>{esc(title)}</title>
 <style>
@@ -315,7 +368,8 @@ th{{background:#eaf0f8}} ul{{padding-left:1.4rem}} li{{margin:.35rem 0}} code{{o
 <div class="summary"><strong>Lifecycle evidence: {esc(_status_label(report.get('overall_status')))}</strong><span>Evidence complete: {('yes' if report.get('evidence_complete') else 'no')}</span></div>
 <p>Historical observations for the recorded commits. Council findings are shown separately and do not determine deployment status.</p>
 <h2>Repository overview</h2><table><thead><tr><th>Repository</th><th>Lifecycle status</th><th>Release evidence</th><th>Evidence records</th><th>Current head SHA</th><th>Report</th></tr></thead><tbody>{''.join(repositories)}</tbody></table>
-{issue_section}<h2>Weekly metrics</h2><ul class="metrics">{metrics}</ul>{council_section}
+{issue_section}<h2>Maintenance autonomy</h2><p>{esc(_MEASUREMENT_NOTE)}</p>
+<h2>Lifecycle observations</h2><ul class="metrics">{metrics}</ul>{council_section}
 </body></html>\n"""
 
 
@@ -357,6 +411,7 @@ def read_repository_html(storage: R2Storage, year: int, week: int, repository: s
     ) if isinstance(rows, list) else None
     if row is not None and (body is None
                             or 'data-evidence-summary="1"' not in body
+                            or 'data-autonomy-measurement="1"' not in body
                             or _report_observation_marker(report) not in body):
         return render_repository_html(report, row)
     if body is None:
@@ -611,7 +666,7 @@ def _read_legacy_weekly_report(storage: R2Storage, year: int, week: int) -> tupl
         ]
     if not isinstance(report, dict):
         raise ValueError("Legacy weekly report must be an object")
-    return key, report
+    return key, _with_autonomy_measurement(report)
 
 
 def read_latest_weekly_report(storage: R2Storage, year: int, week: int) -> tuple[str, dict[str, Any]]:
@@ -620,7 +675,7 @@ def read_latest_weekly_report(storage: R2Storage, year: int, week: int) -> tuple
     report = json.loads(storage.read_object(key, max_bytes=2 * 1024 * 1024, bucket=BUCKET).content)
     if not isinstance(report, dict):
         raise ValueError("Weekly report must be an object")
-    return key, _project_stored_weekly_details(report)
+    return key, _with_autonomy_measurement(_project_stored_weekly_details(report))
 
 
 def _report_observation_marker(report: dict[str, Any]) -> str:
@@ -635,7 +690,8 @@ def read_weekly_html(storage: R2Storage, year: int, week: int) -> str:
         body = storage.read_object(key, max_bytes=2 * 1024 * 1024, bucket=BUCKET).content.decode("utf-8")
     except (FileNotFoundError, RuntimeError, AttributeError, UnicodeDecodeError):
         return render_weekly_html(report)
-    if 'data-evidence-summary="1"' in body and _report_observation_marker(report) in body:
+    if ('data-evidence-summary="1"' in body and 'data-autonomy-measurement="1"' in body
+            and _report_observation_marker(report) in body):
         return body
     return render_weekly_html(report)
 

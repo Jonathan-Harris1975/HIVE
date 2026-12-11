@@ -222,6 +222,58 @@ def branch_signal_candidate() -> tuple[str, str] | None:
     return branch, sha
 
 
+def ref_commit(ref: str) -> tuple[str, str] | None:
+    """Return verified commit and tree identity, never trust a mutable compare URL."""
+    value = get(f"/repos/{REPO}/commits/{urllib.parse.quote(ref, safe='')}")
+    if not isinstance(value, dict):
+        return None
+    sha = str(value.get("sha") or "")
+    tree = str(((value.get("commit") or {}).get("tree") or {}).get("sha") or "")
+    if not all(re.fullmatch(r"[a-f0-9]{40}", item) for item in (sha, tree)):
+        return None
+    return sha, tree
+
+
+def nonempty_pr_base(branch: str, expected_head: str) -> str | None:
+    base = ref_commit(DEFAULT_BRANCH)
+    try:
+        head = ref_commit(branch)
+    except ApiError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    if not base or not head or head[0] != expected_head:
+        log(f"Branch {branch} moved or has no verified commit tree; deferring PR creation.")
+        return None
+    if base[1] == head[1]:
+        log(f"Branch {branch} and {DEFAULT_BRANCH} have identical trees; no PR is required.")
+        return None
+
+    # The branch tree alone may differ only because it is behind main. Require
+    # positive evidence of a file changed on the branch side of the comparison.
+    diff = get(f"/repos/{REPO}/compare/{base[0]}...{head[0]}")
+    files = diff.get("files") if isinstance(diff, dict) else None
+    if not isinstance(files, list) or not any(
+        isinstance(entry, dict) and isinstance(entry.get("filename"), str) and entry["filename"]
+        for entry in files
+    ):
+        log(f"Branch {branch} has no verified effective file changes; no PR is required.")
+        return None
+    return base[0]
+
+
+def pr_refs_still_current(branch: str, head: str, base: str) -> bool:
+    """GitHub creates PRs by branch name, so recheck both refs just before writing."""
+    try:
+        branch_now = ref_commit(branch)
+        base_now = ref_commit(DEFAULT_BRANCH)
+    except ApiError as exc:
+        if exc.status == 404:
+            return False
+        raise
+    return bool(branch_now and base_now and branch_now[0] == head and base_now[0] == base)
+
+
 def pr_metadata(branch: str, sha: str) -> tuple[str, str]:
     commit = get(f"/repos/{REPO}/commits/{sha}")
     message = str(commit.get("commit", {}).get("message") or "").strip()
@@ -262,7 +314,13 @@ def create_or_reuse_pr(candidate: tuple[str, str] | None = None) -> None:
         log(f"Using existing PR #{existing['number']} for {branch} -> {DEFAULT_BRANCH}.")
         return
 
+    base_sha = nonempty_pr_base(branch, sha)
+    if base_sha is None:
+        return
     title, body = pr_metadata(branch, sha)
+    if not pr_refs_still_current(branch, sha, base_sha):
+        log(f"Branch {branch} or {DEFAULT_BRANCH} changed before PR creation; waiting for reconciliation.")
+        return
     try:
         created = post(
             f"/repos/{REPO}/pulls",

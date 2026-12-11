@@ -922,6 +922,9 @@ def _reconcile_pr_candidate(pr: dict[str, Any]) -> None:
     if kind in {"kilo", "cto", "branch-pr", "renovate", "codex"}:
         number = int(pr["number"])
         changed_paths = pr_files(number)
+        if kind == "branch-pr" and not changed_paths:
+            log(f"PR #{number} has no changed files; withholding managed branch admission.")
+            return
         if require_operator_risk_approval(pr, changed_paths, kind):
             return
 
