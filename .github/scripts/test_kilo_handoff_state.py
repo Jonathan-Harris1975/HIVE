@@ -16,7 +16,7 @@ class KiloHandoffStateTests(unittest.TestCase):
         )
 
     def test_timeout_and_server_errors_are_uncertain_and_never_replayed(self):
-        for status in ("000", "503", "not-a-status"):
+        for status in ("000", "408", "409", "503", "not-a-status"):
             with self.subTest(status=status):
                 uncertain = classify_http_status(status)
                 self.assertTrue(uncertain.startswith("uncertain-"))
@@ -34,6 +34,12 @@ class KiloHandoffStateTests(unittest.TestCase):
     def test_unreadable_state_fails_closed(self):
         self.assertEqual(next_action(["unknown-state"]), "hold")
         self.assertEqual(next_action([]), "dispatch:1")
+
+    def test_old_uncertain_or_malformed_marker_is_not_cleared_by_a_later_rejection(self):
+        for state in ("rejected-http-408", "rejected-http-409", "rejected-http-700", "unknown-state"):
+            with self.subTest(state=state):
+                self.assertEqual(next_action([state, "rejected-http-403"]), "hold")
+                self.assertEqual(next_action([state, "circuit-open"]), "hold")
 
     def test_closed_circuit_records_incident_and_safe_resume_needs_same_run(self):
         self.assertEqual(next_action([], circuit_breaker="closed"), "circuit-open")
