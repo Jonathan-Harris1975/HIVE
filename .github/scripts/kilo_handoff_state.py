@@ -17,9 +17,13 @@ def next_action(states: Sequence[str], *, circuit_breaker: str = "open") -> str:
         return "circuit-open"
     if "accepted" in states:
         return "accepted"
-    if any(state == "pending" or state.startswith("uncertain-") for state in states):
+    def proven_rejected(state: str) -> bool:
+        match = re.fullmatch(r"rejected-http-(4[0-9]{2})", state)
+        return bool(match and match.group(1) not in {"408", "409"})
+
+    if any(state != "circuit-open" and not proven_rejected(state) for state in states):
         return "hold"
-    rejected = sum(state.startswith("rejected-http-") for state in states)
+    rejected = sum(proven_rejected(state) for state in states)
     if states and states[-1] == "circuit-open":
         if rejected >= MAX_REJECTED_ATTEMPTS:
             return "exhausted"
@@ -27,7 +31,7 @@ def next_action(states: Sequence[str], *, circuit_breaker: str = "open") -> str:
     if not states:
         return "dispatch:1"
     latest = states[-1]
-    if not latest.startswith("rejected-http-"):
+    if not proven_rejected(latest):
         # Accepted, pending, uncertain, malformed, and unknown are never replayed
         # automatically because the provider may already have accepted the task.
         return "hold"
@@ -41,7 +45,7 @@ def classify_http_status(status: str) -> str:
     clean = status.strip()
     if re.fullmatch(r"2\d\d", clean):
         return "accepted"
-    if re.fullmatch(r"4\d\d", clean):
+    if re.fullmatch(r"4\d\d", clean) and clean not in {"408", "409"}:
         return f"rejected-http-{clean}"
     if re.fullmatch(r"[1-5]\d\d", clean):
         return f"uncertain-http-{clean}"
