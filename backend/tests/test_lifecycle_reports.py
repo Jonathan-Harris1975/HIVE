@@ -63,6 +63,59 @@ class LifecycleReportTests(unittest.TestCase):
         self.assertEqual(blocked["overall_status"], "SERVICE_BLOCKED")
         self.assertFalse(blocked["evidence_complete"])
 
+    def test_green_snapshot_flags_never_become_weekly_autonomy_outcomes(self):
+        heads = {repo: "a" * 40 for repo in REPOSITORIES}
+        inputs = {repo: [row(repo)] for repo in REPOSITORIES}
+        inputs["HIVE"] += [
+            row("HIVE", pr_number=680, merged=True, kilo_triggered=True,
+                kilo_trigger_reason="scheduler reported trigger",
+                completed_at="2026-10-12T08:00:00Z"),
+            row("HIVE", pr_number=681, merged=True, kilo_triggered=True,
+                kilo_trigger_reason="scheduler reported trigger",
+                completed_at="2026-10-12T09:00:00Z"),
+        ]
+        report = build_weekly_overview(inputs, 2026, 42, "2026-10-12T10:00:00Z", current_heads=heads)
+        self.assertEqual(report["overall_status"], "GREEN")
+        self.assertTrue(report["evidence_complete"])
+        self.assertEqual(report["metrics"]["merge_flag_observations"], 1)
+        self.assertEqual(report["metrics"]["kilo_trigger_observations"], 1)
+        self.assertNotIn("autonomous_merges", report["metrics"])
+        self.assertNotIn("kilo_repairs", report["metrics"])
+        measure = report["maintenance_autonomy"]
+        self.assertEqual(measure["status"], "unverified")
+        self.assertEqual(measure["exact_head_snapshot_repositories"], 8)
+        for field in ("eligible_operations", "autonomous_operations", "human_assisted_operations",
+                      "unresolved_operations", "excluded_no_op_operations", "autonomy_percent"):
+            self.assertIsNone(measure[field])
+        rendered = render_weekly_html(report)
+        self.assertIn("Maintenance autonomy", rendered)
+        self.assertIn("not a complete ledger of eligible", rendered)
+        self.assertNotIn("Autonomous merges", rendered)
+
+    def test_stored_merge_and_human_hold_metrics_are_relabelled_on_read(self):
+        inputs = {"HIVE": [row("HIVE", human_hold=True)]}
+        report = build_weekly_overview(inputs, 2026, 42, current_heads={"HIVE": "a" * 40})
+        report.pop("maintenance_autonomy")
+        report["metrics"] = {"autonomous_merges": 1, "human_interventions": 1}
+        stored = json.dumps(report).encode()
+
+        class Storage:
+            @staticmethod
+            def read_object(key, **kwargs):
+                if key.endswith(".json"):
+                    return SimpleNamespace(content=stored)
+                return SimpleNamespace(content=(
+                    f'<html data-evidence-summary="1" data-generated-at="{report["generated_at"]}">'
+                    "Autonomous merges: 1</html>"
+                ).encode())
+
+        _, parsed = read_latest_weekly_report(Storage(), 2026, 42)
+        self.assertEqual(parsed["metrics"], {"merge_flag_observations": 1, "human_hold_observations": 1})
+        self.assertIsNone(parsed["maintenance_autonomy"]["human_assisted_operations"])
+        self.assertEqual(json.loads(stored)["metrics"]["autonomous_merges"], 1)
+        self.assertNotIn("Autonomous merges", read_weekly_html(Storage(), 2026, 42))
+        self.assertNotIn("Autonomous merges", read_repository_html(Storage(), 2026, 42, "HIVE"))
+
     def test_weekly_coverage_gap_does_not_certify_or_hide_other_gaps(self):
         heads = {repo: "a" * 40 for repo in REPOSITORIES}
         inputs = {repo: [row(repo, codecov_status="unknown")] for repo in REPOSITORIES}
