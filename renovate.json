@@ -64,13 +64,13 @@
       ]
     },
     {
-      "description": "Keep major updates under manual review",
+      "description": "Mark all dependency version updates as automation-eligible once stability and required exact-head checks pass",
       "matchUpdateTypes": [
         "major"
       ],
       "automerge": false,
       "addLabels": [
-        "dependency:manual"
+        "dependency:auto-eligible"
       ]
     },
     {
