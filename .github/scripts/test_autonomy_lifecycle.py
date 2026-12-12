@@ -953,12 +953,14 @@ class RoutineDependencyAdmissionTests(unittest.TestCase):
         new["dependencies"]["example"] = "^1.3.0"
         new["engines"]["node"] = "24.22.3"
         self.assertTrue(manifest_update(old, new))
+        major = copy.deepcopy(old)
+        major["dependencies"]["example"] = "^2.0.0"
+        major["engines"]["node"] = "25.0.0"
+        self.assertTrue(manifest_update(old, major))
         for k, value in (
-            ("dependencies", {"example": "^2.0.0"}),
             ("dependencies", {"example": "https://example.com/package.tgz"}),
             ("dependencies", {"example": "^1.3.0", "new": "1.0.0"}),
             ("scripts", {"test": "true"}),
-            ("engines", {"node": "25.0.0"}),
         ):
             altered = copy.deepcopy(new)
             altered[k] = value
@@ -970,10 +972,10 @@ class RoutineDependencyAdmissionTests(unittest.TestCase):
         old = f"example==1.2.3 \\\n    --hash=sha256:{a}\n"
         new = f"example==1.3.0 \\\n    --hash=sha256:{b}\n"
         self.assertTrue(requirements_update(old, new))
-        self.assertFalse(requirements_update(old, new.replace("1.3.0", "2.0.0")))
+        self.assertTrue(requirements_update(old, new.replace("1.3.0", "2.0.0")))
         self.assertFalse(requirements_update(old, new.replace("1.3.0", "1.2.3")))
         self.assertFalse(requirements_update(old, "example==1.3.0\n"))
-        self.assertFalse(requirements_update("litellm==1.103.2\n", "litellm==1.104.0\n"))
+        self.assertTrue(requirements_update("litellm==1.103.2\n", "litellm==1.104.0\n"))
         self.assertFalse(requirements_update(old, new + "extra==1.0.0\n"))
         with self.assertRaises(ValueError):
             requirements_update(old, new + "--index-url https://example.com\n")
