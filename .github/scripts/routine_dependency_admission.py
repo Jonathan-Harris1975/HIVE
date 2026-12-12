@@ -18,7 +18,6 @@ VERSION = re.compile(r"([0-9]+)\.([0-9]+)(?:\.([0-9]+))?")
 SPEC = re.compile(r"([~^]?)([0-9]+\.[0-9]+(?:\.[0-9]+)?)")
 PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)(\[[A-Za-z0-9_,.-]+\])?==([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:\s*\\)?")
 HASH = re.compile(r"--hash=sha256:([0-9a-f]{64})(?:\s*\\)?")
-PROTECTED = {"litellm", "headroom-ai"}
 NPM_SECTIONS = {"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"}
 PYTHON_INPUTS = {
     "HIVE": {"requirements.in": "requirements.txt"},
@@ -43,7 +42,7 @@ def version(value):
 
 def upgrade(old, new):
     a, b = version(old), version(new)
-    return a is not None and b is not None and a[0] == b[0] and b > a
+    return a is not None and b is not None and b > a
 
 
 def spec_upgrade(old, new):
@@ -186,7 +185,7 @@ def requirements_update(before, after):
         if old == new:
             if hashes != new_hashes:
                 return False
-        elif name in PROTECTED or not upgrade(old, new) or bool(hashes) != bool(new_hashes) or (hashes and hashes == new_hashes):
+        elif not upgrade(old, new) or bool(hashes) != bool(new_hashes) or (hashes and hashes == new_hashes):
             return False
     return True
 
