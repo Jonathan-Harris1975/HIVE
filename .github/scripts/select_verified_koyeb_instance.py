@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Any
 
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+# Pinned CLI 5.10.2 bypasses its short-ID mapper only for this stricter form.
+# Actual provider instance IDs can be UUID-shaped without satisfying UUIDv4.
+CLI_UUID_V4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 SHA = re.compile(r"[0-9a-f]{40}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 MAX_RESPONSE = 2_000_000
@@ -59,6 +62,22 @@ def cli_service(reference: str, token: str) -> dict[str, Any]:
     return item
 
 
+def cli_instance(reference: str, token: str) -> dict[str, Any]:
+    result = subprocess.run(
+        ["koyeb", "instances", "get", reference, "--token", token,
+         "--url", "https://app.koyeb.com", "--output", "json", "--full"],
+        check=False, capture_output=True, text=True, timeout=45,
+    )
+    if result.returncode != 0 or len(result.stdout) > MAX_RESPONSE:
+        raise SelectionHeld("Verified instance could not be resolved by the existing CLI")
+    value = json.loads(result.stdout)
+    # v5.10.2 GetInstanceReply.MarshalBinary renders the instance object.
+    item = value.get("instance", value) if isinstance(value, dict) else None
+    if not isinstance(item, dict) or not UUID.fullmatch(str(item.get("id") or "")):
+        raise SelectionHeld("CLI instance identity is unavailable")
+    return item
+
+
 def _object(payload: Any, kind: str) -> dict[str, Any]:
     value = payload.get(kind) if isinstance(payload, dict) else None
     if not isinstance(value, dict) or not UUID.fullmatch(str(value.get("id") or "")):
@@ -80,7 +99,8 @@ def _complete_list(payload: Any, key: str) -> list[dict[str, Any]]:
 
 
 def select_instance(reference: str, expected_sha: str, *,
-                    get: Callable[[str], Any], resolve: Callable[[str], dict[str, Any]]) -> dict[str, str]:
+                    get: Callable[[str], Any], resolve: Callable[[str], dict[str, Any]],
+                    resolve_instance: Callable[[str], dict[str, Any]]) -> dict[str, str]:
     parts = reference.split("/")
     if (not SHA.fullmatch(expected_sha) or len(parts) not in (1, 2)
             or any(not NAME.fullmatch(part) for part in parts)):
@@ -143,6 +163,16 @@ def select_instance(reference: str, expected_sha: str, *,
     for field in ("id", "service_id", "app_id", "regional_deployment_id", "status"):
         if instance.get(field) != selected.get(field):
             raise SelectionHeld("Instance changed during verification")
+    # Official CLI 5.10.2's InstanceMapper recognises full UUIDv4 IDs, otherwise
+    # only the unique dashless short ID. A documented 8-character candidate is
+    # never trusted by construction: a read-only CLI GET must resolve it to the
+    # exact full provider identity and current health already verified above.
+    # If a collision requires a longer short ID, refuse rather than guess.
+    cli_reference = instance_id if CLI_UUID_V4.fullmatch(instance_id) else instance_id.replace("-", "")[:8]
+    cli_readback = resolve_instance(cli_reference)
+    if not isinstance(cli_readback, dict) or any(cli_readback.get(field) != instance.get(field)
+            for field in ("id", "service_id", "app_id", "regional_deployment_id", "status")):
+        raise SelectionHeld("CLI instance reference does not match the verified provider identity")
     # Do not use Instance.xyz_deployment_id: the provider explicitly disclaims
     # that field. The authenticated deployment_id filter establishes membership.
     # Recheck that the exact active release and selected member still exist.
@@ -151,7 +181,7 @@ def select_instance(reference: str, expected_sha: str, *,
     if any(current.get(key) != service.get(key) for key in ("id", "app_id", "name", "active_deployment_id", "latest_deployment_id")):
         raise SelectionHeld("Service rollout changed during instance selection")
     return {"sha": expected_sha, "service_id": service_id, "deployment_id": deployment_id,
-            "instance_id": instance_id, "regional_deployment_id": regional_id}
+            "instance_id": instance_id, "instance_cli_ref": cli_reference, "regional_deployment_id": regional_id}
 
 
 def main() -> int:
@@ -162,7 +192,8 @@ def main() -> int:
         if not token:
             raise SelectionHeld("Existing provider authentication is required")
         selected = select_instance(reference, expected_sha,
-            get=lambda path: provider_get(path, token), resolve=lambda value: cli_service(value, token))
+            get=lambda path: provider_get(path, token), resolve=lambda value: cli_service(value, token),
+            resolve_instance=lambda value: cli_instance(value, token))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as handle:
                 handle.writelines(f"{key}={value}\n" for key, value in selected.items())
