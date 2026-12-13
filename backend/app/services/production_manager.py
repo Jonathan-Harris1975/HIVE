@@ -286,12 +286,13 @@ async def _github_repo_evidence(
     *,
     repo_id: str,
     branch: str,
+    revision: str | None = None,
 ) -> dict[str, Any]:
     source = DEFAULT_GITHUB_SOURCES[repo_id]
     encoded_repo = quote(source, safe="/")
     commit_response = await _github_get(
         client,
-        f"https://api.github.com/repos/{encoded_repo}/commits/{quote(branch, safe='')}",
+        f"https://api.github.com/repos/{encoded_repo}/commits/{quote(revision or branch, safe='')}",
     )
     if commit_response.status_code != 200:
         return {
@@ -305,7 +306,7 @@ async def _github_repo_evidence(
         }
     raw_commit = commit_response.json()
     sha = str(raw_commit.get("sha") or "").strip()
-    if len(sha) != 40:
+    if len(sha) != 40 or (revision is not None and sha != revision):
         return {
             "configured": True,
             "state": "DEGRADED",

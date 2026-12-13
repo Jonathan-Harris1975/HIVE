@@ -208,13 +208,20 @@ class D1MetadataStore:
             ],
         )
 
-    def list_metadata(self, *, lane: str | None = None, limit: int = 50) -> dict[str, object]:
+    def list_metadata(self, *, lane: str | None = None, limit: int = 50,
+                      source_type: str | None = None) -> dict[str, object]:
         """List recent ecosystem metadata records from D1."""
 
         if not self.enabled:
             return {"ok": False, "enabled": False}
         safe_limit = max(1, min(int(limit or 50), 500))
-        if lane:
+        if lane and source_type:
+            result = self.query(
+                """SELECT id, lane, source_type, source_id, title, url, metadata_json, created_at, updated_at
+                FROM hive_ecosystem_metadata WHERE lane = ? AND source_type = ?
+                ORDER BY updated_at DESC LIMIT ?""", [lane, source_type, safe_limit],
+            )
+        elif lane:
             result = self.query(
                 """
                 SELECT id, lane, source_type, source_id, title, url, metadata_json, created_at, updated_at
