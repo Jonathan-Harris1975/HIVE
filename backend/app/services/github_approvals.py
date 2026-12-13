@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
+import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -13,6 +15,8 @@ from app.core.config import Settings
 from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES
 from app.services.repository_refresh import github_sources
 from app.storage.d1 import D1MetadataStore
+from app.services.github_approval_evidence import collect_review_detail, decision_projection
+from app.services.production_manager import _github_repo_evidence
 
 GITHUB_API = "https://api.github.com"
 _HIGH_RISK_LABELS = {
@@ -28,6 +32,37 @@ _SAFE_LOGIN = re.compile(r"^[A-Za-z0-9-]{1,39}$")
 _GOVERNED_WRITE_REPOSITORIES = frozenset(slug.casefold() for slug in DEFAULT_GITHUB_SOURCES.values())
 _AUDIT_LANE = "github_pr_risk_approvals"
 _AUDIT_TYPE = "github_pr_risk_approval"
+
+
+async def get_high_risk_review_detail(settings: Settings, *, repository: str, number: int) -> dict[str, Any]:
+    if (not settings.github_risk_approvals_enabled or repository not in _allowed_repositories(settings).values()
+            or repository.casefold() not in _GOVERNED_WRITE_REPOSITORIES or number < 1):
+        raise HTTPException(404, detail="Review target is outside the enabled governed scope.")
+    token = settings.github_token.strip()
+    if not token:
+        raise HTTPException(503, detail="GitHub read access is unavailable.")
+    async with asyncio.timeout(25), httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5)) as client:
+        pr = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", token)
+        if not isinstance(pr, dict):
+            raise HTTPException(404, detail="Pull request is unavailable.")
+        try:
+            detail = await collect_review_detail(repository, number, pr, lambda path: _get_json(client, GITHUB_API + path, token))
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+        # A read may race a push/base update: never display a mixed revision bundle.
+        final = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", token)
+        if (not isinstance(final, dict) or final.get("head", {}).get("sha") != detail["head_sha"]
+                or final.get("base", {}).get("sha") != detail["base_sha"]):
+            raise HTTPException(409, detail="The pull request head or base changed while gathering review details.")
+    detail["snapshot_id"] = hashlib.sha256(json.dumps(detail, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    store = D1MetadataStore(settings)
+    saved = store.insert_metadata_if_absent(item_id=f"github-pr-review-snapshot:{detail['snapshot_id']}",
+        lane=_AUDIT_LANE, source_type="github_pr_review_snapshot", source_id=f"{repository}#{number}",
+        title="Revision-bound review evidence", url=detail.get("url"), metadata=detail)
+    if not saved.get("ok"):
+        detail["eligible_for_decision"] = False
+        detail["blocked_reasons"].append("Durable review snapshot could not be recorded.")
+    return {"ok": True, "detail": detail}
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -310,6 +345,9 @@ async def decide_high_risk_pull_request(
     note: str,
     idempotency_key: str,
     request_id: str,
+    review_snapshot_id: str,
+    expected_base_sha: str,
+    expected_policy_version: str,
 ) -> dict[str, Any]:
     """Submit an owner-authenticated GitHub review after refreshing all gates."""
     if not settings.github_risk_approvals_enabled:
@@ -318,6 +356,9 @@ async def decide_high_risk_pull_request(
         raise HTTPException(422, detail="Decision must be approve or request_changes.")
     if not _SAFE_SHA.fullmatch(expected_head_sha):
         raise HTTPException(422, detail="A full 40-character expected head SHA is required.")
+    if (not _SAFE_SHA.fullmatch(expected_base_sha) or not re.fullmatch(r"[0-9a-f]{64}", review_snapshot_id)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_policy_version)):
+        raise HTTPException(422, detail="A complete revision-bound review snapshot is required.")
     if not _SAFE_REPO.fullmatch(repository):
         raise HTTPException(422, detail="Repository must be an owner/name slug.")
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", idempotency_key):
@@ -367,8 +408,32 @@ async def decide_high_risk_pull_request(
             )):
                 raise HTTPException(409, detail="The idempotency key is already bound to a different review request.")
             if isinstance(metadata, dict) and metadata.get("state") == "submitted" and metadata.get("github_review_verified") is True:
-                return {"ok": True, "replayed": True, "decision": metadata.get("decision"), "review_url": metadata.get("review_url"), "audit_id": audit_id}
+                reconciled = await _reconcile_audit_entry(client, settings, store, audit_id, metadata)
+                return {"ok": True, "replayed": True, "decision": metadata.get("decision"),
+                    "review_url": metadata.get("review_url"), "review_id": metadata.get("review_id"),
+                    "audit_id": audit_id, "outcome": reconciled["outcome"]}
+            if isinstance(metadata, dict) and metadata.get("state") == "submitting":
+                reconciled = await _reconcile_audit_entry(client, settings, store, audit_id, metadata)
+                resolved = reconciled["metadata"]
+                if resolved.get("state") == "submitted" and resolved.get("github_review_verified") is True:
+                    return {"ok": True, "replayed": True, "decision": resolved.get("decision"),
+                        "review_url": resolved.get("review_url"), "review_id": resolved.get("review_id"),
+                        "audit_id": audit_id, "outcome": reconciled["outcome"]}
             raise HTTPException(409, detail="An earlier attempt with this idempotency key is unresolved; refresh GitHub before retrying.")
+        snapshot_result = store.get_metadata(item_id=f"github-pr-review-snapshot:{review_snapshot_id}")
+        snapshot_row = snapshot_result.get("item")
+        snapshot = snapshot_row.get("metadata") if isinstance(snapshot_row, dict) else None
+        if not isinstance(snapshot, dict) or not snapshot_result.get("ok"):
+            raise HTTPException(409, detail="A persisted review snapshot is required. Refresh review details.")
+        try:
+            expiry = datetime.fromisoformat(str(snapshot.get("snapshot_expires_at") or "").replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise HTTPException(409, detail="Review snapshot expiry is unavailable. Refresh review details.") from exc
+        if (expiry.tzinfo is None or expiry < datetime.now(UTC) or snapshot.get("repository") != repository
+                or snapshot.get("number") != number or snapshot.get("head_sha") != expected_head_sha
+                or snapshot.get("base_sha") != expected_base_sha or not snapshot.get("eligible_for_decision")
+                or snapshot.get("risk", {}).get("policy_version") != expected_policy_version):
+            raise HTTPException(409, detail="The review snapshot expired or its head, base or policy changed. Refresh review details.")
         fresh = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", settings.github_token.strip())
         if not isinstance(fresh, dict) or fresh.get("state") != "open":
             raise HTTPException(409, detail="The pull request is no longer open; refresh the queue.")
@@ -391,6 +456,14 @@ async def decide_high_risk_pull_request(
             raise HTTPException(409, detail="The pull request is no longer labelled high-risk.")
         if not isinstance(fresh.get("base"), dict) or fresh["base"].get("ref") != "main":
             raise HTTPException(409, detail="Only pull requests targeting main are eligible for this queue.")
+        try:
+            detail = await collect_review_detail(repository, number, fresh,
+                lambda path: _get_json(client, GITHUB_API + path, settings.github_token.strip()))
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+        if (not detail["eligible_for_decision"] or detail["head_sha"] != expected_head_sha
+                or detail["base_sha"] != expected_base_sha or detail["risk"].get("policy_version") != expected_policy_version):
+            raise HTTPException(409, detail="The review head, base or policy evidence changed or is incomplete. Refresh review details.")
         if decision == "approve":
             green, status_message = await _get_status(client, settings.github_token.strip(), repository, expected_head_sha)
         else:
@@ -405,6 +478,11 @@ async def decide_high_risk_pull_request(
             "repository": repository,
             "pull_request": number,
             "head_sha": expected_head_sha,
+            "base_sha": expected_base_sha,
+            "policy_version": expected_policy_version,
+            "review_snapshot_id": review_snapshot_id,
+            "owner_authored": owner_authored,
+            "review_detail": detail,
             "authenticated_actor": str(owner.get("login")),
             "request_id": request_id,
             "claim_token": claim_token,
@@ -437,6 +515,7 @@ async def decide_high_risk_pull_request(
             "event": event,
             "body": (
                 (f"<!-- hive-approved-merge:{expected_head_sha} -->\n" if decision == "approve" else "")
+                + f"<!-- hive-decision:{audit_id} -->\n"
                 + f"Trusted autonomy owner decision for exact head `{expected_head_sha}`.\n\n"
                 f"{note.strip()}\n\n"
                 f"HIVE checked exact-head CI immediately before submission: {status_message}"
@@ -449,6 +528,15 @@ async def decide_high_risk_pull_request(
             # Keep the review note in the durable audit, not in this comment.
             decision_path = f"issues/{number}/comments"
             payload = {"body": f"/risk-approve-and-merge {expected_head_sha}"}
+        # Recheck immediately before the irreversible external submission.
+        final_pr = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", settings.github_token.strip())
+        if (not isinstance(final_pr, dict) or final_pr.get("state") != "open"
+                or final_pr.get("head", {}).get("sha") != expected_head_sha
+                or final_pr.get("base", {}).get("sha") != expected_base_sha):
+            audit_metadata.update(state="superseded_before_submission", failure="The PR tips changed before GitHub submission.")
+            store.upsert_metadata(item_id=audit_id, lane=_AUDIT_LANE, source_type=_AUDIT_TYPE,
+                source_id=f"{repository}#{number}", title="Superseded review intent", url=str(fresh.get("html_url") or ""), metadata=audit_metadata)
+            raise HTTPException(409, detail="The pull request head or base changed before submission; refresh review details.")
         try:
             response = await client.post(
                 f"{GITHUB_API}/repos/{repository}/{decision_path}",
@@ -513,18 +601,158 @@ async def decide_high_risk_pull_request(
         return {"ok": True, "decision": decision, "repository": repository, "pull_request": number,
             "head_sha": expected_head_sha, "authenticated_actor": owner.get("login"),
             "review_id": audit_metadata["review_id"], "review_url": audit_metadata["review_url"],
-            "audit_id": audit_id, "request_id": request_id, "status_evidence": status_message}
+            "audit_id": audit_id, "request_id": request_id, "status_evidence": status_message,
+            "outcome": decision_projection(audit_metadata, final_pr, policy_version=expected_policy_version,
+                latest_owner_decision={"id": review_id})}
 
 
-def list_high_risk_review_audit(settings: Settings, *, limit: int = 100) -> dict[str, Any]:
+async def _owner_decisions(client: httpx.AsyncClient, settings: Settings, repository: str,
+                           number: int, sha: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for kind, path in (("review", f"pulls/{number}/reviews"), ("owner_approval_comment", f"issues/{number}/comments")):
+        for page in range(1, 11):
+            result = await _get_json(client, f"{GITHUB_API}/repos/{repository}/{path}?per_page=100&page={page}", settings.github_token.strip())
+            if not isinstance(result, list) or any(not isinstance(item, dict) for item in result):
+                raise HTTPException(502, detail="Authoritative owner decision history is incomplete.")
+            for item in result:
+                if str((item.get("user") or {}).get("login") or "").casefold() != settings.github_owner_login.casefold():
+                    continue
+                if kind == "review" and item.get("state") not in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+                    continue
+                if kind == "owner_approval_comment" and " ".join(str(item.get("body") or "").split()) not in {
+                    f"/risk-approve-and-merge {sha}", f"/risk-approve {sha}"}:
+                    continue
+                raw_time = item.get("submitted_at") if kind == "review" else item.get("created_at")
+                try:
+                    observed = datetime.fromisoformat(str(raw_time or "").replace("Z", "+00:00"))
+                except ValueError as exc:
+                    raise HTTPException(502, detail="Owner decision history has an unverifiable timestamp.") from exc
+                if observed.tzinfo is None:
+                    raise HTTPException(502, detail="Owner decision history has an unverifiable timestamp.")
+                rows.append({**item, "decision_kind": kind, "decision_time": observed.astimezone(UTC).isoformat()})
+            if len(result) < 100:
+                break
+        else:
+            raise HTTPException(502, detail="Owner decision history exceeds the safe reconciliation bound.")
+    return sorted(rows, key=lambda item: (item["decision_time"], int(item.get("id") or 0)))
+
+
+async def _reconcile_audit_entry(client: httpx.AsyncClient, settings: Settings, store: D1MetadataStore,
+                               audit_id: str, metadata: dict[str, Any]) -> dict[str, Any]:
+    repository, number, sha = str(metadata.get("repository") or ""), metadata.get("pull_request"), str(metadata.get("head_sha") or "")
+    if repository not in _allowed_repositories(settings).values() or type(number) is not int or not _SAFE_SHA.fullmatch(str(sha or "")):
+        raise HTTPException(409, detail="Stored approval identity is outside the governed scope.")
+    pr = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", settings.github_token.strip())
+    pr = pr if isinstance(pr, dict) else None
+    decisions = await _owner_decisions(client, settings, repository, number, sha)
+    if metadata.get("state") == "submitting":
+        created = datetime.fromisoformat(str(metadata.get("created_at") or "").replace("Z", "+00:00"))
+        matches = []
+        for row in decisions:
+            when = datetime.fromisoformat(row["decision_time"])
+            if created.tzinfo is None or not 0 <= (when - created).total_seconds() <= 900:
+                continue
+            if metadata.get("owner_authored") is True:
+                valid = row["decision_kind"] == "owner_approval_comment" and row.get("body") == f"/risk-approve-and-merge {sha}"
+            else:
+                valid = (row["decision_kind"] == "review" and row.get("commit_id") == sha
+                    and row.get("state") == ("APPROVED" if metadata.get("decision") == "approve" else "CHANGES_REQUESTED")
+                    and f"<!-- hive-decision:{audit_id} -->" in str(row.get("body") or ""))
+            if valid:
+                matches.append(row)
+        if len(matches) == 1:
+            receipt = matches[0]
+            anchor = "issuecomment" if receipt["decision_kind"] == "owner_approval_comment" else "pullrequestreview"
+            metadata = {**metadata, "state": "submitted", "github_review_verified": True,
+                "github_decision_kind": receipt["decision_kind"], "review_id": receipt["id"],
+                "submitted_at": receipt["decision_time"], "reconciled_at": datetime.now(UTC).isoformat(),
+                "review_url": f"https://github.com/{repository}/pull/{number}#{anchor}-{receipt['id']}"}
+            saved = store.upsert_metadata(item_id=audit_id, lane=_AUDIT_LANE, source_type=_AUDIT_TYPE,
+                source_id=f"{repository}#{number}", title="Reconciled owner decision", url=metadata["review_url"], metadata=metadata)
+            if not saved.get("ok"):
+                raise HTTPException(503, detail="The authoritative owner receipt could not be persisted.")
+    policy_version = None
+    policy_verified_at_merge = False
+    if pr and pr.get("head", {}).get("sha") == sha:
+        from app.services.github_approval_evidence import admission_detail
+        checks = await _get_json(client, f"{GITHUB_API}/repos/{repository}/commits/{sha}/check-runs?filter=latest&per_page=100&page=1", settings.github_token.strip())
+        if isinstance(checks, dict) and isinstance(checks.get("check_runs"), list) and checks.get("total_count") == len(checks["check_runs"]):
+            policy_version = admission_detail(checks["check_runs"], repository, number, sha, pr.get("base", {}).get("sha"))["policy_version"]
+            if pr.get("merged") is True and metadata.get("base_sha"):
+                # Historical validity needs the same trusted policy receipt and a
+                # successful admission observation before the actual merge. A later
+                # policy or timestamp alone cannot retrospectively authorise it.
+                merge_policy = admission_detail(checks["check_runs"], repository, number, sha, metadata["base_sha"])
+                try:
+                    completed = datetime.fromisoformat(str(merge_policy.get("check_completed_at") or "").replace("Z", "+00:00"))
+                    merged = datetime.fromisoformat(str(pr.get("merged_at") or "").replace("Z", "+00:00"))
+                    submitted = datetime.fromisoformat(str(metadata.get("submitted_at") or "").replace("Z", "+00:00"))
+                    policy_verified_at_merge = bool(
+                        completed.tzinfo and merged.tzinfo and submitted.tzinfo
+                        and submitted <= completed <= merged
+                        and merge_policy.get("policy_version") == metadata.get("policy_version")
+                        and merge_policy.get("admission_state") == "success")
+                except ValueError:
+                    policy_verified_at_merge = False
+    latest = decisions[-1] if decisions else None
+    merge_time = datetime.fromisoformat(str(pr["merged_at"]).replace("Z", "+00:00")) if pr and pr.get("merged_at") else None
+    at_merge = [row for row in decisions if merge_time and merge_time.tzinfo
+                and datetime.fromisoformat(row["decision_time"]) <= merge_time]
+    outcome = decision_projection(metadata, pr, policy_version=policy_version, latest_owner_decision=latest,
+                                  owner_decision_at_merge=at_merge[-1] if at_merge else None,
+                                  policy_verified_at_merge=policy_verified_at_merge)
+    merge_sha = outcome["merge"].get("sha")
+    if outcome["merge"]["state"] == "merged" and _SAFE_SHA.fullmatch(str(merge_sha or "")):
+        repo_id = next((key for key, slug in DEFAULT_GITHUB_SOURCES.items() if slug == repository), None)
+        if repo_id:
+            # Reuse the Production Manager's governed workflow catalogue for this
+            # actual merge revision, including squash merges; never latest main.
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5), headers=_headers(settings.github_token.strip())) as release_client:
+                release = await _github_repo_evidence(release_client, repo_id=repo_id, branch="main", revision=merge_sha)
+            deployment = release.get("deployment") or {}
+            run_id = deployment.get("run_id")
+            state = "verified" if release.get("sha") == merge_sha and release.get("verification_status") == "VERIFIED" else (
+                "failed" if deployment.get("status") in {"failure", "timed_out"} else
+                "running" if deployment.get("status") == "pending" else "awaiting_evidence")
+            outcome["deployment"] = {"state": state, "revision": merge_sha,
+                "runtime_verified": state == "verified", "workflow": deployment.get("workflow"), "run_id": run_id,
+                "url": f"https://github.com/{repository}/actions/runs/{run_id}" if run_id else None,
+                "reason": release.get("reason"), "required_workflows": release.get("required_workflows")}
+    observation = {"audit_id": audit_id, "repository": repository, "pull_request": number,
+                   "head_sha": sha, "outcome": outcome}
+    identifier = hashlib.sha256(json.dumps(observation, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    written = store.insert_metadata_if_absent(item_id=f"github-pr-review-observation:{identifier}",
+        lane=_AUDIT_LANE, source_type="github_pr_risk_approval_observation", source_id=audit_id,
+        title="Owner decision and release observation", url=metadata.get("review_url"), metadata=observation)
+    if not written.get("ok"):
+        outcome["evidence"] = {"state": "unavailable", "reason": "Durable outcome observation could not be written."}
+    safe = {key: value for key, value in metadata.items() if key not in {"claim_token", "request_id"}}
+    return {"id": audit_id, "metadata": safe, "outcome": outcome, "url": metadata.get("review_url")}
+
+
+async def list_high_risk_review_audit(settings: Settings, *, limit: int = 100) -> dict[str, Any]:
     store = D1MetadataStore(settings)
-    result = store.list_metadata(lane=_AUDIT_LANE, limit=limit)
+    result = store.list_metadata(lane=_AUDIT_LANE, source_type=_AUDIT_TYPE, limit=500)
     if not result.get("ok"):
         return {"ok": False, "error_code": "audit_store_unavailable", "message": "Approval audit history is unavailable."}
     items = result.get("items")
     safe_items = []
-    for item in items if isinstance(items, list) else []:
-        metadata = item.get("metadata") if isinstance(item, dict) else None
-        if isinstance(metadata, dict):
-            safe_items.append({"id": item.get("id"), "metadata": metadata, "url": item.get("url"), "updated_at": item.get("updated_at")})
-    return {"ok": True, "items": safe_items, "count": len(safe_items)}
+    candidates = [item for item in items if isinstance(item, dict) and item.get("source_type") == _AUDIT_TYPE
+                  and isinstance(item.get("metadata"), dict)] if isinstance(items, list) else []
+    deadline = asyncio.get_running_loop().time() + 25
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5)) as client:
+        for item in candidates[:min(limit, 20)]:
+            try:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise TimeoutError("Approval reconciliation deadline exhausted")
+                async with asyncio.timeout(min(12, remaining)):
+                    row = await _reconcile_audit_entry(client, settings, store, str(item["id"]), item["metadata"])
+            except (HTTPException, httpx.HTTPError, ValueError, TimeoutError):
+                safe = {key: value for key, value in item["metadata"].items() if key not in {"claim_token", "request_id"}}
+                row = {"id": item["id"], "metadata": safe, "outcome": decision_projection(safe, None),
+                       "url": item.get("url"), "updated_at": item.get("updated_at")}
+            safe_items.append(row)
+    return {"ok": True, "items": safe_items, "count": len(safe_items),
+        "history_complete": isinstance(items, list) and len(items) < 500 and len(candidates) <= min(limit, 20),
+        "reason": "bounded_authoritative_reconciliation"}
