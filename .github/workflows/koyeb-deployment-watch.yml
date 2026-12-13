@@ -172,12 +172,13 @@ jobs:
           VERIFIED_SHA: ${{ steps.maintenance_instance.outputs.sha }}
           VERIFIED_SERVICE: ${{ steps.maintenance_instance.outputs.service_id }}
           VERIFIED_INSTANCE: ${{ steps.maintenance_instance.outputs.instance_id }}
+          VERIFIED_INSTANCE_CLI_REF: ${{ steps.maintenance_instance.outputs.instance_cli_ref }}
         shell: bash
         run: |
           set -euo pipefail
           case "$REPORT_ACTION" in inspect|refresh) ;; *) echo "Unsupported maintenance action" >&2; exit 1 ;; esac
           printf -v exec_command 'koyeb instances exec %q python -- scripts/restore_operations_report.py --action %q --expected-sha %q --expected-service %q --expected-instance %q' \
-            "$VERIFIED_INSTANCE" "$REPORT_ACTION" "$VERIFIED_SHA" "$VERIFIED_SERVICE" "$VERIFIED_INSTANCE"
+            "$VERIFIED_INSTANCE_CLI_REF" "$REPORT_ACTION" "$VERIFIED_SHA" "$VERIFIED_SERVICE" "$VERIFIED_INSTANCE"
           timeout 180s script -q -e -c "$exec_command" /dev/null < /dev/null | tee maintenance-report-evidence.log
       - name: Retain maintenance evidence observation
         if: ${{ always() && steps.maintenance_instance.outcome == 'success' }}

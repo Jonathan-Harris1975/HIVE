@@ -17,7 +17,8 @@ import select_verified_koyeb_instance as selector
 SERVICE = "11111111-1111-1111-1111-111111111111"
 APP = "22222222-2222-2222-2222-222222222222"
 DEPLOYMENT = "33333333-3333-3333-3333-333333333333"
-INSTANCE = "44444444-4444-4444-4444-444444444444"
+INSTANCE = "44444444-4444-4444-8444-444444444444"
+ACTUAL_NON_V4_INSTANCE = "455bbdae-9022-9f7a-a4ae-c52a67f8c46a"
 REGIONAL = "55555555-5555-5555-5555-555555555555"
 OTHER = "99999999-9999-9999-9999-999999999999"
 SHA = "a" * 40
@@ -51,7 +52,7 @@ class Provider:
             assert query == {"service_id": [SERVICE], "deployment_id": [DEPLOYMENT],
                              "statuses": ["HEALTHY"], "limit": ["100"], "offset": ["0"]}
             return copy.deepcopy(self.instances)
-        if path == f"/v1/instances/{INSTANCE}":
+        if path == f"/v1/instances/{self.instance['id']}":
             if self.on_instance:
                 self.on_instance()
             return {"instance": copy.deepcopy(self.instance)}
@@ -62,16 +63,19 @@ class SelectInstanceTests(unittest.TestCase):
     def setUp(self):
         self.provider = Provider()
         self.resolve = Mock(return_value={"id": SERVICE, "name": "rams"})
+        self.resolve_instance = Mock(side_effect=lambda _reference: copy.deepcopy(self.provider.instance))
 
     def select(self, reference=SERVICE, sha=SHA):
-        return selector.select_instance(reference, sha, get=self.provider.get, resolve=self.resolve)
+        return selector.select_instance(reference, sha, get=self.provider.get, resolve=self.resolve,
+                                        resolve_instance=self.resolve_instance)
 
     def test_full_uuid_app_name_bare_unique_name_and_unique_short_id(self):
         for reference, resolved in [(SERVICE, SERVICE), ("production/rams", "production/rams"), ("rams", SERVICE), ("11111111", SERVICE)]:
             with self.subTest(reference=reference):
                 self.assertEqual(self.select(reference), {"sha": SHA, "service_id": SERVICE, "deployment_id": DEPLOYMENT,
-                    "instance_id": INSTANCE, "regional_deployment_id": REGIONAL})
+                    "instance_id": INSTANCE, "instance_cli_ref": INSTANCE, "regional_deployment_id": REGIONAL})
                 self.resolve.assert_called_with(resolved)
+                self.resolve_instance.assert_called_with(INSTANCE)
         self.assertTrue(all(path.startswith("/v1/") for path in self.provider.calls))
 
     def test_app_mismatch_and_ambiguous_bare_name_hold(self):
@@ -137,6 +141,41 @@ class SelectInstanceTests(unittest.TestCase):
                 self.select(reference, sha)
         self.assertEqual(self.provider.calls, [])
         self.resolve.assert_not_called()
+        self.resolve_instance.assert_not_called()
+
+    def test_actual_non_v4_provider_id_uses_readback_verified_short_cli_reference(self):
+        self.provider.instance['id'] = ACTUAL_NON_V4_INSTANCE
+        self.assertFalse(selector.CLI_UUID_V4.fullmatch(ACTUAL_NON_V4_INSTANCE))
+        result = self.select()
+        self.resolve_instance.assert_called_once_with('455bbdae')
+        self.assertEqual(result['instance_cli_ref'], '455bbdae')
+        self.assertEqual(result['instance_id'], ACTUAL_NON_V4_INSTANCE)
+        self.assertIn('/v1/instances/' + ACTUAL_NON_V4_INSTANCE, self.provider.calls)
+
+    def test_cli_short_reference_cannot_substitute_a_different_instance_or_binding(self):
+        self.provider.instance['id'] = ACTUAL_NON_V4_INSTANCE
+        for mutation in [{'id': OTHER}, {'service_id': OTHER}, {'app_id': OTHER},
+                         {'regional_deployment_id': OTHER}, {'status': 'STOPPED'}]:
+            with self.subTest(mutation=mutation):
+                self.resolve_instance.side_effect = None
+                self.resolve_instance.return_value = {**self.provider.instance, **mutation}
+                with self.assertRaises(selector.SelectionHeld):
+                    self.select()
+
+    def test_ambiguous_or_unavailable_short_cli_reference_holds_without_fallback(self):
+        self.provider.instance['id'] = ACTUAL_NON_V4_INSTANCE
+        self.resolve_instance.side_effect = selector.SelectionHeld('CLI cannot resolve short ID')
+        with self.assertRaises(selector.SelectionHeld):
+            self.select()
+        self.resolve_instance.assert_called_once_with('455bbdae')
+
+    def test_rollout_during_cli_readback_is_still_rechecked(self):
+        def readback(_reference):
+            self.provider.service['latest_deployment_id'] = OTHER
+            return copy.deepcopy(self.provider.instance)
+        self.resolve_instance.side_effect = readback
+        with self.assertRaises(selector.SelectionHeld):
+            self.select()
 
     def test_provider_get_never_follows_a_credential_redirect(self):
         opener = Mock()
@@ -160,15 +199,41 @@ class SelectInstanceTests(unittest.TestCase):
             self.assertEqual(command[command.index("--url") + 1], "https://app.koyeb.com")
             self.assertTrue(run.call_args.kwargs["capture_output"])
 
+    def test_cli_instance_read_is_fixed_get_captured_and_full_identity_only(self):
+        self.provider.instance['id'] = ACTUAL_NON_V4_INSTANCE
+        for payload in [self.provider.instance, {'instance': self.provider.instance}]:
+            with self.subTest(payload=payload), patch.object(selector.subprocess, 'run', return_value=SimpleNamespace(
+                    returncode=0, stdout=json.dumps(payload), stderr='private-error')) as run:
+                self.assertEqual(selector.cli_instance('455bbdae', 'fixture-token'), self.provider.instance)
+                command = run.call_args.args[0]
+                self.assertEqual(command[:4], ['koyeb', 'instances', 'get', '455bbdae'])
+                self.assertEqual(command[command.index('--url') + 1], 'https://app.koyeb.com')
+                self.assertIn('--full', command)
+                self.assertTrue(run.call_args.kwargs['capture_output'])
+
+    def test_cli_instance_failure_cannot_export_partial_selection_or_error_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'output'
+            with patch.dict(os.environ, {'KOYEB_SERVICE': SERVICE, 'KOYEB_TOKEN': 'fixture-token',
+                    'EXPECTED_DEPLOYMENT_SHA': SHA, 'GITHUB_OUTPUT': str(output)}), patch.object(
+                    selector, 'provider_get', side_effect=lambda path, _token: self.provider.get(path)), patch.object(
+                    selector, 'cli_service', side_effect=lambda reference, _token: self.resolve(reference)), patch.object(
+                    selector, 'cli_instance', side_effect=ValueError('private Bearer fixture-token upstream')), redirect_stdout(io.StringIO()) as printed:
+                self.assertEqual(selector.main(), 1)
+            self.assertFalse(output.exists())
+            self.assertNotIn('fixture-token', printed.getvalue())
+            self.assertNotIn(INSTANCE, printed.getvalue())
+
     def test_only_successful_complete_selection_exports_validated_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             environment = {"KOYEB_SERVICE": SERVICE, "KOYEB_TOKEN": "fixture-token",
                            "EXPECTED_DEPLOYMENT_SHA": SHA, "GITHUB_OUTPUT": str(output)}
             with patch.dict(os.environ, environment), patch.object(selector, "provider_get", side_effect=lambda path, _token: self.provider.get(path)), \
-                    patch.object(selector, "cli_service", side_effect=lambda reference, _token: self.resolve(reference)), redirect_stdout(io.StringIO()) as printed:
+                    patch.object(selector, "cli_service", side_effect=lambda reference, _token: self.resolve(reference)), \
+                    patch.object(selector, "cli_instance", side_effect=lambda reference, _token: self.resolve_instance(reference)), redirect_stdout(io.StringIO()) as printed:
                 self.assertEqual(selector.main(), 0)
-            self.assertEqual(len(output.read_text().splitlines()), 5)
+            self.assertEqual(len(output.read_text().splitlines()), 6)
             self.assertNotIn("fixture-token", printed.getvalue())
             self.assertNotIn("fixture-token", output.read_text())
 
