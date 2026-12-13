@@ -33,9 +33,17 @@ concurrency:
 
 jobs:
   recover_main_ci:
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    name: Recover missing exact-main gate evidence
+    needs: native_merge
+    if: >-
+      ${{ !cancelled() && endsWith(github.workflow_ref, '@refs/heads/main') &&
+          (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) &&
+          (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository) }}
+    concurrency:
+      group: main-ci-recovery-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     permissions:
       actions: write
       contents: read
@@ -45,10 +53,34 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - name: Recover missing required exact-main gate evidence
+      - name: Plan missing required exact-main gate evidence
+        id: recovery
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python .github/scripts/recover_main_ci.py
+        run: python3 .github/scripts/recover_main_ci.py --plan
+      - name: Claim exact-main recovery attempt
+        id: claim
+        if: ${{ steps.recovery.outputs.sha != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.recovery.outputs.receipt_name }}
+          path: main-ci-recovery.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Dispatch claimed missing main checks
+        if: ${{ steps.claim.outcome == 'success' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MAIN_CI_CLAIM_ARTIFACT_ID: ${{ steps.claim.outputs['artifact-id'] }}
+        run: python3 .github/scripts/recover_main_ci.py --dispatch-claimed
+      - name: Retain exact-main recovery outcome
+        if: ${{ always() && steps.claim.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: main-ci-recovery-outcome-${{ steps.recovery.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: main-ci-recovery.json
+          if-no-files-found: error
+          retention-days: 90
 
   reconcile:
     permissions:

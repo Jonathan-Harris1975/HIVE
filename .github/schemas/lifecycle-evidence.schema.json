@@ -302,6 +302,74 @@
         "null"
       ],
       "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "schema_version": {
+      "enum": [
+        1,
+        2
+      ]
+    },
+    "maintenance_events": {
+      "type": "array",
+      "maxItems": 400,
+      "items": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "event_id",
+          "operation_id",
+          "repository",
+          "repository_slug",
+          "pr_number",
+          "created_at",
+          "observed_at",
+          "operation_type",
+          "head_sha",
+          "classification",
+          "attribution",
+          "interventions",
+          "stage"
+        ],
+        "properties": {
+          "schema_version": {
+            "const": 1
+          },
+          "event_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "operation_id": {
+            "type": "string",
+            "pattern": "^github:Jonathan-Harris1975/[A-Za-z0-9_.-]+:pr:[1-9][0-9]*$"
+          }
+        }
+      }
+    },
+    "maintenance_collection": {
+      "type": "object",
+      "required": [
+        "complete",
+        "observed_at",
+        "cohort_start",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "cohort_start": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
     }
   },
   "$defs": {

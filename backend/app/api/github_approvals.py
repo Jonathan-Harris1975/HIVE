@@ -9,6 +9,7 @@ from app.services.github_approvals import (
     decide_high_risk_pull_request,
     list_high_risk_pull_requests,
     list_high_risk_review_audit,
+    get_high_risk_review_detail,
 )
 
 router = APIRouter(tags=["github-risk-approvals"], dependencies=[Depends(require_admin)])
@@ -21,6 +22,15 @@ class GitHubRiskDecisionRequest(BaseModel):
     decision: str = Field(..., pattern=r"^(approve|request_changes)$")
     note: str = Field(..., min_length=1, max_length=1000)
     idempotency_key: str = Field(..., min_length=16, max_length=80)
+    review_snapshot_id: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    expected_base_sha: str = Field(..., pattern=r"^[0-9a-f]{40}$")
+    expected_policy_version: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+
+
+@router.get("/github-approvals/detail")
+async def github_approval_detail(repository: str = Query(..., min_length=3, max_length=200),
+                                 number: int = Query(..., ge=1), settings: Settings = Depends(get_settings)) -> dict[str, object]:
+    return await get_high_risk_review_detail(settings, repository=repository, number=number)
 
 
 @router.get("/github-approvals")
@@ -33,11 +43,11 @@ async def github_approval_queue(
 
 
 @router.get("/github-approvals/audit")
-def github_approval_audit(
+async def github_approval_audit(
     limit: int = Query(100, ge=1, le=500),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    return list_high_risk_review_audit(settings, limit=limit)
+    return await list_high_risk_review_audit(settings, limit=limit)
 
 
 @router.post("/github-approvals/decision")
@@ -58,4 +68,7 @@ async def github_approval_decision(
         note=payload.note,
         idempotency_key=payload.idempotency_key,
         request_id=str(getattr(request.state, "request_id", "unavailable")),
+        review_snapshot_id=payload.review_snapshot_id,
+        expected_base_sha=payload.expected_base_sha,
+        expected_policy_version=payload.expected_policy_version,
     )

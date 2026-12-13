@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from datetime import datetime, timezone
+from maintenance_operation_evidence import collect_maintenance_operations
 STATUSES = {"pass", "fail", "running", "unknown", "not_applicable"}
 FINAL = {"GREEN", "RECOVERING", "REVIEW_REQUIRED", "SERVICE_BLOCKED", "UNKNOWN"}
 FIELDS = [
@@ -324,6 +325,7 @@ def main() -> None:
         completed_at=iso(args.completed_at),
     )
     collect_current_evidence(record)
+    collect_maintenance_operations(record)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({"record": "written", "repository": args.repository,

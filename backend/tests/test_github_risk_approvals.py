@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
+from datetime import datetime, timedelta, UTC
 from typing import Any
 
 import httpx
@@ -9,8 +12,15 @@ from fastapi import HTTPException
 
 from app.core.config import Settings
 from app.services import github_approvals as approvals
+from app.services.github_approval_evidence import snapshot_id
 
 HEAD = "a" * 40
+BASE = "b" * 40
+POLICY = "c" * 64
+
+def _snapshot_args(repository="Jonathan-Harris1975/HIVE"):
+    return {"review_snapshot_id": snapshot_id(repository, 42, HEAD, BASE, POLICY), "expected_base_sha": BASE, "expected_policy_version": POLICY}
+
 
 
 def _pr(*, head: str = HEAD, labels: list[str] | None = None) -> dict[str, Any]:
@@ -23,7 +33,7 @@ def _pr(*, head: str = HEAD, labels: list[str] | None = None) -> dict[str, Any]:
         "user": {"login": "contributor"},
         "labels": [{"name": label} for label in (labels or ["high-risk"])],
         "head": {"sha": head, "ref": "security-change"},
-        "base": {"ref": "main"},
+        "base": {"ref": "main", "sha": BASE},
     }
 
 
@@ -63,6 +73,12 @@ class _AuditStore:
         self.items: dict[str, dict[str, Any]] = {}
 
     def get_metadata(self, *, item_id: str) -> dict[str, Any]:
+        if item_id.startswith("github-pr-review-snapshot:") and item_id not in self.items:
+            for repository in approvals.DEFAULT_GITHUB_SOURCES.values():
+                if item_id == "github-pr-review-snapshot:" + _snapshot_args(repository)["review_snapshot_id"]:
+                    return {"ok": True, "item": {"metadata": {"repository": repository, "number": 42,
+                        "head_sha": HEAD, "base_sha": BASE, "risk": {"policy_version": POLICY},
+                        "eligible_for_decision": True, "snapshot_expires_at": (datetime.now(UTC) + timedelta(minutes=15)).isoformat()}}}
         return {"ok": True, "item": self.items.get(item_id)}
 
     def upsert_metadata(self, **payload: Any) -> dict[str, Any]:
@@ -94,17 +110,32 @@ class _FakeGitHub:
         self.login = "Jonathan-Harris1975"
         self.review_response: _Response | None = None
         self.posted: list[dict[str, Any]] = []
+        self.receipts: list[dict[str, Any]] = []
 
     async def get(self, url: str, **_: Any) -> _Response:
         await asyncio.sleep(0)
         if url.endswith("/user"):
             return _Response({"login": self.login})
+        if "/pulls/42/files?" in url:
+            return _Response([{"filename": "backend/app/example.py", "status": "modified", "additions": 1, "deletions": 1}])
+        if "/pulls/42/reviews?" in url:
+            return _Response(self.receipts)
+        if "/issues/42/comments?" in url:
+            return _Response([])
         if "/pulls/42" in url:
             return _Response(self.pr)
         if url.endswith(f"/commits/{HEAD}/status"):
             return _Response({"state": "success", "total_count": 1, "statuses": [{"state": "success", "context": "ci-gate"}]})
         if "/check-runs?" in url:
-            return _Response({"total_count": 1, "check_runs": [{"name": "ci-gate", "status": "completed", "conclusion": "success"}]})
+            slug = url.split("/repos/", 1)[1].split("/commits/", 1)[0]
+            evidence = {"repository_slug": slug, "pr_number": 42, "head_sha": HEAD, "base_sha": BASE,
+                        "policy_version": POLICY, "eligibility": "required_owner", "risk": "high", "reason": "sensitive_path"}
+            marker = base64.b64encode(json.dumps(evidence).encode()).decode()
+            return _Response({"total_count": 2, "check_runs": [
+                {"name": "ci-gate", "head_sha": HEAD, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+                {"name": "Trusted autonomy admission", "id": 10, "head_sha": HEAD, "status": "completed", "conclusion": "failure",
+                 "app": {"slug": "github-actions"}, "external_id": f"trusted-autonomy-admission:42:{HEAD}",
+                 "output": {"summary": f"<!-- maintenance-classification-v1:{marker} -->"}}]})
         raise AssertionError(f"Unexpected GitHub GET: {url}")
 
     async def post(self, url: str, **kwargs: Any) -> _Response:
@@ -112,12 +143,15 @@ class _FakeGitHub:
         if self.review_response is not None:
             return self.review_response
         submitted = kwargs["json"]
-        return _Response({
+        receipt = {
             "id": 987,
             "commit_id": submitted["commit_id"],
             "state": "APPROVED" if submitted["event"] == "APPROVE" else "CHANGES_REQUESTED",
             "user": {"login": self.login},
-        })
+            "body": submitted["body"], "submitted_at": datetime.now(UTC).isoformat(),
+        }
+        self.receipts.append(receipt)
+        return _Response(receipt)
 
 
 class _FakeClientContext:
@@ -153,6 +187,7 @@ async def test_owner_review_is_recorded_only_for_current_high_risk_head(
         repository=repository,
         number=42,
         expected_head_sha=HEAD,
+        **_snapshot_args(repository),
         decision="approve",
         note="Reviewed the exact security diff.",
         idempotency_key="i" * 20,
@@ -191,6 +226,7 @@ async def test_duplicate_concurrent_idempotency_claim_submits_only_one_review(mo
                 repository="Jonathan-Harris1975/HIVE",
                 number=42,
                 expected_head_sha=HEAD,
+        **_snapshot_args(),
                 decision="approve",
                 note="Reviewed the exact security diff.",
                 idempotency_key="r" * 20,
@@ -256,6 +292,7 @@ async def test_stale_head_is_rejected_before_a_review_or_audit_mutation(monkeypa
             repository="Jonathan-Harris1975/HIVE",
             number=42,
             expected_head_sha=HEAD,
+        **_snapshot_args(),
             decision="approve",
             note="Reviewed the exact security diff.",
             idempotency_key="j" * 20,
@@ -278,6 +315,7 @@ def _decision_args() -> dict[str, Any]:
         "repository": "Jonathan-Harris1975/HIVE",
         "number": 42,
         "expected_head_sha": HEAD,
+        **_snapshot_args(),
         "decision": "approve",
         "note": "Reviewed exact change.",
         "idempotency_key": "s" * 20,
@@ -431,7 +469,8 @@ async def test_pilot_refuses_out_of_scope_before_any_external_work(target: str, 
     with pytest.raises(HTTPException) as exc:
         await approvals.decide_high_risk_pull_request(
             settings=settings, owner_token="", repository="Jonathan-Harris1975/HIVE",
-            number=42, expected_head_sha=HEAD, decision="approve",
+            number=42, expected_head_sha=HEAD,
+        **_snapshot_args(), decision="approve",
             note="Pilot review", idempotency_key="pilot-test-key-0001", request_id="test",
         )
     assert exc.value.status_code == status

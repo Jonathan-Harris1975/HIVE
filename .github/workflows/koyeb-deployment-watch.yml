@@ -4,6 +4,13 @@ on:
   workflow_run: # zizmor: ignore[dangerous-triggers] exact-main successful same-repository CI gate enforced below
     workflows: ["CI"]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      maintenance_report_action:
+        description: Inspect or refresh the current-week maintenance evidence using the exact verified runtime
+        type: choice
+        default: none
+        options: [none, inspect, refresh]
 
 permissions:
   contents: read
@@ -14,7 +21,7 @@ jobs:
       group: koyeb-deployment-watch-HIVE
       # A weekend verification must not cancel a push-triggered deployment watch in flight.
       cancel-in-progress: false
-    if: ${{ github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: ubuntu-latest
     environment: Koyeb
     timeout-minutes: 20
@@ -74,6 +81,7 @@ jobs:
           install -m 0755 "$workdir/koyeb" "$HOME/.local/bin/koyeb"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Watch production deployment
+        id: production_deployment
         env:
           KOYEB_TOKEN: ${{ secrets.KOYEB_TOKEN }}
           SERVICE_DISPLAY_NAME: HIVE
@@ -140,4 +148,42 @@ jobs:
             "https://api.github.com/repos/${target}/actions/workflows/ecosystem-smoke.yml/dispatches"; then
             echo "::warning::Optional MAST ecosystem smoke dispatch failed; check the central MAST workflow independently."
           fi
-
+      - name: Validate optional maintenance report action
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          REQUESTED_ACTION: ${{ inputs.maintenance_report_action || 'none' }}
+        shell: bash
+        run: |
+          case "$REQUESTED_ACTION" in none|inspect|refresh) ;; *) echo "Unsupported maintenance report action" >&2; exit 1 ;; esac
+      - name: Select the verified maintenance-report runtime instance
+        id: maintenance_instance
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.maintenance_report_action == 'inspect' || inputs.maintenance_report_action == 'refresh') }}
+        timeout-minutes: 4
+        env:
+          KOYEB_TOKEN: ${{ secrets.KOYEB_TOKEN }}
+          EXPECTED_DEPLOYMENT_SHA: ${{ github.sha }}
+        run: python3 .github/scripts/select_verified_koyeb_instance.py
+      - name: Inspect or refresh current-week maintenance evidence
+        if: ${{ steps.maintenance_instance.outcome == 'success' }}
+        timeout-minutes: 4
+        env:
+          KOYEB_TOKEN: ${{ secrets.KOYEB_TOKEN }}
+          REPORT_ACTION: ${{ inputs.maintenance_report_action }}
+          VERIFIED_SHA: ${{ steps.maintenance_instance.outputs.sha }}
+          VERIFIED_SERVICE: ${{ steps.maintenance_instance.outputs.service_id }}
+          VERIFIED_INSTANCE: ${{ steps.maintenance_instance.outputs.instance_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$REPORT_ACTION" in inspect|refresh) ;; *) echo "Unsupported maintenance action" >&2; exit 1 ;; esac
+          printf -v exec_command 'koyeb instances exec %q python -- scripts/restore_operations_report.py --action %q --expected-sha %q --expected-service %q --expected-instance %q' \
+            "$VERIFIED_INSTANCE" "$REPORT_ACTION" "$VERIFIED_SHA" "$VERIFIED_SERVICE" "$VERIFIED_INSTANCE"
+          timeout 180s script -q -e -c "$exec_command" /dev/null < /dev/null | tee maintenance-report-evidence.log
+      - name: Retain maintenance evidence observation
+        if: ${{ always() && steps.maintenance_instance.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hive-maintenance-evidence-${{ github.sha }}-${{ github.run_id }}
+          path: maintenance-report-evidence.log
+          if-no-files-found: error
+          retention-days: 90

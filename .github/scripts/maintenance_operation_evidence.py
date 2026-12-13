@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Read-only operation observations for the existing private lifecycle lane.
+
+Only repository-local admission output may classify risk. GitHub authorship,
+labels and workflow_dispatch alone never establish unattended execution.
+"""
+from __future__ import annotations
+
+import hashlib
+import base64
+import json
+import os
+import re
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+PREFIX = "<!-- maintenance-classification-v1:"
+SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def repair_origin_receipt(pr, kind):
+    """Capture the existing dispatch's actual trusted job context before contact.
+
+    The consumer independently verifies the run. This receipt proves a dispatch
+    origin, never provider completion, merge authority or an autonomous outcome.
+    """
+    slug = os.environ.get("GITHUB_REPOSITORY", "")
+    run_id, attempt = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    if not run_id.isdigit() or not attempt.isdigit() or not isinstance(pr, dict):
+        return ""
+    event = {}
+    event_path = os.environ.get("GITHUB_EVENT_PATH", "")
+    if event_path:
+        try:
+            path = Path(event_path)
+            if path.stat().st_size <= 1_000_000:
+                event = json.loads(path.read_text())
+        except (OSError, ValueError):
+            event = {}
+    comment = event.get("comment") or event.get("review") or {}
+    source_run = event.get("workflow_run") or {}
+    value = {"schema_version": 1, "operation_id": f"github:{slug}:pr:{pr.get('number')}",
+        "repository_slug": slug, "pr_number": pr.get("number"),
+        "source_head_sha": (pr.get("head") or {}).get("sha"), "target_branch": (pr.get("head") or {}).get("ref"),
+        "base_sha": (pr.get("base") or {}).get("sha"), "kind": kind,
+        "run_id": int(run_id), "run_attempt": int(attempt), "event": os.environ.get("GITHUB_EVENT_NAME"),
+        "actor": os.environ.get("GITHUB_ACTOR"), "triggering_actor": os.environ.get("GITHUB_TRIGGERING_ACTOR"),
+        "interactive_actor": (comment.get("user") or {}).get("login"),
+        "source_run_id": source_run.get("id"), "source_run_event": source_run.get("event"),
+        "recorded_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
+    return "<!-- maintenance-origin-v1:" + base64.b64encode(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).decode() + " -->"
+
+
+def collect_operation_attribution(pr, read, event):
+    """Verify real dispatch origins and explicit interventions, without bot inference."""
+    comments = []
+    for page in range(1, 6):
+        rows = read(f"/issues/{pr['number']}/comments?per_page=100&page={page}")
+        if not isinstance(rows, list):
+            raise ValueError("operation_comment_inventory_unavailable")
+        comments.extend(rows)
+        if len(rows) < 100:
+            break
+    else:
+        raise ValueError("operation_comment_inventory_incomplete")
+    origins = []
+    for comment in comments:
+        body = str(comment.get("body") or "")
+        actor = (comment.get("user") or {}).get("login")
+        if actor == event["repository_slug"].split("/", 1)[0] and body.strip() in {
+            f"/risk-approve {event['head_sha']}", f"/risk-approve-and-merge {event['head_sha']}"}:
+            required = event["classification"].get("eligibility") == "required_owner"
+            event["interventions"].append({"kind": "required_owner_decision" if required else "operator_approval",
+                "actor": actor, "created_at": comment.get("created_at"), "evidence_url": comment.get("html_url"),
+                "receipt_id": comment.get("id")})
+        if actor != "github-actions[bot]":
+            continue
+        markers = re.findall(r"<!-- maintenance-origin-v1:([A-Za-z0-9+/=]+) -->", body)
+        if len(markers) != 1:
+            continue
+        try:
+            origin = json.loads(base64.b64decode(markers[0], validate=True))
+        except (ValueError, TypeError):
+            continue
+        if (not isinstance(origin, dict) or origin.get("operation_id") != event["operation_id"]
+                or origin.get("repository_slug") != event["repository_slug"] or origin.get("pr_number") != pr["number"]
+                or origin.get("target_branch") != pr.get("head", {}).get("ref")
+                or not SHA.fullmatch(str(origin.get("source_head_sha") or ""))
+                or type(origin.get("run_id")) is not int or type(origin.get("run_attempt")) is not int):
+            continue
+        run = read(f"/actions/runs/{origin['run_id']}/attempts/{origin['run_attempt']}")
+        if (not isinstance(run, dict) or run.get("id") != origin["run_id"]
+                or run.get("run_attempt") != origin["run_attempt"]
+                or run.get("head_repository", {}).get("full_name") != event["repository_slug"]
+                or str(run.get("path", "")).split("@", 1)[0] != ".github/workflows/pr-issue-repair.yml"
+                or run.get("event") != origin.get("event")):
+            continue
+        observed_actor = (run.get("triggering_actor") or {}).get("login")
+        if observed_actor != origin.get("triggering_actor"):
+            continue
+        origin["verified"] = True
+        origin["evidence_url"] = run.get("html_url")
+        origin["reservation_url"] = comment.get("html_url")
+        origin["mode"] = "unattended_automation" if run.get("event") == "schedule" and origin["run_attempt"] == 1 else "unknown"
+        if run.get("event") in {"issue_comment", "pull_request_review", "pull_request_review_comment"} and origin.get("interactive_actor") == event["repository_slug"].split("/", 1)[0]:
+            origin["mode"] = "operator_assisted"
+            event["interventions"].append({"kind": "operator_repair_request", "actor": origin["interactive_actor"],
+                "created_at": origin.get("recorded_at"), "evidence_url": comment.get("html_url"), "run_id": origin["run_id"]})
+        origins.append(origin)
+    event["origins"] = origins
+    if origins:
+        event["operation_type"] = "repair"
+    if any(item.get("kind") != "required_owner_decision" for item in event["interventions"]):
+        event["attribution"] = {"mode": "operator_assisted", "verified": True,
+            "origin": "explicit_operator_action", "evidence_url": event["interventions"][0].get("evidence_url")}
+    elif origins:
+        # A scheduled dispatcher proves origin. The original task's provider
+        # result and intervening changes still need a complete receipt chain.
+        event["attribution"] = {"mode": "unknown", "verified": False,
+            "origin": origins[0]["mode"], "origin_verified": True, "evidence_url": origins[0].get("evidence_url"),
+            "reason": "provider_result_and_complete_intervention_chain_required"}
+    event["event_id"] = digest({key: value for key, value in event.items() if key != "event_id"})
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def classification_from_checks(checks, slug, number, sha):
+    expected = f"trusted-autonomy-admission:{number}:{sha}"
+    candidates = [row for row in checks if isinstance(row, dict) and row.get("name") == "Trusted autonomy admission"
+                  and row.get("external_id") == expected and row.get("head_sha") == sha
+                  and row.get("app", {}).get("slug") == "github-actions"]
+    latest = max(candidates, key=lambda row: int(row.get("id") or 0), default=None)
+    if latest:
+        summary = str((latest.get("output") or {}).get("summary") or "")
+        matches = re.findall(re.escape(PREFIX) + r"([A-Za-z0-9+/=]+) -->", summary)
+        if len(matches) == 1:
+            import base64
+            try:
+                evidence = json.loads(base64.b64decode(matches[0], validate=True))
+            except (ValueError, TypeError):
+                evidence = None
+            if (isinstance(evidence, dict) and evidence.get("repository_slug") == slug
+                    and evidence.get("pr_number") == number and evidence.get("head_sha") == sha
+                    and evidence.get("eligibility") in {"eligible", "required_owner"}
+                    and evidence.get("policy_version") and evidence.get("base_sha")):
+                return {**evidence, "admission_state": latest.get("conclusion"),
+                        "evidence_url": latest.get("html_url") or latest.get("details_url")}
+    return {"eligibility": "unknown", "risk": "unknown", "head_sha": sha,
+            "policy_version": None, "reason": "repository_local_classification_receipt_unavailable", "evidence_url": None}
+
+
+def operation_event(pr, checks, record, *, observed_at, source):
+    slug = record["repository_slug"]
+    number = pr.get("number")
+    head = pr.get("head") or {}
+    sha = head.get("sha")
+    if (type(number) is not int or not SHA.fullmatch(str(sha or ""))
+            or (pr.get("base", {}).get("repo") or {}).get("full_name") != slug
+            or not pr.get("created_at")):
+        raise ValueError("Incomplete canonical pull request identity")
+    classification = classification_from_checks(checks, slug, number, sha)
+    if classification.get("base_sha") != pr.get("base", {}).get("sha"):
+        classification = {"eligibility": "unknown", "risk": "unknown", "head_sha": sha,
+            "policy_version": None, "reason": "repository_local_classification_base_changed", "evidence_url": None}
+    merged = pr.get("merged") is True
+    merge_sha = pr.get("merge_commit_sha") if merged else None
+    exact_release = (merged and record.get("head_sha") == merge_sha and record.get("deployment_verified") is True
+                     and record.get("deployed_sha") == merge_sha and record.get("deployment_status") == "pass")
+    check_pass = [item for item in checks if item.get("name") == "ci-gate" and item.get("head_sha") == sha
+                  and item.get("app", {}).get("slug") == "github-actions"]
+    ci = max(check_pass, key=lambda item: int(item.get("id") or 0), default={})
+    url = f"https://github.com/{slug}/pull/{number}"
+    event = {
+        "schema_version": 1, "operation_id": f"github:{slug}:pr:{number}",
+        "repository": record["repository"], "repository_slug": slug, "pr_number": number,
+        "created_at": pr["created_at"], "observed_at": observed_at,
+        "operation_type": classification.get("operation_type", "unclassified"),
+        "head_sha": sha, "base_sha": (pr.get("base") or {}).get("sha"),
+        "source": source, "classification": classification,
+        "attribution": {"mode": "unknown", "verified": False,
+                        "reason": "complete_trigger_and_intervention_history_unavailable"},
+        "interventions": [],
+        "checks": {"verified": ci.get("conclusion") == "success" and ci.get("status") == "completed"
+                   and classification.get("admission_state") == "success", "head_sha": sha, "evidence_url": ci.get("html_url")},
+        "merge": {"verified": merged and bool(SHA.fullmatch(str(merge_sha or ""))),
+                  "sha": merge_sha, "reviewed_head_sha": sha, "merged_at": pr.get("merged_at"),
+                  "actor": (pr.get("merged_by") or {}).get("login"), "evidence_url": url},
+        "deployment": {"status": "verified" if exact_release else "awaiting_evidence", "revision": merge_sha if exact_release else None,
+                       "runtime_verified": exact_release, "verified_at": record.get("completed_at") if exact_release else None,
+                       "evidence_url": source.get("evidence_url") if exact_release else None},
+        "stage": "verified" if exact_release else "merged" if merged else "cancelled" if pr.get("state") == "closed" else "pending",
+        "reason": "attribution_not_inferred_from_actor_or_workflow_name",
+    }
+    event["event_id"] = digest(event)
+    return event
+
+
+def collect_maintenance_operations(record, read=None):
+    """Bounded updated-PR inventory; partial inventory is explicitly incomplete."""
+    now = datetime.now(timezone.utc)
+    observed = now.isoformat().replace("+00:00", "Z")
+    beginning = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    record["schema_version"] = 2
+    record["maintenance_events"] = []
+    record["maintenance_collection"] = {"complete": False, "observed_at": observed,
+        "cohort_start": beginning.isoformat().replace("+00:00", "Z"), "reason": "github_access_unavailable"}
+    slug = record.get("repository_slug")
+    if slug != f"Jonathan-Harris1975/{record['repository']}":
+        return
+    source = {"run_id": os.environ.get("GITHUB_RUN_ID"), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+              "event": os.environ.get("GITHUB_EVENT_NAME"), "actor": record.get("trigger_actor"),
+              "evidence_url": f"https://github.com/{slug}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"}
+    if read is None:
+        credential = os.environ.get("GH_TOKEN", "")
+        if not credential:
+            return
+        deadline = time.monotonic() + 90
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *_args):
+                return None
+        opener = urllib.request.build_opener(NoRedirect())
+        def read(path):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("maintenance_read_budget_exhausted")
+            request = urllib.request.Request(f"https://api.github.com/repos/{slug}" + path,
+                headers={"Authorization": f"Bearer {credential}", "Accept": "application/vnd.github+json",
+                         "X-GitHub-Api-Version": "2022-11-28"})
+            with opener.open(request, timeout=min(10, remaining)) as response:
+                body = response.read(2_000_001)
+            if len(body) > 2_000_000:
+                raise ValueError("maintenance_payload_limit")
+            return json.loads(body)
+    try:
+        complete = False
+        seen = set()
+        for page in range(1, 5):
+            rows = read(f"/pulls?state=all&sort=updated&direction=desc&per_page=100&page={page}")
+            if not isinstance(rows, list):
+                raise ValueError("maintenance_inventory_unavailable")
+            for row in rows:
+                updated = datetime.fromisoformat(str(row.get("updated_at") or "").replace("Z", "+00:00"))
+                if updated.tzinfo is None:
+                    raise ValueError("undated_maintenance_inventory")
+                if updated < beginning:
+                    complete = True
+                    break
+                number = row.get("number")
+                if type(number) is not int or number in seen:
+                    raise ValueError("moving_maintenance_inventory")
+                seen.add(number)
+                pr = read(f"/pulls/{number}")
+                sha = pr.get("head", {}).get("sha")
+                checks = read(f"/commits/{sha}/check-runs?filter=latest&per_page=100")
+                check_rows = checks.get("check_runs")
+                if not isinstance(check_rows, list) or checks.get("total_count") != len(check_rows):
+                    raise ValueError("incomplete_maintenance_checks")
+                # The immutable observation is not a reservation and does not dispatch work.
+                event = operation_event(pr, check_rows, record, observed_at=observed, source=source)
+                record["maintenance_events"].append(event)
+                collect_operation_attribution(pr, read, event)
+            if complete or len(rows) < 100:
+                complete = True
+                break
+        record["maintenance_collection"].update(complete=complete,
+            reason="complete_bounded_inventory" if complete else "maintenance_inventory_page_limit")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        record["maintenance_collection"]["reason"] = "maintenance_inventory_incomplete"

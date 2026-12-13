@@ -8,6 +8,7 @@ import hashlib
 import html
 import threading
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
+from app.services.maintenance_ledger import approval_intervention_events, measure_operations
 
 if TYPE_CHECKING:
     from app.storage.r2 import R2Storage
@@ -165,6 +166,12 @@ def _with_autonomy_measurement(report: dict[str, Any]) -> dict[str, Any]:
                     and isinstance(record, dict) and record.get("head_sha") == row.get("current_sha")
                     and _valid_record(record, repository)):
                 observed.add(repository)
+    ledger = report.get("maintenance_ledger")
+    if isinstance(ledger, dict) and ledger.get("schema_version") == 1:
+        measurement = measure_operations(ledger.get("events", []), start=ledger["start"], end=ledger["end"],
+            observed_at=report["generated_at"], covered_repositories=ledger.get("covered_repositories", []),
+            excluded_no_ops=ledger.get("excluded_no_ops", 0))
+        return {**report, "metrics": metrics, "maintenance_autonomy": measurement}
     return {
         **report, "metrics": metrics,
         "maintenance_autonomy": {
@@ -209,8 +216,21 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
         raise ValueError("Report observation time must include a timezone")
     repositories: list[dict[str, Any]] = []
     flattened: list[dict[str, Any]] = []
+    operation_events: list[dict[str, Any]] = []
+    covered: list[str] = []
+    ledger_available = False
     for name in REPOSITORIES:
         valid = [item for item in records_by_repository.get(name, ()) if _valid_record(item, name)]
+        operation_records = [item for item in valid if item.get("schema_version") == 2
+                             and isinstance(item.get("maintenance_events"), list)]
+        if operation_records:
+            ledger_available = True
+            for item in operation_records:
+                operation_events.extend(item["maintenance_events"])
+            newest = max(operation_records, key=lambda item: str((item.get("maintenance_collection") or {}).get("observed_at") or ""))
+            collection = newest.get("maintenance_collection") or {}
+            if collection.get("complete") is True and str(collection.get("observed_at") or "") <= observed_at:
+                covered.append(name)
         current_sha = str((current_heads or {}).get(name) or "")
         current: list[tuple[dt.datetime, dict[str, Any]]] = []
         for item in valid:
@@ -248,6 +268,9 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
     repositories = [_weekly_row_detail(row) for row in repositories]
     overall = _weekly_overall([str(row["status"]) for row in repositories])
     security_failures = sum(1 for rec in flattened for key in ("socket_status", "codeql_status", "gitleaks_status", "trivy_status", "dast_status") if rec.get(key) == "fail")
+    start = dt.datetime.combine(dt.date.fromisocalendar(year, week, 1), dt.time(), tzinfo=dt.timezone.utc)
+    ledger = {"schema_version": 1, "start": start.isoformat(), "end": (start + dt.timedelta(days=7)).isoformat(),
+              "covered_repositories": covered, "events": operation_events, "excluded_no_ops": 0}
     return _with_autonomy_measurement({
         "schema_version": 1,
         "report_id": f"weekly-{year}-W{week:02d}",
@@ -257,6 +280,7 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
         "overall_status": overall,
         "evidence_complete": len(flattened) == len(REPOSITORIES) and all(row["status"] == "GREEN" and not row["missing_fields"] for row in repositories),
         "repositories": repositories,
+        **({"maintenance_ledger": ledger} if ledger_available else {}),
         "metrics": {
             "pull_request_observations": sum(1 for rec in flattened if rec.get("pr_number") is not None),
             "merge_flag_observations": sum(1 for rec in flattened if rec.get("merged") is True),
@@ -353,6 +377,24 @@ def render_weekly_html(report: dict[str, Any]) -> str:
     )
     issue_section = f"<h2>Missing or stale evidence</h2><ul>{''.join(issues)}</ul>" if issues else ""
     council_section = f"<h2>Council evidence</h2><ul>{council}</ul>" if council else ""
+    autonomy = report.get("maintenance_autonomy") or {}
+    autonomy_note = _MEASUREMENT_NOTE
+    autonomy_table = ""
+    if autonomy.get("schema_version") == 1:
+        cohort = autonomy.get("cohort") or {}
+        rate = autonomy.get("autonomy_percent")
+        autonomy_note = (
+            f"{autonomy.get('status', 'unverified').capitalize()}. Eligible operations created from "
+            f"{cohort.get('start_inclusive')} to {cohort.get('end_exclusive')} (exclusive). "
+            f"Verified autonomous completions / all eligible operations: {rate:.2f}%. " if rate is not None else
+            "Unverified. No eligible operation denominator is available. "
+        ) + "Pending and unknown work remains in the denominator. Required owner work and unclassified work are disclosed separately."
+        autonomy_fields = ("all_operations", "eligible_operations", "autonomous_operations", "human_assisted_operations",
+            "required_owner_operations", "failed_operations", "pending_operations", "unknown_operations",
+            "unclassified_operations", "cancelled_operations", "superseded_operations", "excluded_duplicate_events")
+        autonomy_table = '<ul class="metrics">' + "".join(
+            f"<li><span>{esc(field.replace('_', ' ').capitalize())}</span><strong>{esc(autonomy.get(field))}</strong></li>"
+            for field in autonomy_fields) + "</ul>"
     return f"""<!doctype html>
 <html lang="en" data-evidence-summary="1" data-autonomy-measurement="1" data-report-id="{esc(report.get('report_id'))}" data-generated-at="{esc(report.get('generated_at'))}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -368,7 +410,7 @@ th{{background:#eaf0f8}} ul{{padding-left:1.4rem}} li{{margin:.35rem 0}} code{{o
 <div class="summary"><strong>Lifecycle evidence: {esc(_status_label(report.get('overall_status')))}</strong><span>Evidence complete: {('yes' if report.get('evidence_complete') else 'no')}</span></div>
 <p>Historical observations for the recorded commits. Council findings are shown separately and do not determine deployment status.</p>
 <h2>Repository overview</h2><table><thead><tr><th>Repository</th><th>Lifecycle status</th><th>Release evidence</th><th>Evidence records</th><th>Current head SHA</th><th>Report</th></tr></thead><tbody>{''.join(repositories)}</tbody></table>
-{issue_section}<h2>Maintenance autonomy</h2><p>{esc(_MEASUREMENT_NOTE)}</p>
+{issue_section}<h2>Maintenance autonomy</h2><p>{esc(autonomy_note)}</p>{autonomy_table}
 <h2>Lifecycle observations</h2><ul class="metrics">{metrics}</ul>{council_section}
 </body></html>\n"""
 
@@ -703,6 +745,25 @@ def _generate_and_store_weekly_report(storage: R2Storage, year: int, week: int, 
     current_heads = _current_repository_heads(storage)
     records = collect_weekly_evidence(storage, year, week)
     report = build_weekly_overview(records, year, week, observation.isoformat().replace("+00:00", "Z"), current_heads=current_heads)
+    ledger = report.get("maintenance_ledger")
+    if isinstance(ledger, dict):
+        from app.storage.d1 import D1MetadataStore
+        settings = getattr(storage, "settings", None)
+        approvals: dict[str, Any] = {"ok": False}
+        if settings:
+            approvals = D1MetadataStore(settings).list_metadata(lane="github_pr_risk_approvals",
+                source_type="github_pr_risk_approval", limit=500)
+        items = approvals.get("items")
+        complete = approvals.get("ok") is True and isinstance(items, list) and len(items) < 500
+        ledger["intervention_collection"] = {"complete": complete,
+            "reason": "durable_owner_receipts" if complete else "owner_receipt_inventory_unavailable_or_truncated"}
+        if complete and isinstance(items, list):
+            ledger["events"].extend(approval_intervention_events(ledger["events"], items))
+        else:
+            # Missing operator evidence cannot make the remaining known subset
+            # an unconditional estate autonomy certification.
+            ledger["covered_repositories"] = []
+        report = _with_autonomy_measurement(report)
     council_references = collect_council_references(storage, year, week)
     # Preserve source evidence. The governed storage maintenance job owns
     # archive-before-removal retention, independently of report generation.
