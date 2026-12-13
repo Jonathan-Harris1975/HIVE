@@ -33,3 +33,6 @@ d2f9a52992a4df3336da27a3cea549bc68810540:README.md:curl-auth-header:267
 84101ed13f78140e364a42cc14a489ee3964f0e8:README.md:curl-auth-header:201
 84101ed13f78140e364a42cc14a489ee3964f0e8:README.md:curl-auth-header:203
 044bb014fcfa5a327b1ae3349945d6181b17e4a3:README.md:curl-auth-header:130
+# Historical public repository-owner username in an authenticated_actor test fixture.
+# Exact source verified on 2026-12-13; current fixture derives the same public identity.
+1403249930665a51a5bee515ce5086c0e45de8b2:backend/tests/test_maintenance_ledger.py:generic-api-key:127

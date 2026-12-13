@@ -10,6 +10,15 @@ Gitleaks findings use exit 42. Other nonzero Gitleaks exits are operational scan
 
 For a genuine secret, revoke/rotate with its provider and remove it from current source. For a false positive, propose a narrow rule/fingerprint exception with evidence and a recorded reason. A match alone is not a confirmed leak; do not broadly disable scanning.
 
+On 13 December 2026, main security run `49139934333` reported one historical
+`generic-api-key` match in `backend/tests/test_maintenance_ledger.py`, line 127,
+at commit `1403249930665a51a5bee515ce5086c0e45de8b2`. The reviewed source assigns
+the public repository-owner username to the fixture's `authenticated_actor`;
+it contains no credential. Current source derives that public identity from
+`repository_slug`. The exception records only this exact historical fingerprint
+in `.gitleaksignore`. All other history, scanner rules and the ignored/unlisted
+canary contract remain enforced.
+
 After **Deployment failure diagnostics** is merged to the default branch, failed/cancelled GitHub Actions workflows produce a separate summary listing the exact job and failed step, linked logs and diagnostic artifacts. It uses read-only access and default-branch reporting code; it never downloads or executes failed-branch code, artifacts or logs. It cannot see external-provider checks that have no GitHub Actions run; open those check's Details link directly.
 
 Use the diagnostics workflow's **Run workflow** form with an existing run ID to investigate an older failure. The report records the source run's latest attempt and head commit. Original failed check conclusions and protection rules remain enforced.
