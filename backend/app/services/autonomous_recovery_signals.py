@@ -49,8 +49,19 @@ def correlate_failure(
     state = str(event.get("status") or "").strip().lower()
     environment = str(event.get("environment") or "").strip().lower()
     signal = str(event.get("event_type") or "").strip().lower()
+    # MAST may report only the exact original podcast slot and failed AIMS
+    # release. It cannot register arbitrary runtime repair requests.
+    if source == "mast_runtime":
+        details = event.get("details")
+        if signal != "publishing_slot_failure" or repository_id != "AIMS" or not isinstance(details, dict):
+            return {"accepted": False, "reason": "signal_not_eligible"}
+        operation = str(details.get("operation_id") or "")
+        match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}):friday-pm", operation)
+        if not match or details.get("task") != "podcast" or details.get("reason") != "PODCAST_TRANSCRIPT_QA_EXHAUSTED" or details.get("session_id") != f"TT-{match[1]}":
+            return {"accepted": False, "reason": "signal_not_eligible"}
+        signal = f"publishing_slot_failure:{operation}:podcast"
     if (
-        source not in _ALLOWED_SOURCES
+        (source not in _ALLOWED_SOURCES and source != "mast_runtime")
         or environment not in _ALLOWED_ENVIRONMENTS
         or repository not in allowed_repositories
         or not _SHA.fullmatch(revision)

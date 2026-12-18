@@ -1,6 +1,7 @@
 """Deterministic recovery diagnosis; no arbitrary execution or model inference."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -29,6 +30,8 @@ class Diagnosis:
 def diagnose_signal(signal: str) -> Diagnosis:
     """Classify an allow-listed signal without interpreting attacker-controlled prose."""
     clean = signal.strip().lower()
+    if re.fullmatch(r"mast_runtime:publishing_slot_failure:\d{4}-\d{2}-\d{2}:friday-pm:podcast", clean):
+        return Diagnosis("runtime", "signal_match", "inspect_runtime_health")
     for category, matches in _CATEGORIES:
         if clean in matches or clean.split(":", 1)[-1] in matches:
             step: NextStep
