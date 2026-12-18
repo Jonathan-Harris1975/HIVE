@@ -98,3 +98,29 @@ def test_real_deployment_producer_contract_and_explicit_nonfailure():
                   {"event_type": "free_text", "severity": "critical"}):
         event = normalise_ops_event({**payload, **extra})
         assert correlate_failure(event, coordinator, allowed_repositories=allowed)["accepted"] is False
+
+
+def test_mast_publishing_incident_is_slot_scoped_and_observation_only():
+    from app.services.autonomous_recovery_diagnosis import diagnose_signal
+    coordinator = Mock()
+    coordinator.register.return_value = True
+    allowed = frozenset({"Jonathan-Harris1975/AIMS"})
+    details = {"operation_id": "2026-12-18:friday-pm", "session_id": "TT-2026-12-18",
+               "task": "podcast", "reason": "PODCAST_TRANSCRIPT_QA_EXHAUSTED"}
+    event = _event(source="mast_runtime", service="AIMS",
+                   event_type="publishing_slot_failure", details=details)
+    first = correlate_failure(event, coordinator, allowed_repositories=allowed)
+    assert first["accepted"] is True
+    assert correlate_failure(event, coordinator, allowed_repositories=allowed) == first
+    diagnosis = diagnose_signal(coordinator.register.call_args.kwargs["signal"])
+    assert diagnosis.category == "runtime"
+    assert diagnosis.automatic_patch_allowed is False
+    other = {**details, "operation_id": "2026-12-25:friday-pm", "session_id": "TT-2026-12-25"}
+    assert correlate_failure({**event, "details": other}, coordinator,
+                             allowed_repositories=allowed)["incident_id"] != first["incident_id"]
+    for changes in ({"event_type": "scheduled_job_failure"}, {"service": "HIVE"},
+                    {"details": {**details, "reason": "PROVIDER_UNKNOWN"}},
+                    {"details": {**details, "session_id": "TT-2026-12-11"}},
+                    {"release_id": "unverified"}, {"environment": "staging"}):
+        assert not correlate_failure({**event, **changes}, coordinator,
+                                     allowed_repositories=allowed)["accepted"]
