@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import zlib
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -31,7 +32,9 @@ _REFERENCE_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:KEY|TOKEN|SECRET
 
 
 def _header_has_material(value: str) -> bool:
-    return not _SAFE_PLACEHOLDER.match(value) and any(not char.isalpha() for char in value)
+    # A matched Bearer/Basic value is credential material regardless of its
+    # alphabet. Only explicitly recognized safe placeholders are exempt.
+    return not _SAFE_PLACEHOLDER.match(value)
 
 
 def require_credential_free(*texts: str) -> None:
@@ -98,20 +101,30 @@ def screen_chat_upload(
             # Opaque/binary entries are not accepted into ordinary chat uploads.
             with ZipFile(path) as archive:
                 members = [part for part in archive.infolist() if not part.is_dir()]
-                if (
-                    not 0 < len(members) <= max_archive_files
-                    or any(part.file_size > min(max_archive_bytes, 4 * 1024 * 1024) for part in members)
-                    or sum(part.file_size for part in members) > min(max_archive_bytes, 16 * 1024 * 1024)
-                ):
+                if not 0 < len(members) <= max_archive_files:
                     raise upload_cannot_be_screened()
+                # The ZIP directory's declared byte count is not trusted: consume
+                # each member through EOF, enforce the actual decompressed-byte
+                # cap, and reject any member whose actual length or CRC disagrees
+                # with its metadata before admitting the archive.
+                screened: list = []
                 for part in members:
+                    with archive.open(part) as content:
+                        data = content.read()
+                    if len(data) != part.file_size or zlib.crc32(data) != part.CRC:
+                        raise upload_cannot_be_screened()
+                    if len(data) > min(max_archive_bytes, 4 * 1024 * 1024):
+                        raise upload_cannot_be_screened()
+                    screened.append((part, data))
+                if sum(len(data) for _, data in screened) > min(max_archive_bytes, 16 * 1024 * 1024):
+                    raise upload_cannot_be_screened()
+                for part, data in screened:
                     require_credential_free(part.filename)
                     if part.flag_bits & 1 or Path(part.filename).suffix.lower() in {
                         ".svg", ".zip", ".docx", ".xlsx", ".pdf",
                     }:
                         raise upload_cannot_be_screened()
-                    with archive.open(part) as content:
-                        _screen_utf8(content.read(part.file_size + 1), allow_blank=True)
+                    _screen_utf8(data, allow_blank=True)
             if suffix != ".zip":
                 extracted = extract_text_with_metadata(path, max_chars=max_chars)
                 if extracted.truncated or not extracted.text.strip():
