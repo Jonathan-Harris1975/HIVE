@@ -24,7 +24,7 @@ headroom-ai==0.45.0
 litellm==1.103.2
 # Direct security pin: 1.2.1 fixes GHSA-6v7p-g79w-8964.
 msgpack==1.2.4
-psycopg[binary]==3.3.9
+psycopg[binary]==3.3.10
 # Keep the platform certificate backend deterministic in the compiled lock.
 truststore==0.10.5
 # Direct security pin: 2026.10.19 fixes GHSA-6q48-6c7w-9gw2.
