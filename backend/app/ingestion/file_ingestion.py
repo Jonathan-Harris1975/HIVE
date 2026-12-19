@@ -15,6 +15,7 @@ from app.core.config import Settings
 from app.ingestion.text_extractors import chunk_text, extract_text_with_metadata
 from app.ingestion.upload_validation import validate_upload_content
 from app.ingestion.zip_ingestion import inspect_zip
+from app.services.chat_input_boundary import screen_chat_upload
 from app.storage.local_blob import LocalBlobStorage
 from app.storage.r2 import R2Storage, sha256_file
 
@@ -85,6 +86,7 @@ def ingest_text_content(
     settings: Settings,
     content_type: str | None = "text/plain; charset=utf-8",
     lane_config: dict[str, Any] | None = None,
+    screen_for_chat: bool = False,
 ) -> IngestionResult:
     return ingest_bytes_content(
         filename=filename,
@@ -94,6 +96,7 @@ def ingest_text_content(
         fallback_name="upload.txt",
         known_text=content,
         lane_config=lane_config,
+        screen_for_chat=screen_for_chat,
     )
 
 
@@ -106,6 +109,7 @@ def ingest_bytes_content(
     fallback_name: str = "upload.bin",
     known_text: str | None = None,
     lane_config: dict[str, Any] | None = None,
+    screen_for_chat: bool = False,
 ) -> IngestionResult:
     """Store arbitrary uploaded bytes and run the v1-safe inspection pipeline.
 
@@ -123,20 +127,27 @@ def ingest_bytes_content(
     validate_upload_content(filename=original_name, content_type=resolved_content_type, data=data)
     object_key = _human_readable_object_key(file_id, original_name)
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        temp_path = Path(tmp.name)
-        tmp.write(data)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            temp_path = Path(tmp.name)
+            tmp.write(data)
 
-    return _ingest_path(
-        temp_path=temp_path,
-        file_id=file_id,
-        original_name=original_name,
-        object_key=object_key,
-        content_type=resolved_content_type,
-        settings=settings,
-        known_text=known_text,
-        lane_config=lane_config,
-    )
+        return _ingest_path(
+            temp_path=temp_path,
+            file_id=file_id,
+            original_name=original_name,
+            object_key=object_key,
+            content_type=resolved_content_type,
+            settings=settings,
+            known_text=known_text,
+            lane_config=lane_config,
+            screen_for_chat=screen_for_chat,
+        )
+
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 async def ingest_upload(
@@ -144,6 +155,7 @@ async def ingest_upload(
     settings: Settings,
     *,
     lane_config: dict[str, Any] | None = None,
+    screen_for_chat: bool = False,
 ) -> IngestionResult:
     file_id = str(uuid.uuid4())
     original_name = _safe_original_name(upload.filename, fallback="upload.bin")
@@ -152,35 +164,35 @@ async def ingest_upload(
     object_key = _human_readable_object_key(file_id, original_name)
 
     data = bytearray()
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        temp_path = Path(tmp.name)
-        size = 0
-        while True:
-            chunk = await upload.read(1024 * 1024)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > settings.max_upload_bytes:
-                temp_path.unlink(missing_ok=True)
-                raise ValueError(f"Upload exceeds max size of {settings.max_upload_bytes} bytes")
-            data.extend(chunk)
-            tmp.write(chunk)
-
+    temp_path: Path | None = None
     try:
-        validate_upload_content(filename=original_name, content_type=content_type, data=bytes(data))
-    except Exception:
-        temp_path.unlink(missing_ok=True)
-        raise
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            temp_path = Path(tmp.name)
+            size = 0
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > settings.max_upload_bytes:
+                    raise ValueError(f"Upload exceeds max size of {settings.max_upload_bytes} bytes")
+                data.extend(chunk)
+                tmp.write(chunk)
 
-    return _ingest_path(
-        temp_path=temp_path,
-        file_id=file_id,
-        original_name=original_name,
-        object_key=object_key,
-        content_type=content_type,
-        settings=settings,
-        lane_config=lane_config,
-    )
+        validate_upload_content(filename=original_name, content_type=content_type, data=bytes(data))
+        return _ingest_path(
+            temp_path=temp_path,
+            file_id=file_id,
+            original_name=original_name,
+            object_key=object_key,
+            content_type=content_type,
+            settings=settings,
+            lane_config=lane_config,
+            screen_for_chat=screen_for_chat,
+        )
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def _ingest_path(
@@ -193,7 +205,16 @@ def _ingest_path(
     settings: Settings,
     known_text: str | None = None,
     lane_config: dict[str, Any] | None = None,
+    screen_for_chat: bool = False,
 ) -> IngestionResult:
+    if screen_for_chat:
+        screen_chat_upload(
+            temp_path, filename=original_name,
+            pdf_max_pages=settings.document_extract_pdf_max_pages,
+            max_chars=settings.document_extract_max_chars,
+            max_archive_files=settings.max_zip_files,
+            max_archive_bytes=settings.max_zip_uncompressed_bytes,
+        )
     suffix = Path(original_name).suffix.lower()
     digest = sha256_file(temp_path)
 
