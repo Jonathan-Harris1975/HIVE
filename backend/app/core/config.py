@@ -2,7 +2,7 @@ from functools import lru_cache
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, unquote
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES_JSON
@@ -139,6 +139,16 @@ class Settings(BaseSettings):
         "https://zeroth-kara-jonathanharris-3296ed37.koyeb.app", validation_alias=AliasChoices("AIMS_BASE_URL")
     )
     aims_api_key: str = Field("", validation_alias=AliasChoices("AIMS_API_KEY"))
+    # Separately scoped, default-off operator bridge; not a provider/service route.
+    redacted_analysis_enabled: bool = Field(
+        False, validation_alias=AliasChoices("HIVE_REDACTED_ANALYSIS_ENABLED")
+    )
+    redacted_analysis_private_mesh_verified: bool = Field(
+        False, validation_alias=AliasChoices("HIVE_REDACTED_ANALYSIS_PRIVATE_MESH_VERIFIED")
+    )
+    redacted_analysis_service_token: SecretStr = Field(
+        default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_REDACTED_ANALYSIS_SERVICE_TOKEN")
+    )
     rams_base_url: str = Field(
         "https://static-helaina-jonathanharris-6df5d241.koyeb.app", validation_alias=AliasChoices("RAMS_BASE_URL")
     )
