@@ -37,10 +37,14 @@ class ProductionMiddleware:
             return
 
         headers = Headers(scope=scope)
-        request_id = _request_id(headers.get("x-request-id"))
+        path = str(scope.get("path") or "/")
+        # This operator-only route rejects reflected metadata as well as raw text:
+        # do not let caller-selected correlation IDs enter its access logs.
+        request_id = _request_id(
+            None if path.startswith("/v1/system/redacted-analysis/") else headers.get("x-request-id")
+        )
         scope.setdefault("state", {})["request_id"] = request_id
         method = str(scope.get("method") or "GET")
-        path = str(scope.get("path") or "/")
         started_at = time.perf_counter()
         status_code = 500
         response_started = False
