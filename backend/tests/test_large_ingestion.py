@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import base64
-import io
 import zipfile
 
 from docx import Document
@@ -45,24 +43,14 @@ def test_large_text_upload_chunks_successfully(monkeypatch, tmp_path) -> None:
 def test_larger_zip_inspection_keeps_preview_bounded(monkeypatch, tmp_path) -> None:
     monkeypatch.chdir(tmp_path)
     client = TestClient(app)
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
+    from app.storage.local_blob import LocalBlobStorage
+
+    source = tmp_path / "larger-sample.zip"
+    with zipfile.ZipFile(source, "w") as archive:
         for index in range(30):
             archive.writestr(f"docs/item-{index:02d}.txt", "HIVE ZIP ingestion smoke text " * 20)
-
-    upload = client.post(
-        "/v1/files/upload-base64",
-        json={
-            "filename": "larger-sample.zip",
-            "content_type": "application/zip",
-            "content_base64": base64.b64encode(buffer.getvalue()).decode("ascii"),
-            "test_run_id": "larger-zip-test",
-        },
-    )
-    assert upload.status_code == 200
-    body = upload.json()
-    assert body["file"]["zip_member_count"] == 30
-    key = body["file"]["object_key"]
+    key = "uploads/legacy-larger-sample.zip"
+    LocalBlobStorage().put_file(source, key, content_type="application/zip")
 
     inspect = client.get("/v1/files/zip/inspect", params={"key": key, "max_members": 10})
     assert inspect.status_code == 200

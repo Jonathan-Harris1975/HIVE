@@ -38,6 +38,10 @@ from app.services.context_manager import ContextWindow
 from app.services.embeddings import CloudflareEmbeddingsClient
 from app.services.model_governance import ModelUseJustification
 from app.services.model_router import Mode, ModelRouter, TaskType
+from app.services.chat_input_boundary import (
+    require_credential_free,
+    require_ordinary_classification,
+)
 from app.services.openrouter import OpenRouterClient, private_chat_payload
 from app.services.workflow_presets import (
     allowed_workflow_presets,
@@ -180,7 +184,7 @@ async def upload_file(
 ) -> dict[str, object]:
     lane_config = _target_upload_lane(settings, lane)
     try:
-        result = await ingest_upload(upload, settings, lane_config=lane_config)
+        result = await ingest_upload(upload, settings, lane_config=lane_config, screen_for_chat=True)
     except UnsafeZipError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except ValueError as exc:
@@ -208,6 +212,7 @@ async def upload_text(
             content_type=payload.content_type or "text/plain; charset=utf-8",
             settings=settings,
             lane_config=_target_upload_lane(settings, payload.lane),
+            screen_for_chat=True,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -249,6 +254,7 @@ async def upload_base64(
             content_type=content_type,
             settings=settings,
             lane_config=_target_upload_lane(settings, payload.lane),
+            screen_for_chat=True,
         )
     except binascii.Error as exc:
         raise HTTPException(
@@ -802,8 +808,11 @@ async def extract_text_from_stored_zip(
         ) from exc
     except UnsafeZipError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    finally:
+        temp_path.unlink(missing_ok=True)
 
     extracted_text = str(report.get("text") or "")
+    require_credential_free(extracted_text)
     if not extracted_text.strip():
         return {
             "ok": False,
@@ -912,6 +921,7 @@ def chunk_file(
 
     extracted = _extract_object_text(obj, settings, max_chars=settings.document_extract_max_chars)
     content = extracted["content"]
+    require_credential_free(str(content or ""))
     had_decode_replacements = bool(extracted.get("decode_replacements"))
     max_chars = payload.max_chars or settings.file_chunk_max_chars
     overlap_chars = (
@@ -1090,6 +1100,8 @@ async def chat_with_file(
     bounded.
     """
 
+    require_ordinary_classification(request.data_classification)
+    require_credential_free(request.message, request.chunk_query or "", *(turn.content for turn in request.history))
     workflow_preset = get_workflow_preset(request.workflow_preset)
     if request.workflow_preset and workflow_preset is None:
         raise HTTPException(
@@ -1304,6 +1316,7 @@ async def chat_with_file(
         truncated = bool(direct_context["truncated"])
         retrieval_metadata = None
 
+    require_credential_free(source_label, excerpt)
     primary_source_citation = source_citations[0]
     if len(source_citations) > 1:
         primary_source_citation = {
@@ -1559,6 +1572,8 @@ async def _vectorize_chunks(
             "error": "No chunk IDs/content available for vectorization.",
         }
 
+    for chunk in clean_chunks:
+        require_credential_free(str(chunk.get("content") or chunk.get("content_preview") or ""))
     requested_batch_size = batch_size or settings.embeddings_max_batch_size
     safe_batch_size = max(
         1, min(int(requested_batch_size), int(settings.embeddings_max_batch_size), 100)
@@ -1640,6 +1655,7 @@ async def _vector_search_chunks(
     settings: Settings,
     fallback_sql: bool = True,
 ) -> dict[str, object]:
+    require_credential_free(query)
     embeddings = CloudflareEmbeddingsClient(settings)
     vectorize = VectorizeClient(settings)
     vector_diag: dict[str, object] = {
@@ -2017,6 +2033,7 @@ def _chunk_file_for_chat(*, clean_key: str, settings: Settings) -> dict[str, obj
     obj = _storage(settings).read_object(clean_key, max_bytes=settings.max_file_read_bytes)
     extracted = _extract_object_text(obj, settings, max_chars=settings.document_extract_max_chars)
     content = str(extracted.get("content") or "")
+    require_credential_free(content)
     had_decode_replacements = bool(extracted.get("decode_replacements"))
     chunks = split_text_into_chunks(
         content,
