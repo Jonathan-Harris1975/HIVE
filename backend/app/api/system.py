@@ -15,6 +15,7 @@ from app.services import model_registry
 from app.services.ops_events import delete_all_ops_events, delete_ops_event, list_ops_events
 from app.services.providers.registry import discover_providers
 from app.services.repo_health import build_repo_health_report
+from app.services.github_repository_status import read_github_repository_status
 from app.services.production_manager import build_production_manager_report
 from app.services.lifecycle_reports import generate_and_store_weekly_report, list_weekly_reports, read_latest_weekly_report, read_repository_html, read_weekly_html, verified_open_review_snapshot
 from app.services.repo_hygiene import repo_hygiene_report
@@ -68,6 +69,15 @@ async def production_manager(
     """Return HIVE's authoritative ecosystem production decision."""
 
     return await build_production_manager_report(settings, force_refresh=force_refresh)
+
+
+@router.get("/system/github-repository-status")
+async def github_repository_status(
+    response: Response, settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Read recent GitHub PR outcomes without changing reviews or merge state."""
+    response.headers["Cache-Control"] = "private, no-store"
+    return await read_github_repository_status(settings)
 
 
 @router.get("/system/lifecycle-reports/current")
