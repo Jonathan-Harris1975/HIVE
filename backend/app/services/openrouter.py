@@ -27,6 +27,11 @@ logger = logging.getLogger("uvicorn.error.hive.openrouter")
 RETRYABLE_STATUS_CODES = {400, 404, 408, 409, 425, 429, 500, 502, 503, 504}
 
 
+def private_chat_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Mark a first-party chat request for a fail-closed, private transport."""
+    return {**payload, "_hive_private_chat": True}
+
+
 @dataclass(frozen=True)
 class OpenRouterStreamState:
     model_used: str | None = None
@@ -469,7 +474,17 @@ class OpenRouterClient:
             seen.add(model)
             ordered_models.append(model)
 
-        valid_model_ids = await self._safe_model_ids_for_preflight()
+        private_chat = payload.get("_hive_private_chat") is True
+        if private_chat:
+            free_fallback_id = self.settings.openrouter_free_fallback_model.casefold()
+            ordered_models = [
+                model for model in ordered_models
+                if model.casefold() not in {free_fallback_id, "openrouter/free", "openrouter/auto"}
+                and not model.casefold().endswith(":free")
+                and not model.startswith("~")
+            ]
+
+        valid_model_ids = await self._safe_model_ids_for_preflight() if ordered_models or not private_chat else None
         if valid_model_ids is not None and ordered_models:
             # Preflight should protect us from obviously dead user/requested models,
             # but it must not aggressively filter controlled fallback aliases.
@@ -495,6 +510,7 @@ class OpenRouterClient:
 
         if (
             not ordered_models
+            and not private_chat
             and allow_implicit_free_fallback
             and self.settings.openrouter_free_fallback_model
         ):
@@ -518,6 +534,18 @@ class OpenRouterClient:
         clean_payload = dict(payload)
         clean_payload.pop("_hive_context_profile", None)
         clean_payload.pop("_hive_scheduled_flex", None)
+        if clean_payload.pop("_hive_private_chat", False) is True:
+            # No optional context proxy or compression service sees a private turn.
+            # Apply provider policy to every attempt rather than trusting account defaults.
+            provider = clean_payload.get("provider")
+            clean_payload["provider"] = {**(provider if isinstance(provider, dict) else {}), "data_collection": "deny"}
+            yield (
+                "direct",
+                f"{self.settings.openrouter_base_url.rstrip('/')}/chat/completions",
+                self._headers(),
+                clean_payload,
+            )
+            return
         model = clean_payload.get("model")
         raw_messages = clean_payload.get("messages")
         messages: list[dict[str, str]] | None = None

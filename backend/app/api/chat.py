@@ -17,7 +17,7 @@ from app.services.brand_modes import build_system_prompt
 from app.services.context_manager import ContextWindow
 from app.services.model_governance import ModelUseJustification
 from app.services.model_router import Mode, ModelRouter, TaskType
-from app.services.openrouter import OpenRouterClient
+from app.services.openrouter import OpenRouterClient, private_chat_payload
 from app.storage.sql_store import SqlStore, _default_conversation_title
 
 router = APIRouter(tags=["chat"], dependencies=[Depends(require_admin)])
@@ -119,7 +119,8 @@ def build_payload_with_context(
             window.add(persisted_turn["role"], persisted_turn["content"])
 
     for turn in request.history:
-        window.add(turn.role, turn.content)
+        if not interactive_chat or turn.role != "system":
+            window.add(turn.role, turn.content)
     window.add("user", request.message)
 
     payload: dict[str, object] = {
@@ -134,7 +135,7 @@ def build_payload_with_context(
         "usage": {"include": True},
         "_hive_context_profile": "coding" if task == TaskType.CODE else "general",
     }
-    return payload, fallback_models, request_context
+    return private_chat_payload(payload) if interactive_chat else payload, fallback_models, request_context
 
 
 @router.get("/chat/conversations", response_model=ConversationListResponse)
@@ -223,7 +224,7 @@ async def auto_title_conversation(
         "usage": {"include": True},
     }
     completion = await OpenRouterClient(settings).chat_completion(
-        payload,
+        private_chat_payload(payload),
         fallback_models=router_policy.fallback_models_for_task(
             TaskType.SUMMARY,
             title_model,
