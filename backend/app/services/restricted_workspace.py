@@ -41,6 +41,7 @@ async def read_restricted_workspace_status(settings: Settings) -> dict[str, str 
             or not origin.host
             or origin.userinfo
             or origin.raw_path != b"/"
+            or origin.query
             or "#" in settings.aims_base_url
         ):
             return unavailable
