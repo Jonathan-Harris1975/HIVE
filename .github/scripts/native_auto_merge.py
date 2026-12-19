@@ -11,6 +11,7 @@ import ast
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,6 +22,9 @@ TOKEN = os.environ.get("NATIVE_MERGE_TOKEN", "")
 REPO = os.environ.get("REPO", "")
 DEFAULT_BRANCH = os.environ.get("DEFAULT_BRANCH", "main")
 ADMISSION_CHECK = "Trusted autonomy admission"
+DEFERRED_RETRY_DELAYS = (3, 12, 30)
+MAX_DEFERRED_PRS = 5
+DEFERRED_RETRY_BUDGET = 90
 BLOCKING_LABELS = {
     "autonomy:human-hold",
     "autonomy:risk-approval-required",
@@ -216,28 +220,35 @@ def disable(pr_node_id: str) -> None:
     )
 
 
-def reconcile(pr_summary: dict[str, Any]) -> None:
+def reconcile(pr_summary: dict[str, Any], *, retry_head: str | None = None) -> str | None:
+    """Return the exact admitted head only when GitHub explicitly deferred."""
     number = int(pr_summary["number"])
     labels = {label["name"] for label in pr_summary.get("labels", [])}
     node_id = str(pr_summary.get("node_id") or "")
     if not node_id:
-        return
+        return None
     active_request = merge_request(node_id)
 
     # Ignore PRs outside the trusted admission system, including a user's
     # unrelated native auto-merge request.
     if "autonomy:admitted" not in labels and active_request is None:
-        return
+        return None
 
     pr = request("GET", f"/repos/{REPO}/pulls/{number}")
     if pr.get("state") != "open":
         # A PR may merge after the open-PR listing but before this detail read.
         # Its native auto-merge request is no longer actionable.
         print(f"Skipping auto-merge reconciliation for closed PR #{number}.")
-        return
+        return None
     current_labels = {label["name"] for label in pr.get("labels", [])}
     sha = str((pr.get("head") or {}).get("sha") or "")
+    # Follow-up reads stay pinned to the admitted head in this run. Never
+    # cancel or replace an already-active native request during this retry.
+    if retry_head is not None and (sha != retry_head or active_request is not None):
+        return None
     exact_admission, _has_admission_evidence = admission_check(number, sha) if sha else (False, False)
+    if retry_head is not None and not exact_admission:
+        return None
     blocked = bool(current_labels.intersection(BLOCKING_LABELS))
     eligible_except_mergeability = (
         pr.get("state") == "open"
@@ -250,11 +261,13 @@ def reconcile(pr_summary: dict[str, Any]) -> None:
     if eligible_except_mergeability and pr.get("mergeable") is None:
         # GitHub computes mergeability asynchronously. Preserve active requests
         # until the result is known instead of flapping them during that window.
-        return
-    eligible = eligible_except_mergeability and bool(pr.get("mergeable"))
+        return sha if active_request is None and exact_admission else None
+    eligible = eligible_except_mergeability and pr.get("mergeable") is True
 
     if eligible:
         if active_request is None:
+            if retry_head is not None and not required_admission_rule_active():
+                return None
             outcome = enable(node_id, number, sha)
             if outcome == "armed":
                 print(f"Enabled GitHub native auto-merge for admitted PR #{number} at {sha}.")
@@ -262,7 +275,8 @@ def reconcile(pr_summary: dict[str, Any]) -> None:
                 print(f"GitHub confirmed protected merge for admitted PR #{number} at {sha}.")
             elif outcome == "deferred":
                 print(f"Deferred native auto-merge for admitted PR #{number}; awaiting GitHub reconciliation.")
-        return
+                return sha if exact_admission else None
+        return None
 
     # Only cancel requests associated with an autonomy admission label or
     # exact-head admission evidence. This leaves unrelated user requests alone.
@@ -270,14 +284,42 @@ def reconcile(pr_summary: dict[str, Any]) -> None:
         # The required check blocks unadmitted PRs; only cancel requests explicitly owned by this controller.
         disable(node_id)
         print(f"Disabled GitHub native auto-merge for admitted PR #{number}; admission or hold conditions no longer pass.")
+    return None
+
+
+def retry_deferred(deferred: list[tuple[dict[str, Any], str]]) -> None:
+    # Only a known no-write deferral (including a null mergeability read)
+    # reaches this queue. HTTP failures, unconfirmed writes, and policy
+    # changes are never retried as transient acceptance.
+    deadline = time.monotonic() + DEFERRED_RETRY_BUDGET
+    for delay in DEFERRED_RETRY_DELAYS:
+        if not deferred or time.monotonic() + delay >= deadline:
+            break
+        time.sleep(delay)
+        pending = []
+        for pr, sha in deferred:
+            if time.monotonic() >= deadline:
+                pending.append((pr, sha))
+                continue
+            if reconcile(pr, retry_head=sha) == sha:
+                pending.append((pr, sha))
+        deferred = pending
+    for pr, sha in deferred:
+        print(f"Native auto-merge still deferred for PR #{pr['number']} at {sha}; another trusted event is required.")
 
 
 def main() -> int:
     if not REPO or not TOKEN:
         raise RuntimeError("REPO and NATIVE_MERGE_TOKEN are required")
     prs = pages(f"/repos/{REPO}/pulls?state=open")
+    deferred = []
     for pr in prs:
-        reconcile(pr)
+        sha = reconcile(pr)
+        if sha is not None and len(deferred) < MAX_DEFERRED_PRS:
+            deferred.append((pr, sha))
+        elif sha is not None:
+            print(f"Native auto-merge retry queue is full for PR #{pr['number']} at {sha}; another trusted event is required.")
+    retry_deferred(deferred)
     return 0
 
 
