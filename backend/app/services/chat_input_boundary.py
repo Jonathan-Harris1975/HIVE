@@ -21,7 +21,7 @@ _CREDENTIAL_PATTERNS = (
 )
 _AUTH = re.compile(r"\b(?:Bearer|Basic)\s+([A-Za-z0-9_./+=~-]{12,})", re.IGNORECASE)
 _LITERAL = re.compile(
-    r"""(?im)\b(?:[a-z][a-z0-9]*_)*(?:api[_-]?key|access[_-]?token|auth[_-]?token|service[_-]?token|"""
+    r"""(?im)\b(?:[a-z][a-z0-9]*_)?(?:api[_-]?key|access[_-]?token|auth[_-]?token|service[_-]?token|"""
     r"""client[_-]?secret|password|passwd|private[_-]?key|secret[_-]?key)["']?\s*[:=]\s*"""
     r"""["']?([A-Za-z0-9_!#$%&*+./=@~-]{8,})(?=["'\s,;}\]]|$)"""
 )

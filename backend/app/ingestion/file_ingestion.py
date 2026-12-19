@@ -123,6 +123,9 @@ def ingest_bytes_content(
     file_id = str(uuid.uuid4())
     original_name = _safe_original_name(filename, fallback=fallback_name)
     suffix = Path(original_name).suffix.lower()
+    # Do not let a user-controlled filename influence the temporary file path.
+    if suffix and not re.fullmatch(r"\.[a-z0-9]+", suffix):
+        suffix = ".bin"
     resolved_content_type = content_type or mimetypes.guess_type(original_name)[0]
     validate_upload_content(filename=original_name, content_type=resolved_content_type, data=data)
     object_key = _human_readable_object_key(file_id, original_name)
