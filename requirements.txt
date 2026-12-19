@@ -158,9 +158,9 @@ propcache==0.5.4
     # via
     #   aiohttp
     #   yarl
-psycopg==3.3.9
+psycopg==3.3.10
     # via -r requirements.in
-psycopg-binary==3.3.9
+psycopg-binary==3.3.10
     # via psycopg
 pydantic==2.14.4
     # via
