@@ -189,32 +189,19 @@ def test_upload_base64_rejects_invalid_payload(monkeypatch, tmp_path):
     assert response.status_code == 400
 
 
-def test_upload_base64_zip_and_inspect(monkeypatch, tmp_path):
-    import base64
-    import io
+def test_stored_zip_can_still_be_inspected(monkeypatch, tmp_path):
     import zipfile
+
+    from app.storage.local_blob import LocalBlobStorage
 
     monkeypatch.chdir(tmp_path)
     client = TestClient(app)
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
+    source = tmp_path / "sample.zip"
+    with zipfile.ZipFile(source, "w") as archive:
         archive.writestr("folder/a.txt", "hello")
         archive.writestr("folder/b.txt", "world")
-
-    response = client.post(
-        "/v1/files/upload-base64",
-        json={
-            "filename": "sample.zip",
-            "content_type": "application/zip",
-            "content_base64": base64.b64encode(buffer.getvalue()).decode("ascii"),
-        },
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    key = body["file"]["object_key"]
-    assert body["file"]["zip_member_count"] == 2
-    assert body["file"]["supported_for_text"] is False
+    key = "uploads/legacy-sample.zip"
+    LocalBlobStorage().put_file(source, key, content_type="application/zip")
 
     inspect_response = client.get("/v1/files/zip/inspect", params={"key": key})
 
@@ -494,11 +481,11 @@ def test_chat_with_multiple_files_builds_combined_context(monkeypatch, tmp_path)
 
 
 def test_chat_with_zip_auto_chunk_strips_nul_before_sql_persistence(monkeypatch, tmp_path):
-    import base64
     import io
     import zipfile
 
     from app.core.config import Settings, get_settings
+    from app.storage.local_blob import LocalBlobStorage
 
     monkeypatch.chdir(tmp_path)
     db_path = tmp_path / "hive.sqlite3"
@@ -518,16 +505,11 @@ def test_chat_with_zip_auto_chunk_strips_nul_before_sql_persistence(monkeypatch,
         with zipfile.ZipFile(buffer, "w") as archive:
             archive.writestr("src/example.txt", "alpha\x00 beta retrieval target")
 
-        upload = client.post(
-            "/v1/files/upload-base64",
-            json={
-                "filename": "repo.zip",
-                "content_type": "application/zip",
-                "content_base64": base64.b64encode(buffer.getvalue()).decode("ascii"),
-            },
-        )
-        assert upload.status_code == 200
-        key = upload.json()["file"]["object_key"]
+        # Historical stored object: new uploads reject opaque members.
+        source = tmp_path / "repo.zip"
+        source.write_bytes(buffer.getvalue())
+        key = "uploads/legacy-repo.zip"
+        LocalBlobStorage().put_file(source, key, content_type="application/zip")
 
         dry_run = client.post(
             "/v1/chat/with-file",

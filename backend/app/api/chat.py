@@ -15,6 +15,10 @@ from app.core.security import require_admin
 from app.core.sse import heartbeat_stream
 from app.services.brand_modes import build_system_prompt
 from app.services.context_manager import ContextWindow
+from app.services.chat_input_boundary import (
+    require_credential_free,
+    require_ordinary_classification,
+)
 from app.services.model_governance import ModelUseJustification
 from app.services.model_router import Mode, ModelRouter, TaskType
 from app.services.openrouter import OpenRouterClient, private_chat_payload
@@ -116,6 +120,8 @@ def build_payload_with_context(
             request.conversation_id,
             limit=request.db_history_limit,
         ):
+            if interactive_chat:
+                require_credential_free(persisted_turn["content"])
             window.add(persisted_turn["role"], persisted_turn["content"])
 
     for turn in request.history:
@@ -176,6 +182,7 @@ async def auto_title_conversation(
     assistant_reply = (exchange.get("assistant_reply") or "").strip()
     if not user_message or not assistant_reply:
         return AutoTitleResponse(ok=True, conversation_id=conversation_id, skipped=True)
+    require_credential_free(user_message, assistant_reply)
 
     state = store.conversation_auto_title_state(conversation_id)
     if state.get("ok"):
@@ -285,6 +292,8 @@ async def chat_stream(
     frontend can update its sidebar without issuing a second write request.
     """
 
+    require_ordinary_classification(request.data_classification)
+    require_credential_free(request.message, *(turn.content for turn in request.history))
     conversation_id = request.conversation_id or str(uuid.uuid4())
     request_with_id = request.model_copy(update={"conversation_id": conversation_id})
     build_started = time.perf_counter()

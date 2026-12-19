@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import io
 import zipfile
 
@@ -9,6 +8,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
 from app.main import app
+from app.storage.local_blob import LocalBlobStorage
 
 
 def _reset_settings(monkeypatch, tmp_path):
@@ -42,17 +42,12 @@ def test_docx_chunking_uses_document_extractor(monkeypatch, tmp_path) -> None:
     document.add_paragraph("HIVE DOCX report says Vectorize retrieval should use SQL chunks as source of truth.")
     document.save(docx)
 
-    upload = client.post(
-        "/v1/files/upload-base64",
-        json={
-            "filename": "report.docx",
-            "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "content_base64": base64.b64encode(docx.read_bytes()).decode("ascii"),
-            "test_run_id": "v15-docx",
-        },
+    # This Word template includes a binary thumbnail, so seed it as a legacy object
+    # to keep verifying the independent extraction path.
+    key = "uploads/legacy-report.docx"
+    LocalBlobStorage().put_file(
+        docx, key, content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
-    assert upload.status_code == 200
-    key = upload.json()["file"]["object_key"]
 
     chunk = client.post("/v1/files/chunk", json={"object_key": key, "test_run_id": "v15-docx"})
     assert chunk.status_code == 200
@@ -78,17 +73,11 @@ def test_zip_extract_text_chunks_nested_archive(monkeypatch, tmp_path) -> None:
         archive.writestr("README.md", "Top-level archive says SQL fallback remains available.")
         archive.writestr("inner.zip", nested.getvalue())
 
-    upload = client.post(
-        "/v1/files/upload-base64",
-        json={
-            "filename": "audit-pack.zip",
-            "content_type": "application/zip",
-            "content_base64": base64.b64encode(outer.getvalue()).decode("ascii"),
-            "test_run_id": "v15-zip",
-        },
-    )
-    assert upload.status_code == 200
-    key = upload.json()["file"]["object_key"]
+    # Nested archives already in storage retain bounded extraction support.
+    stored = tmp_path / "audit-pack.zip"
+    stored.write_bytes(outer.getvalue())
+    key = "uploads/legacy-audit-pack.zip"
+    LocalBlobStorage().put_file(stored, key, content_type="application/zip")
 
     extract = client.post(
         "/v1/files/zip/extract-text",
