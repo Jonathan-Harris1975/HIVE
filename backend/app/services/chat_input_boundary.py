@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import zlib
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 from fastapi import HTTPException
 
@@ -76,6 +76,43 @@ def upload_cannot_be_screened() -> HTTPException:
     )
 
 
+_ARCHIVE_READ_CHUNK = 64 * 1024
+
+
+def _read_member_bounded(
+    archive: ZipFile,
+    member: ZipInfo,
+    *,
+    member_limit: int,
+    remaining_limit: int,
+) -> tuple[bytes, int]:
+    """Read one member through EOF under incremental per-member and total caps.
+
+    Decompressed bytes are counted as they arrive, so a member cannot force the
+    process to buffer beyond the applicable cap before it is rejected.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    crc = 0
+    allowed_total = min(member_limit, remaining_limit)
+    with archive.open(member) as content:
+        while True:
+            lookahead = allowed_total + 1 - total
+            if lookahead <= 0:
+                raise upload_cannot_be_screened()
+            chunk = content.read(min(_ARCHIVE_READ_CHUNK, lookahead))
+            if not chunk:
+                break
+            if total + len(chunk) > allowed_total:
+                raise upload_cannot_be_screened()
+            total += len(chunk)
+            crc = zlib.crc32(chunk, crc)
+            chunks.append(chunk)
+    if total != member.file_size or crc != member.CRC:
+        raise upload_cannot_be_screened()
+    return b"".join(chunks), total
+
+
 def _screen_utf8(data: bytes, *, allow_blank: bool = False) -> None:
     try:
         decoded = data.decode("utf-8-sig")
@@ -105,19 +142,21 @@ def screen_chat_upload(
                     raise upload_cannot_be_screened()
                 # The ZIP directory's declared byte count is not trusted: consume
                 # each member through EOF, enforce the actual decompressed-byte
-                # cap, and reject any member whose actual length or CRC disagrees
-                # with its metadata before admitting the archive.
+                # cap as bytes arrive, and reject any member whose actual length
+                # or CRC disagrees with its metadata before admitting the archive.
+                member_limit = min(max_archive_bytes, 4 * 1024 * 1024)
+                total_limit = min(max_archive_bytes, 16 * 1024 * 1024)
+                decompressed_total = 0
                 screened: list = []
                 for part in members:
-                    with archive.open(part) as content:
-                        data = content.read()
-                    if len(data) != part.file_size or zlib.crc32(data) != part.CRC:
-                        raise upload_cannot_be_screened()
-                    if len(data) > min(max_archive_bytes, 4 * 1024 * 1024):
-                        raise upload_cannot_be_screened()
+                    data, total = _read_member_bounded(
+                        archive,
+                        part,
+                        member_limit=member_limit,
+                        remaining_limit=total_limit - decompressed_total,
+                    )
+                    decompressed_total += total
                     screened.append((part, data))
-                if sum(len(data) for _, data in screened) > min(max_archive_bytes, 16 * 1024 * 1024):
-                    raise upload_cannot_be_screened()
                 for part, data in screened:
                     require_credential_free(part.filename)
                     if part.flag_bits & 1 or Path(part.filename).suffix.lower() in {

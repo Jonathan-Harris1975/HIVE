@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import base64
 import io
+import tracemalloc
 import zipfile
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
@@ -13,6 +15,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from app.ingestion import file_ingestion
 from app.main import app
 from app.services import openrouter
+from app.services.chat_input_boundary import screen_chat_upload
 
 # Non-functional credentials composed at test time; never use or log a real key.
 POSSIBLE_CREDENTIAL = "gh" + "p_" + "SyntheticFixtureToken000123456789"
@@ -143,3 +146,114 @@ def test_opaque_nested_archive_is_not_admitted(monkeypatch):
     })
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "hive_upload_not_scannable"
+
+
+def _append_expanding_zip_member(
+    archive: zipfile.ZipFile, name: str, size: int
+) -> None:
+    """Append a compressible member without materialising the decompressed payload."""
+    with archive.open(name, "w") as member:
+        block = b"a" * 64 * 1024
+        remaining = size
+        while remaining > 0:
+            piece = block[: min(len(block), remaining)]
+            member.write(piece)
+            remaining -= len(piece)
+
+
+def _write_zip_members(path: Path, members: dict[str, int]) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, size in members.items():
+            _append_expanding_zip_member(archive, name, size)
+
+
+def test_zip_member_cap_stops_decompression_before_full_read(tmp_path):
+    archive_path = tmp_path / "member-cap.zip"
+    # 16 MiB of compressible data: tiny on disk, but a full read would allocate 16 MiB.
+    _write_zip_members(archive_path, {"large.txt": 16 * 1024 * 1024})
+
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    try:
+        with pytest.raises(HTTPException) as excinfo:
+            screen_chat_upload(
+                archive_path,
+                filename="member-cap.zip",
+                pdf_max_pages=10,
+                max_chars=10_000,
+                max_archive_files=10,
+                # Per-member cap is 4 MiB; the cumulative cap is 16 MiB.
+                max_archive_bytes=100 * 1024 * 1024,
+            )
+    finally:
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+    assert excinfo.value.status_code == 422
+    assert excinfo.value.detail["code"] == "hive_upload_not_scannable"
+    # The 4 MiB per-member cap must be enforced while decompressing, not after
+    # reading all 16 MiB.
+    assert peak < 6 * 1024 * 1024
+
+
+def test_zip_total_cap_stops_decompression_before_full_read(tmp_path):
+    archive_path = tmp_path / "total-cap.zip"
+    # Eight 4 MiB members are each at the per-member cap, but total 32 MiB
+    # exceeds the 16 MiB cumulative cap.
+    _write_zip_members(
+        archive_path,
+        {f"member-{index}.txt": 4 * 1024 * 1024 for index in range(8)},
+    )
+
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    try:
+        with pytest.raises(HTTPException) as excinfo:
+            screen_chat_upload(
+                archive_path,
+                filename="total-cap.zip",
+                pdf_max_pages=10,
+                max_chars=10_000,
+                max_archive_files=10,
+                max_archive_bytes=100 * 1024 * 1024,
+            )
+    finally:
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+    assert excinfo.value.status_code == 422
+    assert excinfo.value.detail["code"] == "hive_upload_not_scannable"
+    # The cumulative cap must stop at 16 MiB rather than buffering all 32 MiB.
+    # Transient buffering of the current member keeps the peak below 24 MiB.
+    assert peak < 24 * 1024 * 1024
+
+
+def test_zip_member_at_exact_member_cap_is_accepted(tmp_path):
+    archive_path = tmp_path / "exact-member-cap.zip"
+    _write_zip_members(archive_path, {"exact.txt": 1024 * 1024})
+
+    screen_chat_upload(
+        archive_path,
+        filename="exact-member-cap.zip",
+        pdf_max_pages=10,
+        max_chars=10_000,
+        max_archive_files=10,
+        max_archive_bytes=1024 * 1024,
+    )
+
+
+def test_zip_total_at_exact_cumulative_cap_is_accepted(tmp_path):
+    archive_path = tmp_path / "exact-total-cap.zip"
+    _write_zip_members(
+        archive_path,
+        {"one.txt": 512 * 1024, "two.txt": 512 * 1024},
+    )
+
+    screen_chat_upload(
+        archive_path,
+        filename="exact-total-cap.zip",
+        pdf_max_pages=10,
+        max_chars=10_000,
+        max_archive_files=10,
+        max_archive_bytes=1024 * 1024,
+    )
