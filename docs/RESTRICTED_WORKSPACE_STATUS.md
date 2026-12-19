@@ -9,3 +9,5 @@ In non-development environments HIVE reads the exact configured AIMS HTTPS origi
 ```
 
 If that statement cannot be verified, HIVE returns the same inactive shape with `reason: "policy_unavailable"`. Local and test environments do not contact AIMS even if a service key is configured. HIVE will not treat an active-looking response or a change of schema as approval; any future activation and owner-specific authority require a separate scoped implementation and verification.
+
+A valid production capability read emits one `restricted_workspace_policy outcome=…` line in HIVE's existing runtime log. This operator-only log uses fixed classes: `config_missing`, `origin_rejected`, `upstream_timeout`, `upstream_transport_error`, `upstream_auth_denied`, `upstream_rate_limited`, `unexpected_status`, `unexpected_headers`, `unexpected_body`, or `verified`. It contains no payloads, credentials, URLs, error details, or per-request identity. The public shape is unchanged; `verified` confirms disabled AIMS policy, never workspace availability. Authentication failures, invalid input and development shortcuts are not instrumented by this event.
