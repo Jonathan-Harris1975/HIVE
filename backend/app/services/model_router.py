@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from enum import StrEnum
 from typing import Any
@@ -87,6 +88,31 @@ class ModelRouter:
         ):
             return TaskType.FILE_TRIAGE
         if any(word in text for word in ["summarise", "summarize", "recap", "overview"]):
+            return TaskType.SUMMARY
+        return TaskType.GENERAL
+
+    def classify_interactive_task(self, user_message: str, requested_mode: Mode) -> TaskType:
+        """Route browser chat without matching repository keywords inside ordinary words."""
+        if requested_mode != Mode.AUTO:
+            return {
+                Mode.GENERAL: TaskType.GENERAL,
+                Mode.CODE: TaskType.CODE,
+                Mode.BRAND: TaskType.AUDIT,
+                Mode.AUDIT: TaskType.AUDIT,
+                Mode.FILE_ANALYSIS: TaskType.FILE_TRIAGE,
+            }[requested_mode]
+
+        text = user_message.lower()
+        if re.search(r"\b(?:AIMS|RAMS)\b", user_message) or re.search(
+            r"\b(?:audits?|quarantine|koyeb|(?:release|approval|security|governance|ci)\s+gates?)\b",
+            text,
+        ):
+            return TaskType.AUDIT
+        if re.search(r"\b(?:repos?|repositor(?:y|ies)|python|javascript|bugs?|tracebacks?|ci\s+errors?)\b", text):
+            return TaskType.CODE
+        if re.search(r"\b(?:uploads?|zip|spreadsheets?|pdfs?|files?)\b", text):
+            return TaskType.FILE_TRIAGE
+        if re.search(r"\b(?:summari[sz]e|recap|overview)\b", text):
             return TaskType.SUMMARY
         return TaskType.GENERAL
 

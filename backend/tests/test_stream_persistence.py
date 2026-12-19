@@ -196,3 +196,91 @@ async def test_cancelled_stream_before_first_provider_event_is_persisted(monkeyp
     listed = store.list_conversations()["conversations"][0]
     assert listed["total_tokens"] is None
     assert listed["total_cost_usd"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "mode", "selected"),
+    [
+        ("Write an imaginary museum profile", "auto", "test/general"),
+        ("Help me navigate a city airport gate", "auto", "test/general"),
+        ("Compare the aims of these museum guides", "auto", "test/general"),
+        ("Check the AIMS release approval gate", "auto", "test/audit"),
+        ("Inspect a Python traceback", "auto", "test/code"),
+        ("Review the spreadsheet", "auto", "test/file"),
+        ("Explain deployment audit in simple language", "general", "test/general"),
+        ("Explain the HIVE audit code", "code", "test/code"),
+        ("Review the HIVE audit attachment", "file_analysis", "test/file"),
+        ("Summarise the article", "brand", "test/audit"),
+    ],
+)
+async def test_browser_stream_routes_by_mode_and_full_words(
+    monkeypatch: pytest.MonkeyPatch, prompt: str, mode: str, selected: str,
+) -> None:
+    settings = Settings(
+        APP_ENV="test", DATABASE_ENABLED=False, DEFAULT_MODEL="test/general",
+        CODE_MODEL="test/code", AUDIT_MODEL="test/audit", BALANCED_MODEL="test/file",
+        OPENROUTER_API_KEY="test",
+    )
+    providers: list[str] = []
+
+    class RoutingClient(FakeStreamingClient):
+        async def stream_chat_completion(self, payload, fallback_models=None):
+            providers.append(payload["model"])
+            yield {"event": "token", "content": "test response"}
+            yield {"event": "done", "ok": True, "model_used": payload["model"]}
+
+    monkeypatch.setattr(chat_api, "OpenRouterClient", RoutingClient)
+    request = ChatRequest(message=prompt, mode=mode)
+    response = await chat_api.chat_stream(request, settings)
+    async for _frame in response.body_iterator:
+        pass
+    assert providers == [selected]
+
+
+def test_nonstream_model_client_keeps_existing_routing() -> None:
+    settings = Settings(APP_ENV="test", DEFAULT_MODEL="test/general", BALANCED_MODEL="test/file")
+    request = ChatRequest(message="Write an imaginary museum profile", mode="auto")
+    old_payload, _ = chat_api.build_payload(request, settings)
+    new_payload, _, _ = chat_api.build_payload_with_context(request, settings, interactive_chat=True)
+    assert old_payload["model"] == "test/file"
+    assert new_payload["model"] == "test/general"
+
+
+@pytest.mark.asyncio
+async def test_exhaustion_keeps_bounded_typed_evidence_without_more_calls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "hive-failed.sqlite3"
+    settings = Settings(
+        APP_ENV="test", DATABASE_ENABLED=True, DATABASE_URL=f"sqlite:///{db_path}",
+        OPENROUTER_API_KEY="test",
+    )
+    store = SqlStore(settings)
+    assert store.init_schema()["ok"] is True
+    calls = 0
+
+    class ExhaustedClient(FakeStreamingClient):
+        async def stream_chat_completion(self, payload, fallback_models=None):
+            nonlocal calls
+            calls += 1
+            for model in ("test/first", "test/fallback"):
+                yield {"event": "meta", "type": "model_attempt", "model_used": model}
+                yield {"event": "meta", "type": "model_fallback", "failure_kind": "model_timeout"}
+            yield {"event": "meta", "failure_kind": "unrecognised provider output and private payload"}
+            yield {"event": "done", "ok": False, "finish_reason": "all_attempts_failed"}
+
+    monkeypatch.setattr(chat_api, "OpenRouterClient", ExhaustedClient)
+    request = ChatRequest(message="A harmless test", conversation_id="failed-conversation")
+    events = [
+        event async for event in chat_api._stream_and_record_chat(
+            request=request, payload={}, fallback_models=[], settings=settings,
+        )
+    ]
+    expected = {"attempt_count": 2, "failure_kinds": ["model_timeout"]}
+    assert calls == 1
+    assert events[-1]["ok"] is False
+    assert events[-1]["attempt_summary"] == expected
+    assert "timed out" in events[-1]["message"]
+    saved = store.get_conversation("failed-conversation")["messages"][-1]
+    assert saved["metadata"]["attempt_summary"] == expected

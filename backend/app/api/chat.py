@@ -86,9 +86,12 @@ def build_payload(request: ChatRequest, settings: Settings) -> tuple[dict[str, o
 def build_payload_with_context(
     request: ChatRequest,
     settings: Settings,
+    *,
+    interactive_chat: bool = False,
 ) -> tuple[dict[str, object], list[str], dict[str, object]]:
     router_service = ModelRouter(settings)
-    task = router_service.classify_task(request.message, request.mode)
+    classify = router_service.classify_interactive_task if interactive_chat else router_service.classify_task
+    task = classify(request.message, request.mode)
     effective_mode = router_service.resolve_mode(task, request.mode)
     decision = router_service.select_model_decision(
         task,
@@ -284,7 +287,9 @@ async def chat_stream(
     conversation_id = request.conversation_id or str(uuid.uuid4())
     request_with_id = request.model_copy(update={"conversation_id": conversation_id})
     build_started = time.perf_counter()
-    payload, fallback_models, request_context = build_payload_with_context(request_with_id, settings)
+    payload, fallback_models, request_context = build_payload_with_context(
+        request_with_id, settings, interactive_chat=True
+    )
     request_timings = {"payload_build_seconds": round(time.perf_counter() - build_started, 3)}
     stream = _stream_and_record_chat(
         request=request_with_id,
@@ -310,6 +315,8 @@ async def _stream_and_record_chat(
     client = OpenRouterClient(settings)
     reply_parts: list[str] = []
     observed_attempts: list[dict[str, Any]] = []
+    failure_kinds: set[str] = set()
+    attempt_count = 0
     recorded = False
     generation: dict[str, Any] = {}
     stream_started = time.perf_counter()
@@ -330,6 +337,13 @@ async def _stream_and_record_chat(
             event_name = str(event.get("event") or "message")
             if event.get("type") in {"model_attempt", "context_attempt_failed"}:
                 generation = {}
+            if event.get("type") == "model_attempt":
+                attempt_count += 1
+            failure_kind = event.get("failure_kind")
+            if isinstance(failure_kind, str) and failure_kind in {
+                "model_timeout", "rate_limited", "provider_unavailable", "empty_reply", "upstream_error",
+            }:
+                failure_kinds.add(failure_kind)
             if event.get("type") == "generation":
                 generation = {key: event.get(key) for key in ("generation_id", "model_used", "provider")}
             if isinstance(event.get("usage_attempt"), dict):
@@ -342,6 +356,15 @@ async def _stream_and_record_chat(
                 continue
 
             if event_name == "done":
+                if event.get("finish_reason") == "all_attempts_failed":
+                    summary = {"attempt_count": attempt_count, "failure_kinds": sorted(failure_kinds)}
+                    event = {**event, "attempt_summary": summary}
+                    if failure_kinds == {"model_timeout"}:
+                        event["message"] = "The model routes timed out before returning a reply."
+                    elif failure_kinds == {"rate_limited"}:
+                        event["message"] = "The model routes are temporarily rate-limited."
+                    elif failure_kinds == {"provider_unavailable"}:
+                        event["message"] = "The model providers are temporarily unavailable."
                 result = await asyncio.to_thread(
                     _record_streamed_turn,
                     request=request,
@@ -431,6 +454,7 @@ def _record_streamed_turn(
             "model_governance": _model_governance_context(request_context),
             "timings": timings or {},
             "finish_reason": event.get("finish_reason"),
+            **({"attempt_summary": event["attempt_summary"]} if "attempt_summary" in event else {}),
             "completion_truncated": bool(event.get("completion_truncated")),
             "partial_response": bool(event.get("partial_response")),
             "client_disconnect_or_cancel": bool(event.get("client_disconnect_or_cancel")),

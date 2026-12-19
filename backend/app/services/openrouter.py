@@ -322,9 +322,20 @@ class OpenRouterClient:
                     if not event.get("usage_accounted"):
                         extra_usage.append({"model": event.get("model_used") or state.model_used,
                                             "provider": event.get("provider"), "usage": event.get("usage")})
+                    status_code = event.get("status_code")
+                    failure_kind = "upstream_error"
+                    if isinstance(status_code, int):
+                        failure_kind = {
+                            408: "model_timeout",
+                            504: "model_timeout",
+                            429: "rate_limited",
+                            502: "provider_unavailable",
+                            503: "provider_unavailable",
+                        }.get(status_code, failure_kind)
                     yield {
                         "event": "meta",
                         "type": "model_fallback",
+                        "failure_kind": failure_kind,
                         "from_model": candidate_payload.get("model"),
                         "model_used": candidate_payload.get("model"),
                         "message": event["message"],
@@ -364,6 +375,7 @@ class OpenRouterClient:
                             yield {
                                 "event": "meta",
                                 "type": "empty_reply_retry",
+                                "failure_kind": "empty_reply",
                                 "from_model": state.model_used,
                                 "message": "Model returned no visible assistant text; trying fallback if available.",
                                 "usage_attempt": extra_usage[-1],

@@ -363,6 +363,7 @@ async def test_stream_chat_completion_retries_provider_error_before_tokens(
     assert events[1] == {
         "event": "meta",
         "type": "model_fallback",
+        "failure_kind": "upstream_error",
         "from_model": "bad-primary",
         "model_used": "bad-primary",
         "message": "provider stream error",
