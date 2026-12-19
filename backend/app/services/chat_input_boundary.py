@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import re
-import zlib
 from pathlib import Path
-from zipfile import ZipFile, ZipInfo
 
 from fastapi import HTTPException
-
-from app.ingestion.text_extractors import extract_text_with_metadata
 
 _CREDENTIAL_PATTERNS = (
     re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"),
@@ -20,15 +16,77 @@ _CREDENTIAL_PATTERNS = (
     re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE),
 )
 _AUTH = re.compile(r"\b(?:Bearer|Basic)\s+([A-Za-z0-9_./+=~-]{12,})", re.IGNORECASE)
-_LITERAL = re.compile(
-    r"""(?im)\b(?:[a-z][a-z0-9]*_)?(?:api[_-]?key|access[_-]?token|auth[_-]?token|service[_-]?token|"""
-    r"""client[_-]?secret|password|passwd|private[_-]?key|secret[_-]?key)["']?\s*[:=]\s*"""
-    r"""["']?([A-Za-z0-9_!#$%&*+./=@~-]{8,})(?=["'\s,;}\]]|$)"""
-)
 _SAFE_PLACEHOLDER = re.compile(
     r"(?i)^(?:redacted|placeholder|replace[_-]?me|change[_-]?me|example|your[_-](?:api[_-]key|access[_-]token|token|password|secret))$"
 )
-_REFERENCE_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:KEY|TOKEN|SECRET|PASSWORD)")
+_ASSIGNMENT_SEPARATOR = re.compile(r"[:=]")
+_LABEL_VARIANTS = frozenset(
+    {left + glue + right for left, right in (
+        ("api", "key"), ("access", "token"), ("auth", "token"), ("service", "token"),
+        ("client", "secret"), ("private", "key"), ("secret", "key"),
+    ) for glue in ("", "_", "-")}
+    | {"password", "passwd"}
+)
+_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+_VALUE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_!#$%&*+./=@~-")
+_REFERENCE_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_REFERENCE_SUFFIXES = {"KEY", "TOKEN", "SECRET", "PASSWORD"}
+
+
+def _is_reference_name(value: str) -> bool:
+    # Parse whole underscore-delimited components in a single direction.
+    stem, separator, suffix = value.rpartition("_")
+    return bool(
+        separator and suffix in _REFERENCE_SUFFIXES and stem and "A" <= stem[0] <= "Z"
+        and all(part and set(part) <= _REFERENCE_CHARS for part in stem.split("_"))
+    )
+
+
+def _is_credential_label(label: str) -> bool:
+    label = label.lower()
+    if label in _LABEL_VARIANTS:
+        return True
+    # Preserve the single alphanumeric prefix convention, plus the original
+    # word-boundary match after a hyphen.
+    prefix, glue, end = label.partition("_")
+    return (
+        bool(glue and end in _LABEL_VARIANTS and prefix and "a" <= prefix[0] <= "z" and prefix.isalnum())
+        or any(label.endswith("-" + candidate) for candidate in _LABEL_VARIANTS)
+    )
+
+
+def _literal_has_material(text: str) -> bool:
+    # Start at real separators, then inspect the nearby label and value. Do
+    # not restart a backtracking expression at every possible label position.
+    value_run_end = 0
+    for separator in _ASSIGNMENT_SEPARATOR.finditer(text):
+        end = separator.start()
+        while end and text[end - 1].isspace():
+            end -= 1
+        if end and text[end - 1] in "\"'":
+            end -= 1
+        start = end
+        while start and text[start - 1] in _LABEL_CHARS:
+            start -= 1
+        if start and text[start - 1].isalnum():
+            continue
+        if not _is_credential_label(text[start:end]):
+            continue
+        first = separator.end()
+        while first < len(text) and text[first].isspace():
+            first += 1
+        if first < len(text) and text[first] in "\"'":
+            first += 1
+        last = max(first, value_run_end)
+        while last < len(text) and text[last] in _VALUE_CHARS:
+            last += 1
+        value_run_end = last
+        if last - first < 8 or (last < len(text) and not (text[last].isspace() or text[last] in "\"',;}]")):
+            continue
+        value = text[first:last]
+        if not (_SAFE_PLACEHOLDER.fullmatch(value) or _is_reference_name(value)):
+            return True
+    return False
 
 
 def _header_has_material(value: str) -> bool:
@@ -42,10 +100,7 @@ def require_credential_free(*texts: str) -> None:
     for text in texts:
         if any(pattern.search(text) for pattern in _CREDENTIAL_PATTERNS) or any(
             _header_has_material(value) for value in _AUTH.findall(text)
-        ) or any(
-            not (_SAFE_PLACEHOLDER.fullmatch(value) or _REFERENCE_NAME.fullmatch(value))
-            for value in _LITERAL.findall(text)
-        ):
+        ) or _literal_has_material(text):
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -71,54 +126,21 @@ def upload_cannot_be_screened() -> HTTPException:
         status_code=422,
         detail={
             "code": "hive_upload_not_scannable",
-            "message": "HIVE could not screen the complete upload. Use redacted UTF-8 text, a text-only PDF, or a scannable office document.",
+            "message": "HIVE could not screen the complete upload. Use redacted UTF-8 text or a text-only PDF. ZIP and Office archives are not accepted in ordinary chat.",
         },
     )
 
 
-_ARCHIVE_READ_CHUNK = 64 * 1024
+_ZIP_SUFFIXES = {".zip", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".epub"}
+_ZIP_SIGNATURES = {b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"}
 
 
-def _read_member_bounded(
-    archive: ZipFile,
-    member: ZipInfo,
-    *,
-    member_limit: int,
-    remaining_limit: int,
-) -> tuple[bytes, int]:
-    """Read one member through EOF under incremental per-member and total caps.
-
-    Decompressed bytes are counted as they arrive, so a member cannot force the
-    process to buffer beyond the applicable cap before it is rejected.
-    """
-    chunks: list[bytes] = []
-    total = 0
-    crc = 0
-    allowed_total = min(member_limit, remaining_limit)
-    with archive.open(member) as content:
-        while True:
-            lookahead = allowed_total + 1 - total
-            if lookahead <= 0:
-                raise upload_cannot_be_screened()
-            chunk = content.read(min(_ARCHIVE_READ_CHUNK, lookahead))
-            if not chunk:
-                break
-            if total + len(chunk) > allowed_total:
-                raise upload_cannot_be_screened()
-            total += len(chunk)
-            crc = zlib.crc32(chunk, crc)
-            chunks.append(chunk)
-    if total != member.file_size or crc != member.CRC:
-        raise upload_cannot_be_screened()
-    return b"".join(chunks), total
-
-
-def _screen_utf8(data: bytes, *, allow_blank: bool = False) -> None:
+def _screen_utf8(data: bytes) -> None:
     try:
         decoded = data.decode("utf-8-sig")
     except UnicodeError:
         raise upload_cannot_be_screened() from None
-    if (not allow_blank and not decoded.strip()) or any(
+    if not decoded.strip() or any(
         ord(char) < 32 and char not in "\n\r\t\f" for char in decoded
     ):
         raise upload_cannot_be_screened()
@@ -127,49 +149,18 @@ def _screen_utf8(data: bytes, *, allow_blank: bool = False) -> None:
 
 def screen_chat_upload(
     path: Path, *, filename: str, pdf_max_pages: int, max_chars: int,
-    max_archive_files: int, max_archive_bytes: int,
 ) -> None:
     """Screen bounded, readable uploads without creating durable scan artefacts."""
     require_credential_free(filename)
-    suffix = path.suffix.lower()
+    suffix = Path(filename).suffix.lower()
     try:
-        if suffix in {".zip", ".docx", ".xlsx"}:
-            # Inspect every member rather than treating a file preview as a full scan.
-            # Opaque/binary entries are not accepted into ordinary chat uploads.
-            with ZipFile(path) as archive:
-                members = [part for part in archive.infolist() if not part.is_dir()]
-                if not 0 < len(members) <= max_archive_files:
-                    raise upload_cannot_be_screened()
-                # The ZIP directory's declared byte count is not trusted: consume
-                # each member through EOF, enforce the actual decompressed-byte
-                # cap as bytes arrive, and reject any member whose actual length
-                # or CRC disagrees with its metadata before admitting the archive.
-                member_limit = min(max_archive_bytes, 4 * 1024 * 1024)
-                total_limit = min(max_archive_bytes, 16 * 1024 * 1024)
-                decompressed_total = 0
-                screened: list = []
-                for part in members:
-                    data, total = _read_member_bounded(
-                        archive,
-                        part,
-                        member_limit=member_limit,
-                        remaining_limit=total_limit - decompressed_total,
-                    )
-                    decompressed_total += total
-                    screened.append((part, data))
-                for part, data in screened:
-                    require_credential_free(part.filename)
-                    if part.flag_bits & 1 or Path(part.filename).suffix.lower() in {
-                        ".svg", ".zip", ".docx", ".xlsx", ".pdf",
-                    }:
-                        raise upload_cannot_be_screened()
-                    _screen_utf8(data, allow_blank=True)
-            if suffix != ".zip":
-                extracted = extract_text_with_metadata(path, max_chars=max_chars)
-                if extracted.truncated or not extracted.text.strip():
-                    raise upload_cannot_be_screened()
-                require_credential_free(extracted.text)
-            return
+        # Do not use ZIP directory sizes to conclude that the decompressor
+        # examined all member content. Restrict new uploads until complete
+        # archive validation is independently established.
+        with path.open("rb") as source:
+            signature = source.read(4)
+        if suffix in _ZIP_SUFFIXES or signature in _ZIP_SIGNATURES:
+            raise upload_cannot_be_screened()
 
         if suffix != ".pdf":
             if suffix == ".svg":

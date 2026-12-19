@@ -189,32 +189,19 @@ def test_upload_base64_rejects_invalid_payload(monkeypatch, tmp_path):
     assert response.status_code == 400
 
 
-def test_upload_base64_zip_and_inspect(monkeypatch, tmp_path):
-    import base64
-    import io
+def test_stored_zip_can_still_be_inspected(monkeypatch, tmp_path):
     import zipfile
+
+    from app.storage.local_blob import LocalBlobStorage
 
     monkeypatch.chdir(tmp_path)
     client = TestClient(app)
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
+    source = tmp_path / "sample.zip"
+    with zipfile.ZipFile(source, "w") as archive:
         archive.writestr("folder/a.txt", "hello")
         archive.writestr("folder/b.txt", "world")
-
-    response = client.post(
-        "/v1/files/upload-base64",
-        json={
-            "filename": "sample.zip",
-            "content_type": "application/zip",
-            "content_base64": base64.b64encode(buffer.getvalue()).decode("ascii"),
-        },
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    key = body["file"]["object_key"]
-    assert body["file"]["zip_member_count"] == 2
-    assert body["file"]["supported_for_text"] is False
+    key = "uploads/legacy-sample.zip"
+    LocalBlobStorage().put_file(source, key, content_type="application/zip")
 
     inspect_response = client.get("/v1/files/zip/inspect", params={"key": key})
 

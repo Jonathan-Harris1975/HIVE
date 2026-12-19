@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import UploadFile
 
 from app.core.config import Settings
-from app.ingestion.text_extractors import chunk_text, extract_text_with_metadata
+from app.ingestion.text_extractors import SUPPORTED_TEXT_SUFFIXES, chunk_text, extract_text_with_metadata
 from app.ingestion.upload_validation import validate_upload_content
 from app.ingestion.zip_ingestion import inspect_zip
 from app.services.chat_input_boundary import screen_chat_upload
@@ -66,6 +66,19 @@ def _store_path(
 def _safe_original_name(filename: str | None, fallback: str = "upload.txt") -> str:
     name = Path(filename or fallback).name.strip()
     return name or fallback
+
+
+# Select the output from trusted constants; never return user-controlled bytes
+# as a temporary file suffix. Keep decoder selection for supported file types.
+_STAGING_SUFFIXES = frozenset(SUPPORTED_TEXT_SUFFIXES) | {".zip"}
+
+
+def _staging_suffix(original_name: str) -> str:
+    suffix = Path(original_name).suffix.lower()
+    for trusted_suffix in _STAGING_SUFFIXES:
+        if suffix == trusted_suffix:
+            return trusted_suffix
+    return ".bin"
 
 
 def _human_readable_object_key(file_id: str, original_name: str) -> str:
@@ -122,10 +135,7 @@ def ingest_bytes_content(
 
     file_id = str(uuid.uuid4())
     original_name = _safe_original_name(filename, fallback=fallback_name)
-    suffix = Path(original_name).suffix.lower()
-    # Do not let a user-controlled filename influence the temporary file path.
-    if suffix and not re.fullmatch(r"\.[a-z0-9]+", suffix):
-        suffix = ".bin"
+    suffix = _staging_suffix(original_name)
     resolved_content_type = content_type or mimetypes.guess_type(original_name)[0]
     validate_upload_content(filename=original_name, content_type=resolved_content_type, data=data)
     object_key = _human_readable_object_key(file_id, original_name)
@@ -162,7 +172,7 @@ async def ingest_upload(
 ) -> IngestionResult:
     file_id = str(uuid.uuid4())
     original_name = _safe_original_name(upload.filename, fallback="upload.bin")
-    suffix = Path(original_name).suffix.lower()
+    suffix = _staging_suffix(original_name)
     content_type = upload.content_type or mimetypes.guess_type(original_name)[0]
     object_key = _human_readable_object_key(file_id, original_name)
 
@@ -215,8 +225,6 @@ def _ingest_path(
             temp_path, filename=original_name,
             pdf_max_pages=settings.document_extract_pdf_max_pages,
             max_chars=settings.document_extract_max_chars,
-            max_archive_files=settings.max_zip_files,
-            max_archive_bytes=settings.max_zip_uncompressed_bytes,
         )
     suffix = Path(original_name).suffix.lower()
     digest = sha256_file(temp_path)

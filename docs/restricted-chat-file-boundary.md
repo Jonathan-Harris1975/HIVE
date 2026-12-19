@@ -10,8 +10,11 @@ Interactive streaming, file questions and generated conversation titles reject
 recognisable credentials before the model request. New uploads are screened
 before durable storage; indexing and retrieval also reject recognisable
 credential material before embedding or inference. Unsupported, opaque, nested
-or incompletely extracted uploads are refused. A readable UTF-8 export or a
-text-only PDF within the supported bounds is the simplest option. Upload handling
+or incompletely extracted uploads are refused. Ordinary chat does not accept new
+ZIP-based uploads, including DOCX and XLSX: a bounded archive reader alone
+does not establish that all member data was reviewed. Export redacted text,
+CSV, or a text-only PDF within the supported bounds. Guarded inspection of
+previously stored archives and separate repository intake are unchanged. Upload handling
 can briefly stage bytes during parsing, but deletes staging files. No audit
 result includes a detected credential value or a parsing exception. This does
 not change production AIMS, RAMS or MAST routes.
