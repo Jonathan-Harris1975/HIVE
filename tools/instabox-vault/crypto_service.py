@@ -14,6 +14,7 @@ import time
 from custody_client import Custody, CustodyUnavailable, HOST as CUSTODY_HOST, check_bytes
 from ingestion_claims import IngestionClaims, ClaimUnavailable, ID, TOKEN, TTL, MAX_CIPHERTEXT, json_bytes
 from vault import Denied, FINGERPRINT, descriptor, gpg, private_directory
+from provenance_attestation import AttestationUnavailable, enrolled_attestor
 
 ROUTE = b"/v1/seal-and-store"
 BINARY = b"application/octet-stream"
@@ -150,20 +151,23 @@ async def collect(receive, length):
     return bytes(data)
 
 
-async def reply(send, status, raw, proof=None):
+async def reply(send, status, raw, proof=None, attestation=None):
     headers = [(b"content-type", JSON), (b"content-length", str(len(raw)).encode("ascii")),
                (b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff")]
     if proof:
         headers.append((b"x-vault-receipt-proof", proof.encode("ascii")))
+    if attestation:
+        headers.append((b"x-vault-provenance-proof", attestation.encode("ascii")))
     async with asyncio.timeout(5):
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": raw})
 
 
 class CryptoService:
-    def __init__(self, config, clock=time.time):
+    def __init__(self, config, clock=time.time, *, attestor=None):
         self.config = config
         self.clock = clock
+        self.attestor = attestor
         self.busy = False
 
     @staticmethod
@@ -185,6 +189,11 @@ class CryptoService:
             raise CustodyUnavailable("Unavailable")
         engine.verify(restored)
         return {**receipt, "status": "sealed_stored_restored"}
+
+    def run_ingestion(self, gate, engine, custody, claims, job, issued, clear):
+        result = self.process(gate, engine, custody, claims, job, issued, clear)
+        attestation = self.attestor.attest(result, int(self.clock())) if self.attestor is not None else None
+        return result, attestation
 
     def clear_inflight(self, task):
         if not task.cancelled():
@@ -217,14 +226,15 @@ class CryptoService:
         self.busy = True
         task = None
         signed = None
+        attestation = None
         try:
             clear = await collect(receive, length)
             if (not int(issued) <= int(self.clock()) < int(issued) + TTL
                     or not hmac.compare_digest(gate.request_proof(job, issued, clear), proof)):
                 raise Rejected(401)
             task = asyncio.create_task(asyncio.to_thread(
-                self.process, gate, engine, custody, claims, job, issued, clear))
-            result = await asyncio.shield(task)
+                self.run_ingestion, gate, engine, custody, claims, job, issued, clear))
+            result, attestation = await asyncio.shield(task)
             raw = json_bytes(result)
             if len(raw) > MAX_MESSAGE:
                 raise ValueError("Unavailable")
@@ -235,7 +245,8 @@ class CryptoService:
         except TimeoutError:
             code = 408 if task is None else 503
             response = code, FAIL[code]
-        except (OSError, ValueError, TypeError, CustodyUnavailable, ClaimUnavailable, Denied, subprocess.SubprocessError):
+        except (OSError, ValueError, TypeError, CustodyUnavailable, ClaimUnavailable, Denied,
+                AttestationUnavailable, subprocess.SubprocessError):
             response = 503, FAIL[503]
         finally:
             if task is not None and not task.done():
@@ -244,9 +255,23 @@ class CryptoService:
                 task.add_done_callback(self.clear_inflight)
             else:
                 self.busy = False
-        await reply(send, *response, proof=signed)
+        await reply(send, *response, proof=signed, attestation=attestation if signed else None)
+
+
+def make_app(env):
+    config = settings(env)
+    attestor = None
+    if config is not None and env.get("HIVE_VAULT_PROVENANCE_ATTESTATION_ENABLED") == "1":
+        gate = config[0]
+        try:
+            attestor = enrolled_attestor(env, instance=gate.instance, producer=gate.producer)
+        except AttestationUnavailable:
+            # Do not report a publishable success without the opted-in
+            # attestation. No auto-generated or legacy signing fallback.
+            return CryptoService(None)
+    return CryptoService(config, attestor=attestor)
 
 
 if __name__ == "crypto_service":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    app = CryptoService(settings(os.environ))
+    app = make_app(os.environ)
