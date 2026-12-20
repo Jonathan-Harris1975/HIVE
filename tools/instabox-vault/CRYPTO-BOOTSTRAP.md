@@ -49,8 +49,9 @@ that must remain online.
   snapshot exists. Verify no plaintext/key snapshots, crash collectors,
   script tracing or privileged shared UID, and fail rather than adding
   privileges or using an ordinary disk to make it work. Ciphertext
-  provenance and browser signer keys are separate purposes and are not
-  bootstrapped here.
+  provenance and browser signer keys are separate purposes. The optional
+  provenance signer hand-off below is separate from both GnuPG and the
+  browser signer. The browser signing key never belongs in this process.
 
 Choose the isolated `crypto-service-bootstrap` Docker target explicitly
 and set `HIVE_VAULT_GPG_BOOTSTRAP_ENABLED=1` before it will import. The
@@ -63,6 +64,34 @@ application role and route activation flags. No public route is added. Once serv
 its GnuPG agents and removes its verified tmpfs homes as a best effort.
 An uncatchable kill cannot run cleanup and must be covered by provider
 container teardown; verify that before production use.
+
+## Separate verified custody signer (optional, default off)
+
+Only the isolated, immutable prebuilt crypto image may opt in with
+`HIVE_VAULT_PROVENANCE_SIGNER_BOOTSTRAP_ENABLED=1`, crypto enabled, and
+attestation enabled. Also pin `HIVE_VAULT_PROVENANCE_KEY_ID` and the exact
+lowercase public Ed25519 `HIVE_VAULT_PROVENANCE_PUBLIC_KEY` (32 bytes in hex).
+The independently verified writer receives only that public pin; the
+producer receives neither key. Never reuse the browser signing key.
+
+The one separate Koyeb runtime secret reference
+`HIVE_VAULT_PROVENANCE_SIGNER_PKCS8_B64` is canonical base64 of exactly
+48 bytes of Ed25519 PKCS#8 DER. Do not expose it as a Git/Docker build
+variable, CLI argument, checked-in file, shell transcript or log. Use the
+approved provider's encrypted runtime secret injection directly; this is
+not a substitute for checking its host-admin and lifecycle trust. If
+actual deployment cannot prove a trusted prebuilt-image runtime-only
+secret path, leave this option off.
+
+The runtime verifies the private key's exact public pin before writing
+to an exclusive mode-0400 file in a mode-0700 directory inside this
+boot's verified no-swap tmpfs. The serving process is replaced with
+`execve` and never inherits the injected key bytes. It verifies the same
+fresh mount, file shape and public pin before serving. Every start
+creates a separate tree; active signers cannot fall back to stale files
+or the previously supported external mount. Graceful cleanup removes
+only this boot's verified tree. Provider teardown after an uncatchable
+kill and host-level memory safety still require independent evidence.
 
 ## Evidence required
 

@@ -21,10 +21,15 @@ import time
 if sys.flags.isolated:
     sys.path.insert(0, "/opt/vault")
 
-from vault import Denied, FINGERPRINT, SAFE_ENV, gpg, private_directory  # noqa: E402
+from provenance_attestation import (  # noqa: E402
+    ATTEST_ENABLE, BOOT_DECRYPT_HOME, BOOT_KEY_DIR, BOOT_MARKER, BOOT_PREFIX,
+    BOOT_PUBLIC_HOME, BOOT_ROOT, BOOT_SIGNER_ENABLE, BOOT_SIGNER_MATERIAL,
+    KEYFILE, SIGNER_KID, SIGNER_PIN, AttestationUnavailable, signer_identity, verified_signer_key,
+)
+from vault import Denied, FINGERPRINT, SAFE_ENV, bounded_read, gpg, private_directory  # noqa: E402
 
-SHM = Path("/dev/shm")
-PREFIX = "hive-vault-crypto-"
+SHM = BOOT_ROOT
+PREFIX = BOOT_PREFIX
 PYTHON = "/usr/local/bin/python"
 ENTRY = "/opt/vault/crypto_bootstrap.py"
 ENABLE = "HIVE_VAULT_GPG_BOOTSTRAP_ENABLED"
@@ -32,10 +37,10 @@ PUBLIC_EXPORT = "HIVE_VAULT_GPG_PUBLIC_EXPORT_B64"
 SECRET_EXPORT = "HIVE_VAULT_GPG_SECRET_SUBKEY_EXPORT_B64"
 PRIMARY = "HIVE_VAULT_GPG_PRIMARY_FINGERPRINT"
 RECIPIENT = "HIVE_VAULT_ENCRYPTION_FINGERPRINT"
-PUBLIC_HOME = "HIVE_VAULT_ENCRYPTION_KEYRING"
-SECRET_HOME = "HIVE_VAULT_DECRYPTION_KEYRING"
-MARKER = "HIVE_VAULT_BOOTSTRAPPED"
-MATERIAL = (PUBLIC_EXPORT, SECRET_EXPORT)
+PUBLIC_HOME = BOOT_PUBLIC_HOME
+SECRET_HOME = BOOT_DECRYPT_HOME
+MARKER = BOOT_MARKER
+MATERIAL = (PUBLIC_EXPORT, SECRET_EXPORT, BOOT_SIGNER_MATERIAL)
 MAX_INPUT = 64 * 1024
 SANDBOX_PROBE = b"hive-vault disposable keyring bootstrap probe"
 # Explicitly projected crypto/owner service settings. Provider/build, browser
@@ -45,7 +50,7 @@ CRYPTO_ENV = {
     "HIVE_VAULT_CRYPTO_CALLER_TOKEN", "HIVE_VAULT_CRYPTO_REQUEST_HMAC", "HIVE_VAULT_CRYPTO_RESPONSE_HMAC",
     "HIVE_VAULT_TRANSPORT_CALLER_TOKEN", "HIVE_VAULT_INGESTION_CLAIM_HOST", "HIVE_VAULT_INGESTION_CLAIM_TOKEN",
     "HIVE_VAULT_INGESTION_CF_ACCESS_ID", "HIVE_VAULT_INGESTION_CF_ACCESS_SECRET",
-    "HIVE_VAULT_PROVENANCE_ATTESTATION_ENABLED", "HIVE_VAULT_PROVENANCE_KEY_ID", "HIVE_VAULT_PROVENANCE_PUBLIC_KEY",
+    ATTEST_ENABLE, SIGNER_KID, SIGNER_PIN, BOOT_SIGNER_ENABLE,
 }
 OWNER_ENV = {
     "HIVE_VAULT_PRIVATE_OWNER_DELIVERY_ENABLED", "HIVE_VAULT_EXPORT_CLAIMS_ENABLED",
@@ -222,6 +227,51 @@ def cleanup(root, homes):
     shutil.rmtree(root, ignore_errors=True)
 
 
+def stage_signer(root, env, prove):
+    if env.get(BOOT_SIGNER_ENABLE, "0") not in {"0", "1"}:
+        fail()
+    if env.get(BOOT_SIGNER_ENABLE) != "1":
+        # Do not inadvertently start with a secret wired to the inactive role.
+        if BOOT_SIGNER_MATERIAL in env:
+            fail()
+        return
+    if env.get(ATTEST_ENABLE) != "1" or env.get("HIVE_VAULT_CRYPTO_SERVICE_ENABLED") != "1":
+        fail()
+    _, public = signer_identity(env)
+    encoded = env.get(BOOT_SIGNER_MATERIAL)
+    if type(encoded) is not str or len(encoded) != 64:
+        fail()
+    key = verified_signer_key(transfer_material(encoded), public)
+    directory = root / BOOT_KEY_DIR
+    directory.mkdir(mode=0o700)
+    private_directory(directory)
+    prove(directory)
+    path = directory / KEYFILE
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o400)
+    with os.fdopen(fd, "wb") as output:
+        # The final pathname did not exist before the exclusive creation.
+        # Check its deepest mount before writing any key bytes.
+        prove(path)
+        if output.write(key) != len(key):
+            fail()
+
+
+def verify_staged_signer(root, env, prove):
+    if env.get(BOOT_SIGNER_ENABLE) != "1":
+        return
+    if env.get(ATTEST_ENABLE) != "1" or env.get("HIVE_VAULT_CRYPTO_SERVICE_ENABLED") != "1":
+        fail()
+    _, public = signer_identity(env)
+    directory = private_directory(root / BOOT_KEY_DIR)
+    path = directory / KEYFILE
+    for item in (directory, path):
+        prove(item)
+    props = path.lstat()
+    if props.st_mode & 0o777 != 0o400 or props.st_nlink != 1:
+        fail()
+    verified_signer_key(bounded_read(path, 48), public)
+
+
 def prepare(env, *, stage=None, runner=gpg):
     """Create fresh private homes; stage is injected only for synthetic tests."""
     if env.get(ENABLE) != "1":
@@ -247,8 +297,9 @@ def prepare(env, *, stage=None, runner=gpg):
         runner(public, ["--import"], transfer_material(env.get(PUBLIC_EXPORT)))
         runner(secret, ["--import"], transfer_material(env.get(SECRET_EXPORT)))
         assert_keys(public, secret, primary, recipient, runner=runner)
+        stage_signer(root, env, prove)
         return root, tuple(homes), clean_env(env, public, secret)
-    except (OSError, Denied, BootstrapDenied, ValueError, KeyError, subprocess.SubprocessError):
+    except (OSError, Denied, BootstrapDenied, AttestationUnavailable, ValueError, KeyError, subprocess.SubprocessError):
         cleanup(root, homes)
         fail()
 
@@ -267,6 +318,7 @@ def serve(env):
         require_ram(filesystem)
     try:
         assert_keys(pub, sec, *identities(env))
+        verify_staged_signer(common, env, require_ram)
         import uvicorn
         uvicorn.run("private_app:app", app_dir="/opt/vault", host="0.0.0.0", port=8000, http="h11",
                     h11_max_incomplete_event_size=8192, workers=1, ws="none", proxy_headers=False,
@@ -295,7 +347,7 @@ def main():
         except OSError:
             cleanup(root, homes)
             fail()
-    except (BootstrapDenied, OSError, Denied, KeyError, ValueError, subprocess.SubprocessError):
+    except (BootstrapDenied, OSError, Denied, AttestationUnavailable, KeyError, ValueError, subprocess.SubprocessError):
         print("Private crypto keyring bootstrap unavailable", file=sys.stderr)
         return 1
     return 1

@@ -54,16 +54,17 @@ mismatching ciphertext or uncertain result is not success.
 ## Crypto signer custody
 
 Keep `HIVE_VAULT_PROVENANCE_ATTESTATION_ENABLED` off until accepted. The signer
-requires pre-provisioned `HIVE_VAULT_PROVENANCE_KEY_ID` and
+requires a separately provisioned `HIVE_VAULT_PROVENANCE_KEY_ID` and
 `HIVE_VAULT_PROVENANCE_PUBLIC_KEY` (64 hex characters). That public key is also
-pinned in the verifier—only the public key. The crypto UID can read exactly
-`/dev/shm/hive-vault-provenance/signer.pkcs8.der`, a private canonical Ed25519
-PKCS#8 key provided by the reviewed supervisor. Verify the deepest mount for
-both directory and key is actually tmpfs and the exact public key derives
-from it. No auto-generation, key argument/environment injection, persistent
-key file, reuse of GnuPG/owner signing materials, or fallback. The separate
-restart-safe custody bootstrap must be approved and verified; this module
-deliberately does not provision it.
+pinned in the verifier—only the public key. Choose either the separately reviewed external supervisor mount at
+`/dev/shm/hive-vault-provenance/signer.pkcs8.der` with the bootstrap flag off,
+or the explicit isolated bootstrap hand-off in
+[CRYPTO-BOOTSTRAP.md](../../CRYPTO-BOOTSTRAP.md). Both require the raw DER
+to derive the exact public pin. The bootstrap path reads only its own
+fresh verified tmpfs directory, never falls back to a prior mount, and
+removes the injected secret from the serving environment via exec.
+No automatic key generation, persistent key file, or reuse of
+GnuPG/owner signing materials is supported.
 
 Out-of-band snapshot/swap/core-dump and host-admin exposure controls still
 matter on managed compute. No service should claim a permanent key can be

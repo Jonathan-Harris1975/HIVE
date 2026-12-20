@@ -21,6 +21,18 @@ STATUS = "sealed_stored_restored"
 TTL = 90
 ROOT = Path("/dev/shm/hive-vault-provenance")
 KEYFILE = "signer.pkcs8.der"
+BOOT_SIGNER_ENABLE = "HIVE_VAULT_PROVENANCE_SIGNER_BOOTSTRAP_ENABLED"
+BOOT_SIGNER_MATERIAL = "HIVE_VAULT_PROVENANCE_SIGNER_PKCS8_B64"
+ATTEST_ENABLE = "HIVE_VAULT_PROVENANCE_ATTESTATION_ENABLED"
+SIGNER_KID = "HIVE_VAULT_PROVENANCE_KEY_ID"
+SIGNER_PIN = "HIVE_VAULT_PROVENANCE_PUBLIC_KEY"
+BOOT_ROOT = Path("/dev/shm")
+BOOT_PREFIX = "hive-vault-crypto-"
+BOOT_KEY_DIR = "provenance"
+BOOT_MARKER = "HIVE_VAULT_BOOTSTRAPPED"
+BOOT_PUBLIC_HOME = "HIVE_VAULT_ENCRYPTION_KEYRING"
+BOOT_DECRYPT_HOME = "HIVE_VAULT_DECRYPTION_KEYRING"
+OWNER_PIN = "HIVE_VAULT_BROWSER_APPROVAL_PUBLIC_KEY"
 RAW_PUBLIC = re.compile(r"[0-9a-f]{64}")
 PKCS8 = bytes.fromhex("302e020100300506032b657004220420")
 GPG_OPENSSL_ENV = {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin"}
@@ -117,25 +129,59 @@ class Attestor:
             unavailable()
 
 
+def signer_identity(env):
+    kid = env.get(SIGNER_KID)
+    public = env.get(SIGNER_PIN)
+    owner_pin = env.get(OWNER_PIN)
+    if (type(kid) is not str or not KID.fullmatch(kid)
+            or type(public) is not str or not RAW_PUBLIC.fullmatch(public)
+            or (type(owner_pin) is str and public == owner_pin.lower())):
+        unavailable()
+    return kid, public
+
+
+def verified_signer_key(key, public):
+    # Raw key identity must be exact. DER with extra/alternate structures,
+    # PEM, encrypted bytes or another algorithm cannot reach signer use.
+    if (type(key) is not bytes or len(key) != 48 or not key.startswith(PKCS8)
+            or type(public) is not str or not RAW_PUBLIC.fullmatch(public)
+            or not hmac.compare_digest(openssl_with_memory(key), ED25519_SPKI + bytes.fromhex(public))):
+        unavailable()
+    return key
+
+
+def signer_directory(env):
+    if env.get(BOOT_SIGNER_ENABLE, "0") not in {"0", "1"}:
+        unavailable()
+    if env.get(BOOT_SIGNER_ENABLE) != "1":
+        return ROOT
+    if env.get(BOOT_MARKER) != "1" or BOOT_SIGNER_MATERIAL in env:
+        unavailable()
+    public, decrypt = Path(env[BOOT_PUBLIC_HOME]), Path(env[BOOT_DECRYPT_HOME])
+    common = public.parent
+    if (common != decrypt.parent or common.parent != BOOT_ROOT or not common.name.startswith(BOOT_PREFIX)
+            or public.name != "public" or decrypt.name != "decrypt"):
+        unavailable()
+    private_directory(common)
+    return common / BOOT_KEY_DIR
+
+
 def enrolled_attestor(env, *, instance, producer):
     """Only a pre-provisioned, reviewed private RAM-backed custody handoff."""
     try:
-        kid = env["HIVE_VAULT_PROVENANCE_KEY_ID"]
-        public = env["HIVE_VAULT_PROVENANCE_PUBLIC_KEY"]
-        if (not KID.fullmatch(kid) or not RAW_PUBLIC.fullmatch(public)
-                or not ID.fullmatch(instance)
-                or public == env.get("HIVE_VAULT_BROWSER_APPROVAL_PUBLIC_KEY")):
+        kid, public = signer_identity(env)
+        if not ID.fullmatch(instance):
             unavailable()
-        root = private_directory(ROOT)
+        root = private_directory(signer_directory(env))
         path = root / KEYFILE
         mountinfo = Path("/proc/self/mountinfo").read_text(encoding="ascii")
         if not on_tmpfs(root, mountinfo) or not on_tmpfs(path, mountinfo):
             unavailable()
-        key = bounded_read(path, 48)
-        if len(key) != 48 or not key.startswith(PKCS8):
-            unavailable()
-        if not hmac.compare_digest(openssl_with_memory(key), ED25519_SPKI + bytes.fromhex(public)):
-            unavailable()
+        if env.get(BOOT_SIGNER_ENABLE) == "1":
+            entry = path.lstat()
+            if entry.st_nlink != 1 or entry.st_mode & 0o777 != 0o400:
+                unavailable()
+        key = verified_signer_key(bounded_read(path, 48), public)
         return Attestor(key, instance, producer, kid)
     except (Denied, OSError, KeyError, ValueError, TypeError):
         unavailable()
