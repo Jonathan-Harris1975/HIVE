@@ -16,7 +16,12 @@ import sys
 import tempfile
 import time
 
-from vault import Denied, FINGERPRINT, SAFE_ENV, gpg, private_directory
+# Python -I intentionally omits the script directory; admit only the
+# fixed root-owned image code path, not cwd, PYTHONPATH, or a request path.
+if sys.flags.isolated:
+    sys.path.insert(0, "/opt/vault")
+
+from vault import Denied, FINGERPRINT, SAFE_ENV, gpg, private_directory  # noqa: E402
 
 SHM = Path("/dev/shm")
 PREFIX = "hive-vault-crypto-"
