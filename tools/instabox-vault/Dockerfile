@@ -50,7 +50,7 @@ FROM crypto-service AS crypto-service-bootstrap
 COPY crypto_bootstrap.py /opt/vault/
 ENTRYPOINT ["python", "-I", "-B", "/opt/vault/crypto_bootstrap.py"]
 
-FROM python-base AS transport
+FROM python-base AS transport-runtime
 # hadolint ignore=DL3008
 USER root
 RUN apt-get update \
@@ -69,3 +69,28 @@ ENTRYPOINT ["python", "-I", "-B", "-m", "uvicorn", "--app-dir", "/opt/vault", \
             "--workers", "1", "--ws", "none", "--no-proxy-headers", "--no-access-log", \
             "--limit-concurrency", "8", "--timeout-keep-alive", "2", \
             "transport_service:app"]
+
+# Separate, intentionally opt-in target; default and deployed stock remain below.
+FROM python-base AS cloudflared-build
+ARG TARGETARCH
+COPY deployment/fetch_cloudflared.py /build/
+RUN test "$TARGETARCH" = amd64 \
+    && python -I -B /build/fetch_cloudflared.py
+
+FROM transport-runtime AS transport-with-tunnel
+USER root
+# Install only the standard Debian privilege-drop utility; never configure SUID or file caps.
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends util-linux \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* \
+    && test -x /usr/bin/setpriv
+COPY --from=cloudflared-build /opt/vault-tunnel/cloudflared /opt/vault-tunnel/cloudflared
+COPY release_tunnel_supervisor.py /opt/vault/
+ENV HIVE_VAULT_RELEASE_TUNNEL_ENABLED=0
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["python", "-I", "-B", "/opt/vault/release_tunnel_supervisor.py"]
+
+# Preserve existing tag and default Docker build behavior.
+FROM transport-runtime AS transport

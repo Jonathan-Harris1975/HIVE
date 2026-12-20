@@ -44,6 +44,7 @@ jobs:
           python3 -B test_provenance_attestation.py
           python3 -B test_crypto_bootstrap.py
           python3 -B test_crypto_bootstrap_real.py
+          python3 -B test_release_tunnel.py
           node --test deployment/claim-ledger/test_worker.mjs deployment/ingestion-ledger/test_worker.mjs deployment/verified-provenance/test_worker.mjs
 
   images:
@@ -96,3 +97,29 @@ jobs:
             handle=""
             test "$denied" = 1
           done
+      - name: Prove opt-in release tunnel image privilege and credential boundaries
+        working-directory: tools/instabox-vault
+        run: |
+          set -eu
+          docker build --platform linux/amd64 --target transport-with-tunnel -t private-vault-tunnel:fixture .
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --entrypoint /opt/vault-tunnel/cloudflared private-vault-tunnel:fixture --version | grep -F '2026.12.2'
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add CHOWN \
+            --security-opt no-new-privileges \
+            --mount type=bind,source="$PWD/test_release_tunnel.py",target=/opt/vault/test_release_tunnel.py,readonly \
+            --env VAULT_TEST_NATIVE_ISOLATION=1 --entrypoint python private-vault-tunnel:fixture \
+            -B /opt/vault/test_release_tunnel.py
+          handle="$(docker run --detach --network none --read-only --cap-drop ALL \
+            --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add CHOWN \
+            --security-opt no-new-privileges private-vault-tunnel:fixture)"
+          trap 'docker rm -f "$handle" >/dev/null' EXIT
+          denied=0
+          for delay in 1 1 1 1 1; do
+            if docker exec "$handle" python -c 'import http.client, pathlib; c=http.client.HTTPConnection("127.0.0.1",8000,timeout=1); c.request("GET","/readyz"); assert c.getresponse().status==503; s=pathlib.Path("/proc/1/status").read_text(); assert "Uid:" in s and "10001" in next(x for x in s.splitlines() if x.startswith("Uid:")); assert "NoNewPrivs:\t1" in s; assert "CapBnd:\t0000000000000000" in s'; then
+              denied=1
+              break
+            fi
+            sleep "$delay"
+          done
+          test "$denied" = 1
