@@ -59,10 +59,10 @@ jobs:
           set -eu
           handle="$(docker run --detach --network none --read-only private-vault-transport:fixture)"
           trap 'docker rm -f "$handle" >/dev/null' EXIT
-          for check in 1 2 3 4 5; do
+          for delay in 1 1 1 1 1; do
             if docker exec "$handle" python -c 'import http.client; c=http.client.HTTPConnection("127.0.0.1",8000,timeout=1); c.request("GET","/readyz"); assert c.getresponse().status==503'; then
               exit 0
             fi
-            sleep 1
+            sleep "$delay"
           done
           exit 1
