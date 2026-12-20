@@ -11,7 +11,7 @@ FROM python-base AS crypto
 USER root
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends gnupg \
+    && apt-get install -y --no-install-recommends gnupg openssl \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && python -m pip uninstall --yes pip
