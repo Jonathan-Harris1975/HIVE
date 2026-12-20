@@ -28,7 +28,7 @@ _MAX_ACCOUNT_BYTES = 16_384
 _KEY = re.compile(r"[A-Za-z0-9_-]{20,192}")
 _JSON = re.compile(r"application/json(?:\s*;\s*charset\s*=\s*utf-8)?", re.IGNORECASE)
 _DOMAIN_IN_QUERY = re.compile(r"\b(?:www\.|[\w-]+\.[\w-]+(?:\.[\w-]+)*\b)", re.IGNORECASE)
-_TOKEN_IN_QUERY = re.compile(r"[A-Za-z0-9-]{32,}|\b[A-Z0-9]{20,}\b")
+_TOKEN_IN_QUERY = re.compile(r"(?i:tvly-[A-Za-z0-9_-]{12,})|[A-Za-z0-9-]{32,}|\b[A-Z0-9]{20,}\b")
 _PRIVATE_WORDS = re.compile(
     r"\b(?:passwords?|passcodes?|credentials?|bearer|private keys?|(?:api|access|auth) (?:keys?|tokens?)|"
     r"bank accounts?|sort codes?|passports?|national insurance|social security|credit cards?|"
