@@ -33,6 +33,12 @@ jobs:
           python3 -B test_transport_service.py
           python3 -B test_custody_client.py
           python3 -B deployment/test_claim_ledger.py
+          python3 -B test_crypto_service.py
+          python3 -B test_ingestion_claims.py
+          python3 -B test_claim_client.py
+          python3 -B test_owner_release.py
+          python3 -B deployment/ingestion-ledger/test_ingestion_ledger.py
+          node --test deployment/claim-ledger/test_worker.mjs deployment/ingestion-ledger/test_worker.mjs
 
   images:
     runs-on: ubuntu-latest
@@ -46,6 +52,7 @@ jobs:
         run: |
           set -eu
           docker build --platform linux/amd64 --target crypto -t private-vault-crypto:fixture .
+          docker build --platform linux/amd64 --target crypto-service -t private-vault-crypto-service:fixture .
           docker build --platform linux/amd64 --target transport -t private-vault-transport:fixture .
           docker run --rm --network none --read-only --entrypoint /usr/bin/gpg private-vault-crypto:fixture --version
           docker run --rm --network none --read-only --entrypoint /opt/instabox/0.8.837/instabox private-vault-transport:fixture --version
@@ -54,15 +61,22 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$out" | grep -Fq 'Denied: runner disabled'
-      - name: Check no-config transport stays closed, with no provider access
+      - name: Check no-config private services stay closed, with no provider access
         run: |
           set -eu
-          handle="$(docker run --detach --network none --read-only private-vault-transport:fixture)"
-          trap 'docker rm -f "$handle" >/dev/null' EXIT
-          for delay in 1 1 1 1 1; do
-            if docker exec "$handle" python -c 'import http.client; c=http.client.HTTPConnection("127.0.0.1",8000,timeout=1); c.request("GET","/readyz"); assert c.getresponse().status==503'; then
-              exit 0
-            fi
-            sleep "$delay"
+          handle=""
+          trap 'if [ -n "$handle" ]; then docker rm -f "$handle" >/dev/null; fi' EXIT
+          for image in private-vault-crypto-service:fixture private-vault-transport:fixture; do
+            handle="$(docker run --detach --network none --read-only "$image")"
+            denied=0
+            for delay in 1 1 1 1 1; do
+              if docker exec "$handle" python -c 'import http.client; c=http.client.HTTPConnection("127.0.0.1",8000,timeout=1); c.request("GET","/readyz"); assert c.getresponse().status==503'; then
+                denied=1
+                break
+              fi
+              sleep "$delay"
+            done
+            docker rm -f "$handle" >/dev/null
+            handle=""
+            test "$denied" = 1
           done
-          exit 1
