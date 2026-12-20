@@ -34,12 +34,13 @@ docker_local buildx create --name "$builder" --driver docker-container \
 for target in crypto-service-bootstrap transport; do
     archive="$scratch/$target.oci.tar"
     # Only the Git tree archive is provided. No --secret, --ssh, build argument,
-    # cache export, workload service variable, registry references or push.
+    # cache export, workload service variable, registry login or push.
+    # The localhost-only name supplies BuildKit the in-toto subject; the exporter remains local.
     docker_local buildx build --builder "$builder" --platform linux/amd64 --target "$target" \
         --provenance=mode=min --label "org.opencontainers.image.revision=$revision" \
         --label "org.opencontainers.image.source=https://github.com/Jonathan-Harris1975/HIVE" \
         --label "org.hive.private-vault.role=$target" \
-        --output "type=oci,dest=$archive" "$scratch/context"
+        --output "type=oci,name=localhost/hive-vault-$target:$revision,dest=$archive" "$scratch/context"
     python3 -I -B "$root/tools/instabox-vault/deployment/verify_oci_rehearsal.py" "$archive" "$target" "$revision" \
         >> "$scratch/receipt.jsonl"
 done
