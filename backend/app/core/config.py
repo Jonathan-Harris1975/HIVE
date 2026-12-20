@@ -149,6 +149,15 @@ class Settings(BaseSettings):
     redacted_analysis_service_token: SecretStr = Field(
         default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_REDACTED_ANALYSIS_SERVICE_TOKEN")
     )
+    redacted_analysis_paid_enabled: bool = Field(
+        False, validation_alias=AliasChoices("HIVE_REDACTED_ANALYSIS_PAID_ENABLED")
+    )
+    redacted_analysis_paid_mesh_verified: bool = Field(
+        False, validation_alias=AliasChoices("HIVE_REDACTED_ANALYSIS_PAID_MESH_VERIFIED")
+    )
+    redacted_analysis_paid_service_token: SecretStr = Field(
+        default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_REDACTED_ANALYSIS_PAID_SERVICE_TOKEN")
+    )
     rams_base_url: str = Field(
         "https://static-helaina-jonathanharris-6df5d241.koyeb.app", validation_alias=AliasChoices("RAMS_BASE_URL")
     )

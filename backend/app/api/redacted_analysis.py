@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -23,6 +23,8 @@ _SCHEMA = "redacted-analysis/v1"
 _ORIGIN = "http://aims.zeroth-kara.internal:18768"
 _READINESS = "/ops/redacted-analysis/readiness"
 _ANALYSE = "/ops/redacted-analysis/analyse"
+_PAID_ANALYSE = "/ops/redacted-analysis/paid/analyse"
+_PAID_MODE = "paid_zdr"
 _HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}")
 _LENGTH = re.compile(r"[0-9]{1,9}")
@@ -42,13 +44,20 @@ _ERROR_CODES = {
 }
 
 
-def _config(settings: Settings) -> tuple[str, str]:
+def _config(settings: Settings, *, paid: bool = False) -> tuple[str, str]:
     """Enable only after deployment separately verifies encrypted private ingress."""
-    if settings.app_env.lower() != "production" or not settings.redacted_analysis_enabled:
+    if settings.app_env.lower() != "production" or not (
+        settings.redacted_analysis_paid_enabled if paid else settings.redacted_analysis_enabled
+    ):
         return "disabled", ""
-    token = settings.redacted_analysis_service_token.get_secret_value()
+    free_token = settings.redacted_analysis_service_token.get_secret_value()
+    paid_token = settings.redacted_analysis_paid_service_token.get_secret_value()
+    token = paid_token if paid else free_token
+    mesh_verified = (
+        settings.redacted_analysis_paid_mesh_verified if paid else settings.redacted_analysis_private_mesh_verified
+    )
     if (
-        not settings.redacted_analysis_private_mesh_verified or not _TOKEN.fullmatch(token)
+        not mesh_verified or not _TOKEN.fullmatch(token) or paid and token == free_token
         or len(settings.admin_bearer_token) < 32
         or token in (
             settings.admin_bearer_token, settings.aims_api_key, settings.rams_api_key,
@@ -125,10 +134,11 @@ def _error(reason: str) -> JSONResponse:
     )
 
 
-async def _relay(token: str, body: bytes | None) -> tuple[int, dict[str, object]]:
+async def _relay(token: str, body: bytes | None, *, paid: bool = False) -> tuple[int, dict[str, object]]:
     """Use only a fixed route and scoped token; never retry or forward caller headers."""
     method, path, timeout = (
-        ("GET", _READINESS, _READINESS_SECONDS) if body is None else ("POST", _ANALYSE, _ANALYSIS_SECONDS)
+        ("GET", _READINESS, _READINESS_SECONDS) if body is None
+        else ("POST", _PAID_ANALYSE if paid else _ANALYSE, _ANALYSIS_SECONDS)
     )
     headers = {
         "Authorization": f"Bearer {token}", "Accept": "application/json",
@@ -180,7 +190,16 @@ async def readiness(request: Request, settings: Settings = Depends(get_settings)
 
 @router.post("/analyse")
 async def analyse(request: Request, settings: Settings = Depends(get_settings)) -> JSONResponse:
-    reason, token = _config(settings)
+    return await _analyse(request, settings, paid=False)
+
+
+@router.post("/paid/analyse")
+async def paid_analyse(request: Request, settings: Annotated[Settings, Depends(get_settings)]) -> JSONResponse:
+    return await _analyse(request, settings, paid=True)
+
+
+async def _analyse(request: Request, settings: Settings, *, paid: bool) -> JSONResponse:
+    reason, token = _config(settings, paid=paid)
     if not token:
         return _error(reason)
     if (
@@ -191,9 +210,10 @@ async def analyse(request: Request, settings: Settings = Depends(get_settings)) 
         return _error("invalid")
     try:
         payload = _parse(await _body(request, _MAX_BODY))
+        fields = {"schema", "acknowledged", "text", "mode"} if paid else {"schema", "acknowledged", "text"}
         if (
-            set(payload) != {"schema", "acknowledged", "text"}
-            or payload["schema"] != _SCHEMA or payload["acknowledged"] is not True
+            set(payload) != fields or payload["schema"] != _SCHEMA or payload["acknowledged"] is not True
+            or paid and payload["mode"] != _PAID_MODE
         ):
             return _error("invalid")
         issue = _screen(payload["text"])
@@ -203,7 +223,7 @@ async def analyse(request: Request, settings: Settings = Depends(get_settings)) 
     except (ValueError, RecursionError, TimeoutError, ClientDisconnect):
         return _error("invalid")
     try:
-        status, reply = await _relay(token, body)
+        status, reply = await _relay(token, body, paid=paid)
         if reply.get("schema") != _SCHEMA:
             return _error("processor_unavailable")
         if status == 200 and set(reply) == {"schema", "ok", "result"} and reply["ok"] is True:

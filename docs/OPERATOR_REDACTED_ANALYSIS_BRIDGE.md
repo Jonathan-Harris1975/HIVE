@@ -37,3 +37,15 @@ input/output content is written or reflected in application logs or telemetry.
 The synthetic tests enter the actual HIVE HTTP routes and replace transport
 in-process. They establish the HIVE-side contract and safety controls, not live
 network reachability, access policy, public isolation or provider permission.
+
+## Optional paid ZDR relay
+
+`POST /v1/system/redacted-analysis/paid/analyse` requires the existing operator
+admin boundary, explicit `mode: "paid_zdr"`, and a separate server-held
+credential scoped to the fixed AIMS `/ops/redacted-analysis/paid/analyse` route.
+It does not use the ordinary or free relay and never retries. The separate paid
+switch defaults off. `HIVE_REDACTED_ANALYSIS_PAID_MESH_VERIFIED` must remain off
+until the dedicated port and both exact running releases are independently
+verified. The AIMS origin, not HIVE, must enforce the independently verified
+OpenRouter workspace, immutable allowance, and provider settlement. This
+change does not create a UI choice, activate the feature or reroute production.
