@@ -29,6 +29,7 @@ jobs:
           test -x /usr/bin/gpg
           test "$(id -u)" -ne 0
           python3 -B test_vault.py
+          python3 -B deployment/test_verify_oci_rehearsal.py
           python3 -B test_instabox_transport.py
           python3 -B test_transport_service.py
           python3 -B test_custody_client.py
@@ -102,3 +103,6 @@ jobs:
             handle=""
             test "$denied" = 1
           done
+      - name: Validate real runner-local OCI receipts (no upload)
+        working-directory: tools/instabox-vault
+        run: bash deployment/rehearse_oci.sh "$(git rev-parse HEAD)"
