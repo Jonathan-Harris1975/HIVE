@@ -49,3 +49,34 @@ until the dedicated port and both exact running releases are independently
 verified. The AIMS origin, not HIVE, must enforce the independently verified
 OpenRouter workspace, immutable allowance, and provider settlement. This
 change does not create a UI choice, activate the feature or reroute production.
+
+## Independent paid-analysis authority
+
+The HIVE authority runs as a separately configured Node child with only scoped
+credentials, on the verified Frankfurt mesh bind at port 18769 (Public off, no
+routes or domain). It does not mount on the main HIVE app, does not send input
+to providers, and it holds no inference or R2 data-writer credential. The
+AIMS runtime calls only its private lease path with a scoped relay secret and a
+fresh nonce. Neither startup nor a lease request invokes a model.
+
+Production requires a separate operator-signed compact JSON
+`hive-paid-authority-permit/v1` and detached Ed25519 signature. Its validity is
+at most one hour and it is tied to the exact release pair, dedicated
+workspace/inference key identity, R2 account/writer, one UTC monthly grant and
+an audited operation allowance. Record the real evidence for the attested
+controls, including network identity, sole writer, exclusion from restores,
+no auto-top-up or overrides, and the enforceable storage operation ceiling.
+An in-process counter is defence in depth, not evidence of an external cap
+across restarts or instances. Do not issue a permit when a control cannot be
+independently proved or reuse a permit after a change to the deployed scope.
+
+The issuer checks the current workspace logging controls, sole active key and
+monthly limit, exact ZDR allow-list and assignment, and the dedicated private
+R2 bucket and indefinite lock directly using read-only credentials. Absent,
+unrecognized, unreachable and changed states refuse the lease. The issuer
+signs a challenge-bound compact response using a key distinct from the
+operator approval key. Install only the signer public key on AIMS and keep
+management secrets only in the authority's approved secret storage. Do not
+enable any paid flag, publish an authority endpoint or dispatch test inference
+until the exact private mesh/port, authenticated scope and budget proof are
+verified from the live deployment.
