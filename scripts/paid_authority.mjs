@@ -121,7 +121,12 @@ async function verifyLive(config, fetchOnce, signal) {
     && workspace.is_observability_broadcast_enabled === false
     && key?.hash === providerKeyHash && key.disabled === false && typeof key.limit === "number" && key.limit > 0 && key.limit <= 1
     && key.limit_reset === "monthly"
-    && guard?.id === guardrailId && guard.workspace_id === binding.workspaceId && guard.enforce_zdr === true
+    && guard?.id === guardrailId && guard.workspace_id === binding.workspaceId
+    // Require both groups for the OpenAI-branded open-weight model, rather than
+    // inferring a group from the slug or trusting the deprecated aggregate flag.
+    && guard.enforce_zdr_openai === true && guard.enforce_zdr_other === true
+    && guard.allow_safety_retention_other === false
+    && (guard.allow_safety_retention_openai === undefined || guard.allow_safety_retention_openai === false)
     && JSON.stringify(guard.allowed_models) === '["openai/gpt-oss-120b"]'
     && JSON.stringify(guard.allowed_providers) === '["amazon-bedrock"]'
     && Array.isArray(assignmentsPage?.data) && assignmentsPage.total_count === 1 && assignmentsPage.data.length === 1
