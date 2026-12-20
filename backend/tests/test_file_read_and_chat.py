@@ -96,6 +96,7 @@ def test_chat_with_file_injects_bounded_file_context(monkeypatch, tmp_path):
     assert body["source"]["truncated"] is False
     assert body["source_citation"]["label"] == "hive-note.txt"
     assert body["completion_truncated"] is False
+    assert "source_evidence" not in body
     assert "R2 read layer works" in body["reply"]
 
 
@@ -278,6 +279,7 @@ def test_chat_with_file_dry_run_skips_model_and_returns_timings(monkeypatch, tmp
             "message": "What does this confirm?",
             "model": "poolside/laguna-xs.2:free",
             "dry_run": True,
+            "include_source_evidence": True,
         },
     )
 
@@ -285,6 +287,7 @@ def test_chat_with_file_dry_run_skips_model_and_returns_timings(monkeypatch, tmp
     body = response.json()
     assert body["ok"] is True
     assert body["dry_run"] is True
+    assert "source_evidence" not in body
     assert body["stage"] == "complete_without_model"
     assert body["source"]["object_key"] == key
     assert body["file_excerpt_chars"] > 0
@@ -312,12 +315,14 @@ def test_chat_with_file_model_timeout_returns_structured_diagnostic(monkeypatch,
             "message": "What does this confirm?",
             "model": "poolside/laguna-xs.2:free",
             "model_timeout_seconds": 0.5,
+            "include_source_evidence": True,
         },
     )
 
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is False
+    assert "source_evidence" not in body
     assert body["stage"] == "model_call"
     assert body["error_code"] == "chat_with_file_timeout"
     assert body["source"]["object_key"] == key
@@ -392,10 +397,8 @@ def test_chat_with_file_can_use_persisted_chunks(monkeypatch, tmp_path):
     try:
         client = TestClient(app)
         assert client.post("/v1/db/init").json()["ok"] is True
-        key = _upload_text(
-            client,
-            content="Alpha project note. " * 10 + "The important retrieval animal is a badger.",
-        )
+        content = "Alpha project note. " * 10 + "The important retrieval animal is a badger."
+        key = _upload_text(client, content=content)
         assert client.post("/v1/files/chunk", json={"object_key": key, "max_chars": 120}).json()["ok"] is True
 
         async def fake_chat_completion(self, payload, fallback_models=None):  # noqa: ANN001, ARG001
@@ -418,6 +421,7 @@ def test_chat_with_file_can_use_persisted_chunks(monkeypatch, tmp_path):
                 "model": "poolside/laguna-xs.2:free",
                 "use_chunks": True,
                 "chunk_limit": 3,
+                "include_source_evidence": True,
             },
         )
 
@@ -427,6 +431,19 @@ def test_chat_with_file_can_use_persisted_chunks(monkeypatch, tmp_path):
         assert body["source"]["chunked"] is True
         assert body["source"]["chunks_used"] >= 1
         assert "badger" in body["reply"].lower()
+        assert response.headers["cache-control"] == "no-store"
+        evidence = body["source_evidence"]
+        assert evidence and any("badger" in item["excerpt"] for item in evidence)
+        for item in evidence:
+            assert item["source_index"] == 1
+            assert isinstance(item["chunk_index"], int)
+            assert item["excerpt"] == content[item["excerpt_start"]:item["excerpt_end"]]
+            assert item["preview_truncated"] is False
+        assert body["db_recorded"] is True
+        history = client.get("/v1/db/conversations/" + body["conversation_id"]).json()
+        assert len(history["messages"]) == 2
+        assert "source_evidence" not in str(history)
+        assert "The important retrieval animal is a badger." not in str(history)
     finally:
         app.dependency_overrides.clear()
 
@@ -559,3 +576,85 @@ def test_base64_decoder_accepts_payload_at_exact_decoded_limit() -> None:
     content_type, decoded = _decode_base64_upload(encoded, "text/plain", max_decoded_bytes=8)
     assert content_type == "text/plain"
     assert decoded == b"12345678"
+
+
+
+@pytest.mark.parametrize("with_budget", [True, False])
+def test_file_chat_evidence_is_bounded_and_excludes_omitted_files(monkeypatch, tmp_path, with_budget):
+    monkeypatch.chdir(tmp_path)
+    client = TestClient(app)
+    first_text = "é🚩A" * 390 + "ORIGINAL_TAIL"
+    first_key = _upload_text(client, content=first_text)
+    second_text = "SECOND_FILE_EVIDENCE"
+    second_key = client.post(
+        "/v1/files/upload-text",
+        json={"filename": "second-note.txt", "content": second_text},
+    ).json()["file"]["object_key"]
+
+    async def fake_chat_completion(self, payload, fallback_models=None):  # noqa: ANN001, ARG001
+        assert payload["_hive_private_chat"] is True
+        supplied = payload["messages"][-1]["content"]
+        assert first_text[:360] in supplied
+        assert (second_text in supplied) == (not with_budget)
+        if with_budget:
+            assert "ORIGINAL_TAIL" not in supplied
+        return {"choices": [{"message": {"content": "Synthetic answer."}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(OpenRouterClient, "chat_completion", fake_chat_completion)
+    response = client.post(
+        "/v1/chat/with-file",
+        json={
+            "files": [{"object_key": first_key}, {"object_key": second_key}],
+            "message": "Compare the notes.",
+            "include_source_evidence": True,
+            **({"max_file_chars": 1000} if with_budget else {}),
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    evidence = response.json()["source_evidence"]
+    assert evidence[0] == {
+        "source_index": 1,
+        "excerpt": first_text[:360],
+        "excerpt_start": 0,
+        "excerpt_end": 360,
+        "chunk_index": None,
+        "preview_truncated": True,
+    }
+    assert "ORIGINAL_TAIL" not in response.text
+    if with_budget:
+        assert len(evidence) == 1
+        assert second_text not in response.text
+    else:
+        assert evidence[1] == {
+            "source_index": 2,
+            "excerpt": second_text,
+            "excerpt_start": 0,
+            "excerpt_end": len(second_text),
+            "chunk_index": None,
+            "preview_truncated": False,
+        }
+
+
+
+def test_chunk_evidence_preview_offsets_can_only_describe_known_normalised_text():
+    from app.api.files import _chunk_source_evidence
+
+    excerpt = "é🚩A" * 140
+    evidence = _chunk_source_evidence(
+        [
+            {"chunk_index": 3, "content": excerpt, "char_start": 50, "char_end": 470},
+            {"chunk_index": 4, "content_preview": "partial", "char_start": 50, "char_end": 500},
+        ]
+    )
+    assert evidence[0] == {
+        "source_index": 1,
+        "excerpt": excerpt[:360],
+        "excerpt_start": 50,
+        "excerpt_end": 410,
+        "chunk_index": 3,
+        "preview_truncated": True,
+    }
+    assert evidence[1]["excerpt"] == "partial"
+    assert evidence[1]["excerpt_start"] is None
+    assert evidence[1]["excerpt_end"] is None
