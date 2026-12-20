@@ -252,3 +252,52 @@ def test_readiness_accepts_only_exact_semantics(monkeypatch: pytest.MonkeyPatch,
     response = _client().get(_PREFIX + "/readiness", headers=_AUTH)
     assert response.json() == {"schema": _SCHEMA, "enabled": False, "mode": "off", "reason": "unverified"}
     assert len(calls) == 1
+
+_PAID_SCOPE = "synthetic-paid-scope-for-fixture-only"
+_PAID = {**_PAYLOAD, "mode": "paid_zdr"}
+_PAID_CONFIGURATION = {
+    "HIVE_REDACTED_ANALYSIS_PAID_ENABLED": True,
+    "HIVE_REDACTED_ANALYSIS_PAID_MESH_VERIFIED": True,
+    "HIVE_REDACTED_ANALYSIS_PAID_SERVICE_TOKEN": _PAID_SCOPE,
+}
+
+
+def test_explicit_paid_mode_uses_only_its_private_route_and_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _fixture(monkeypatch)
+    client = _client(**_PAID_CONFIGURATION, HIVE_REDACTED_ANALYSIS_ENABLED=False)
+    assert client.post(_PREFIX + "/paid/analyse", json=_PAID).status_code == 401
+    response = client.post(_PREFIX + "/paid/analyse", headers=_AUTH, json=_PAID)
+    assert response.status_code == 200
+    assert response.json() == _RESULT
+    assert response.headers["cache-control"] == "private, no-store"
+    assert len(calls) == 1
+    call = calls[0]
+    assert str(call.url) == _ORIGIN + "/paid/analyse"
+    assert call.headers["authorization"] == f"Bearer {_PAID_SCOPE}"
+    assert call.content == json.dumps(_PAID, ensure_ascii=False, separators=(",", ":")).encode()
+    assert client.post(_PREFIX + "/analyse", headers=_AUTH, json=_PAYLOAD).status_code == 503
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("overrides", "reason"), [
+    ({"HIVE_REDACTED_ANALYSIS_PAID_ENABLED": False}, "disabled"),
+    ({"HIVE_REDACTED_ANALYSIS_PAID_MESH_VERIFIED": False}, "unverified"),
+    ({"HIVE_REDACTED_ANALYSIS_PAID_SERVICE_TOKEN": _SCOPED}, "unverified"),
+    ({"HIVE_REDACTED_ANALYSIS_PAID_SERVICE_TOKEN": _ADMIN}, "unverified"),
+])
+def test_paid_never_falls_back_to_ordinary_chat_or_free_relay(monkeypatch: pytest.MonkeyPatch, overrides, reason) -> None:
+    calls = _fixture(monkeypatch)
+    client = _client(**{**_PAID_CONFIGURATION, **overrides})
+    response = client.post(_PREFIX + "/paid/analyse", headers=_AUTH, json=_PAID)
+    assert response.status_code == 503
+    assert response.json()["reason"] == reason
+    assert calls == []
+
+
+def test_missing_paid_choice_or_wrong_route_never_sends(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _fixture(monkeypatch)
+    client = _client(**_PAID_CONFIGURATION)
+    assert client.post(_PREFIX + "/paid/analyse", headers=_AUTH, json=_PAYLOAD).status_code == 400
+    assert client.post(_PREFIX + "/paid/analyse", headers=_AUTH, json={**_PAID, "mode": "free"}).status_code == 400
+    assert client.post(_PREFIX + "/analyse", headers=_AUTH, json=_PAID).status_code == 400
+    assert calls == []
