@@ -110,7 +110,7 @@ async function verifyLive(config, fetchOnce, signal) {
   });
   const [workspace, keysPage, guard, assignmentsPage, bucket, lock, managed, custom] = await Promise.all([
     callOR("workspaces/" + binding.workspaceId), listOR("keys?workspace_id=" + binding.workspaceId),
-    callOR("guardrails/" + guardrailId), listOR("guardrails/" + guardrailId + "/assignments/keys"),
+    callOR("guardrails/" + guardrailId), listOR("guardrails/" + guardrailId + "/assignments/keys?limit=2"),
     callCF(""), callCF("/lock"), callCF("/domains/managed"), callCF("/domains/custom"),
   ]);
   const key = Array.isArray(keysPage?.data) && keysPage.total_count === 1 && keysPage.data.length === 1 ? keysPage.data[0] : null;
