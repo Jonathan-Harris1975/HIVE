@@ -45,6 +45,11 @@ ENTRYPOINT ["python", "-I", "-B", "-m", "uvicorn", "--app-dir", "/opt/vault", \
             "--limit-concurrency", "8", "--timeout-keep-alive", "2", \
             "private_app:app"]
 
+# Opt-in key bootstrap; use only the separate authorised crypto private service.
+FROM crypto-service AS crypto-service-bootstrap
+COPY crypto_bootstrap.py /opt/vault/
+ENTRYPOINT ["python", "-I", "-B", "/opt/vault/crypto_bootstrap.py"]
+
 FROM python-base AS transport
 # hadolint ignore=DL3008
 USER root

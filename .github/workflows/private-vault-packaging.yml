@@ -42,6 +42,8 @@ jobs:
           python3 -B test_owner_delivery_evidence.py
           python3 -B deployment/ingestion-ledger/test_ingestion_ledger.py
           python3 -B test_provenance_attestation.py
+          python3 -B test_crypto_bootstrap.py
+          python3 -B test_crypto_bootstrap_real.py
           node --test deployment/claim-ledger/test_worker.mjs deployment/ingestion-ledger/test_worker.mjs deployment/verified-provenance/test_worker.mjs
 
   images:
@@ -57,6 +59,12 @@ jobs:
           set -eu
           docker build --platform linux/amd64 --target crypto -t private-vault-crypto:fixture .
           docker build --platform linux/amd64 --target crypto-service -t private-vault-crypto-service:fixture .
+          docker build --platform linux/amd64 --target crypto-service-bootstrap -t private-vault-crypto-bootstrap:fixture .
+          if out="$(docker run --rm --network none --read-only private-vault-crypto-bootstrap:fixture 2>&1)"; then
+            printf '%s\n' 'Unconfigured bootstrap image unexpectedly started' >&2
+            exit 1
+          fi
+          test "$out" = 'Private crypto keyring bootstrap unavailable'
           docker build --platform linux/amd64 --target transport -t private-vault-transport:fixture .
           docker run --rm --network none --read-only --entrypoint /usr/bin/gpg private-vault-crypto:fixture --version
           docker run --rm --network none --read-only --entrypoint /usr/bin/openssl private-vault-crypto:fixture version
