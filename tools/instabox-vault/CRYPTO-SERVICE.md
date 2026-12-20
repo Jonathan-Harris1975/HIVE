@@ -30,7 +30,7 @@ The service rejects startup configuration missing any of these required inputs:
   the encryption/decryption private key or owner signing key in an image.
   The service takes no recipient/file-name/key-path parameters from the caller.
 - `HIVE_VAULT_TRANSPORT_CALLER_TOKEN` is scoped only to the documented
-  custody service `hive-vault-transport.hive-vault:8000`.
+  custody service `hive-vault-transport.hive-vault.internal:8000`.
 - `HIVE_VAULT_INGESTION_CLAIM_HOST`, `HIVE_VAULT_INGESTION_CLAIM_TOKEN`,
   `HIVE_VAULT_INGESTION_CF_ACCESS_ID` and
   `HIVE_VAULT_INGESTION_CF_ACCESS_SECRET`. Use a separately approved,
