@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { isIPv4 } from "node:net";
 import { networkInterfaces } from "node:os";
 import { fileURLToPath } from "node:url";
+import { openProductionPaidAttemptCustody } from "./paid_attempt_custody.mjs";
 
 const PORT = 18769;
 const HOST = "hive.liable-loreen.internal";
@@ -149,13 +150,14 @@ function proofFor(permit, purpose, checkedAtMs) {
 }
 
 /** Issue leases only after a separately signed, tightly scoped operator permit AND live official readbacks. */
-export function makePaidAuthority(config, { fetchOnce = fetch, now = Date.now } = {}) {
+export function makePaidAuthority(config, { fetchOnce = fetch, now = Date.now, attemptCustody = openProductionPaidAttemptCustody() } = {}) {
   const permit = verifyPermit(config);
   const signer = createPrivateKey(config.signer);
   if (signer.asymmetricKeyType !== "ed25519" || createPublicKey(signer).export({ type: "spki", format: "pem" })
     === createPublicKey(config.ownerKey).export({ type: "spki", format: "pem" })
     || ![config.openRouterRead, config.cloudflareRead].every((value) => typeof value === "string" && TOKEN.test(value))
     || config.openRouterRead === config.cloudflareRead || permit.binding.hiveRelease !== config.hiveRelease) throw invalid();
+  attemptCustody.verify(permit.grant, permit.admission.maxPaidAttemptLeases);
   let active = false;
   let custodyLeases = 0;
   return async (input, signal) => {
@@ -171,10 +173,17 @@ export function makePaidAuthority(config, { fetchOnce = fetch, now = Date.now } 
       const checkedAtMs = now();
       if (signal.aborted || !int(checkedAtMs) || checkedAtMs < before || checkedAtMs >= permit.expiresAtMs
         || checkedAtMs - before >= 2500) throw invalid();
+      if (input.purpose === "custody") {
+        if (!attemptCustody.claim(permit.grant, permit.admission.maxPaidAttemptLeases)) throw invalid();
+        custodyLeases++;
+        // A slow or ambiguous durable write never authorizes a lease after expiry.
+        const afterClaim = now();
+        if (signal.aborted || !int(afterClaim) || afterClaim < checkedAtMs
+          || afterClaim >= permit.expiresAtMs || afterClaim - before >= 2500) throw invalid();
+      }
       const evidence = proofFor(permit, input.purpose, checkedAtMs);
       const raw = Buffer.from(JSON.stringify({ schema: ATTESTATION, purpose: input.purpose, challenge: input.challenge,
         binding: permit.binding, grant: permit.grant, evidence }));
-      if (input.purpose === "custody") custodyLeases++;
       return { payload: raw.toString("base64url"), signature: sign(null, raw, signer).toString("base64url") };
     } finally { active = false; }
   };

@@ -23,7 +23,7 @@ def test_node_authority_safety_and_contract():
     assert node, "the HIVE runtime requires Node for the optional authority"
     root = Path(__file__).resolve().parents[2]
     result = subprocess.run(
-        [node, "--test", "scripts/paid_authority.test.mjs"],
+        [node, "--test", "scripts/paid_authority.test.mjs", "scripts/paid_attempt_custody.test.mjs"],
         cwd=root, check=False, capture_output=True, text=True, timeout=20,
     )
     assert result.returncode == 0, result.stdout + result.stderr

@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, sign, verify } from "node:crypto";
 import { once } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { makePaidAttemptCustody } from "./paid_attempt_custody.mjs";
 import { request } from "node:http";
 import test from "node:test";
 import { makePaidAuthority, makePrivateLeaseServer } from "./paid_authority.mjs";
@@ -37,14 +41,16 @@ const actual = {
   lock: { rules: [{ enabled: true, prefix: `hive-paid-zdr/v1/${EPOCH}/`, condition: { type: "Indefinite" } }] },
 };
 
-function setup({ patch = {}, overrides = {}, privateKey = owner.privateKey, clock = NOW } = {}) {
+function setup({ patch = {}, overrides = {}, privateKey = owner.privateKey, clock = NOW, custody } = {}) {
   const bytes = Buffer.from(JSON.stringify({ ...permit, ...patch }), "utf8");
   const cfg = { payload: bytes.toString("base64url"), signature: sign(null, bytes, privateKey).toString("base64url"),
     ownerKey: owner.publicKey.export({ type: "spki", format: "pem" }),
     signer: signer.privateKey.export({ type: "pkcs8", format: "pem" }), hiveRelease: binding.hiveRelease,
     openRouterRead: OKEY, cloudflareRead: CKEY };
   const calls = [];
-  const issue = makePaidAuthority(cfg, { now: () => clock, fetchOnce: async (url, init) => {
+  let claims = 0;
+  const attemptCustody = custody ?? { verify: () => {}, claim: () => ++claims === 1 };
+  const issue = makePaidAuthority(cfg, { attemptCustody, now: () => clock, fetchOnce: async (url, init) => {
     calls.push(url);
     const path = new URL(url).pathname;
     const isOpenRouter = url.startsWith("https://openrouter.ai/api/v1/");
@@ -144,4 +150,18 @@ test("private HTTP route denies wrong host, wrong bearer and public-like paths b
   const accepted = await send();
   assert.equal(accepted.status, 200);
   assert.equal(unsigned(JSON.parse(accepted.body)).purpose, "release");
+});
+
+test("real durable exhaustion denies a new authority and does not affect release checks", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "hive-authority-restart-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const epoch = join(root, grant.epoch);
+  mkdirSync(epoch, { mode: 0o700 });
+  writeFileSync(join(epoch, "grant.json"), JSON.stringify({ ...grant, maxPaidAttemptLeases: 1 }) + "\n", { mode: 0o600 });
+  const first = setup({ custody: makePaidAttemptCustody(root, () => true) });
+  assert.equal(unsigned(await first.issue(fork("custody"), signal())).purpose, "custody");
+  const restarted = setup({ custody: makePaidAttemptCustody(root, () => true) });
+  await assert.rejects(restarted.issue(fork("custody"), signal()), /lease unavailable/);
+  assert.equal(unsigned(await restarted.issue(fork("release"), signal())).purpose, "release");
+  assert.throws(() => setup({ custody: makePaidAttemptCustody(root, () => false) }));
 });

@@ -80,3 +80,28 @@ management secrets only in the authority's approved secret storage. Do not
 enable any paid flag, publish an authority endpoint or dispatch test inference
 until the exact private mesh/port, authenticated scope and budget proof are
 verified from the live deployment.
+
+### Durable paid-attempt admission (before activation)
+
+The authority requires a separate, persistent filesystem mounted at
+`/var/lib/hive-paid-attempts`. The process verifies the exact Linux mount,
+not an ancestor or an ordinary container directory. Do not add a volume until
+its cost, Frankfurt support, scaling behaviour and restore isolation have
+been confirmed. This is in addition to (not a substitute for) the independent
+R2 storage-operation allowance and the immutable reservation/settlement ledger.
+
+During a controlled activation, provision the private mount and a single
+private directory named with the approved R2 epoch, both owned by the authority
+process with permissions 0700. Provision a mode 0600 `grant.json` inside that
+directory as a compact JSON object with fields in this exact order:
+`account`, `bucket`, `epoch`, `slotCount`, `opensAtMs`, `closesAtMs`,
+`maxPaidAttemptLeases`, followed by a single newline. The values must match
+the signed permit. Never mount or restore an older copy for an existing grant,
+or remove/recreate its epoch directory. The runtime cannot bootstrap one.
+
+Every custody attestation needs an exclusive attempt directory and a synced
+parent directory before signing. A failed or ambiguous claim never refunds a
+slot. Verify in isolated storage that restarting the signer does not reopen an
+exhausted grant. If the mounted volume disappears, is rolled back, or has an
+uncertain origin, keep paid mode off and revoke the grant. This mount does not
+make the existing mesh IP pins stable and is not a live activation receipt.
