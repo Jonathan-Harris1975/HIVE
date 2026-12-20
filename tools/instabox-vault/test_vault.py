@@ -1,0 +1,180 @@
+"""Black-box CLI tests with temporary keys and synthetic inputs only."""
+
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = Path(__file__).resolve().parent
+GPG = "/usr/bin/gpg"
+INSTANCE = "4" * 32
+DUMMY = b"HIVE GnuPG integration test; dummy bytes only."
+
+
+def private_write(path, data):
+    path.write_bytes(data)
+    path.chmod(0o600)
+    return path
+
+
+def tool(home, *extra, input_bytes=None):
+    completed = subprocess.run(
+        [GPG, "--no-options", "--batch", "--homedir", str(home),
+         "--pinentry-mode", "loopback", "--passphrase", "", *extra],
+        input=input_bytes, capture_output=True, timeout=30, check=False,
+    )
+    if completed.returncode:
+        raise AssertionError("synthetic GnuPG setup operation failed")
+    return completed.stdout
+
+
+def key(home, uid, purpose):
+    home.mkdir(mode=0o700)
+    tool(home, "--quick-generate-key", uid, "ed25519" if purpose == "sign" else "cv25519", purpose, "1d")
+    listing = tool(home, "--with-colons", "--list-keys")
+    return next(row.split(b":")[9].decode("ascii") for row in listing.splitlines()
+                if row.startswith(b"fpr:"))
+
+
+@unittest.skipUnless(os.geteuid() != 0 and shutil.which(GPG), "needs GnuPG and an unprivileged POSIX uid")
+class VaultCli(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix="hive-vault-")
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.base = Path(cls.temp.name)
+        cls.owner = cls.base / "owner"
+        cls.wrong = cls.base / "wrong"
+        cls.secret = cls.base / "decrypt"
+        cls.verify = cls.base / "verify"
+        cls.seal = cls.base / "seal"
+        cls.fingerprint = key(cls.owner, "Dummy Owner <dummy-owner@example.invalid>", "sign")
+        cls.wrong_fingerprint = key(cls.wrong, "Dummy Other <dummy-other@example.invalid>", "sign")
+        cls.secret.mkdir(mode=0o700)
+        tool(cls.secret, "--quick-generate-key", "Dummy Recipient <recipient@example.invalid>", "ed25519", "cert", "1d")
+        listing = tool(cls.secret, "--with-colons", "--list-keys")
+        primary = next(row.split(b":")[9].decode("ascii") for row in listing.splitlines()
+                       if row.startswith(b"fpr:"))
+        tool(cls.secret, "--quick-add-key", primary, "cv25519", "encrypt", "1d")
+        listing = tool(cls.secret, "--with-colons", "--with-subkey-fingerprint", "--list-keys")
+        cls.recipient = [row.split(b":")[9].decode("ascii") for row in listing.splitlines()
+                         if row.startswith(b"fpr:")][-1]
+        cls.seal.mkdir(mode=0o700)
+        tool(cls.seal, "--import", input_bytes=tool(cls.secret, "--export"))
+        cls.verify.mkdir(mode=0o700)
+        tool(cls.verify, "--import", input_bytes=tool(cls.owner, "--export") + tool(cls.wrong, "--export"))
+        for home in (cls.owner, cls.wrong, cls.secret, cls.verify, cls.seal):
+            cls.addClassCleanup(subprocess.run, ["/usr/bin/gpgconf", "--homedir", str(home), "--kill", "gpg-agent"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory(prefix="case-", dir=self.base)
+        self.addCleanup(workspace.cleanup)
+        self.root = Path(workspace.name)
+        for name in ("objects", "used", "exports"):
+            (self.root / name).mkdir(mode=0o700)
+        private_write(self.root / "fixture", DUMMY)
+        self.info = self.ok("seal", "--input", self.root / "fixture", "--keyring", self.seal,
+                            "--recipient", self.recipient)
+        self.object_id = self.info["object_id"]
+        self.object_args = ("--object-id", self.object_id)
+        self.scope = (*self.object_args, "--instance", INSTANCE)
+        self.object_path = self.root / "objects" / (self.object_id + ".gpg")
+        self.export_path = self.root / "exports" / (self.object_id + ".gpg")
+
+    def cli(self, *args, enabled=True):
+        return subprocess.run(
+            [sys.executable, str(HERE / "vault.py"), "--root", str(self.root),
+             *(["--enabled"] if enabled else []), *map(str, args)],
+            capture_output=True, timeout=15, check=False,
+        )
+
+    def ok(self, *args):
+        r = self.cli(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(DUMMY, r.stdout + r.stderr)
+        return json.loads(r.stdout)
+
+    def deny(self, r):
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(r.stdout, b"")
+        self.assertNotIn(DUMMY, r.stderr)
+        self.assertFalse(self.export_path.exists())
+
+    def signed(self, permit=None, by=None):
+        if permit is None:
+            permit = self.ok("export-request", *self.scope)
+        body = private_write(self.root / "permit", json.dumps(permit).encode("utf-8"))
+        sig = private_write(self.root / "signature", tool(by or self.owner, "--output", "-", "--detach-sign", str(body)))
+        return ("--owner-keyring", self.verify, "--owner-fingerprint", self.fingerprint,
+                "--permit", body, "--signature", sig)
+
+    def test_real_round_trip_public_key_only_to_seal_and_real_private_key_to_verify(self):
+        ciphertext = self.object_path.read_bytes()
+        self.assertNotIn(DUMMY, ciphertext)
+        self.assertEqual(hashlib.sha256(ciphertext).hexdigest(), self.info["sha256"])
+        self.assertEqual(tool(self.secret, "--decrypt", input_bytes=ciphertext), DUMMY)
+        _, = self.root.joinpath("objects").iterdir()
+        self.assertEqual(self.ok("verify-decryption", *self.object_args, "--keyring", self.secret)["status"],
+                         "decryption_verified")
+        self.deny(self.cli("verify-decryption", *self.object_args, "--keyring", self.seal))
+        self.deny(self.cli("verify-decryption", *self.object_args, "--keyring", self.secret, enabled=False))
+
+    def test_ciphertext_export_exact_mode_readback_and_replay_after_handoff_removal(self):
+        approval = self.signed()
+        self.assertEqual(self.ok("export", *self.scope, *approval)["status"], "ciphertext_export_staged")
+        self.assertEqual(stat.S_IMODE(self.export_path.stat().st_mode), 0o600)
+        self.assertEqual(self.export_path.read_bytes(), self.object_path.read_bytes())
+        self.export_path.unlink()
+        self.deny(self.cli("export", *self.scope, *approval))
+
+    def test_signature_from_other_known_key_denied(self):
+        self.deny(self.cli("export", *self.scope, *self.signed(by=self.wrong)))
+
+    def test_modified_signature_or_manifest_denied(self):
+        approval = self.signed()
+        manifest = self.root / "permit"
+        private_write(manifest, manifest.read_bytes() + b" ")
+        self.deny(self.cli("export", *self.scope, *approval))
+
+    def test_expired_approval_and_wrong_instance_denied(self):
+        permit = self.ok("export-request", *self.scope)
+        old = dict(permit, issued_at=int(time.time()) - 700, expires_at=int(time.time()) - 100)
+        self.deny(self.cli("export", *self.scope, *self.signed(permit=old)))
+        self.deny(self.cli("export", *self.scope, *self.signed(permit=dict(permit, instance="5" * 32))))
+
+    def test_changed_ciphertext_denied_by_approval_and_gnupg(self):
+        approval = self.signed()
+        data = bytearray(self.object_path.read_bytes())
+        data[-1] ^= 1
+        private_write(self.object_path, data)
+        self.deny(self.cli("export", *self.scope, *approval))
+        self.deny(self.cli("verify-decryption", *self.object_args, "--keyring", self.secret))
+
+    def test_same_approval_concurrency_allows_only_one(self):
+        approval = self.signed()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: self.cli("export", *self.scope, *approval), range(2)))
+        self.assertEqual(sorted(r.returncode for r in results), [0, 1])
+        self.assertEqual(len(list((self.root / "used").iterdir())), 1)
+        self.assertEqual(self.export_path.read_bytes(), self.object_path.read_bytes())
+
+    def test_symlink_objects_and_traversal_denied(self):
+        approval = self.signed()
+        renamed = self.object_path.with_suffix(".other")
+        self.object_path.rename(renamed)
+        self.object_path.symlink_to(renamed)
+        self.deny(self.cli("export", *self.scope, *approval))
+        self.deny(self.cli("export-request", "--object-id", "../not-an-object", "--instance", INSTANCE))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
