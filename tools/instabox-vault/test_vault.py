@@ -246,6 +246,50 @@ class VaultCli(unittest.TestCase):
         self.assertEqual(tool(self.secret, "--decrypt", input_bytes=transport.sealed), FIXTURE)
         self.assertIn(b"x-vault-receipt-proof", headers)
 
+    def test_real_gnupg_eight_mib_ingress_limit(self):
+        import asyncio
+        import crypto_service as cs
+        from test_crypto_service import GATE, JOB, NOW, request
+
+        payload = (b"Eight MiB synthetic acceptance fixture; no real data.\n" * 200000)[:cs.MAX_INPUT]
+        self.assertEqual(len(payload), 8 * 1024 * 1024)
+        digest = hashlib.sha256(payload).hexdigest()
+        events = []
+
+        class Claims:
+            def claim(self, instance, job, timestamp, digest_hex, size):
+                events.append(("claim", instance, job, timestamp, digest_hex, size))
+                return True
+
+        class Custody:
+            recorded = None
+
+            def put(self, receipt, sealed):
+                self.recorded = sealed
+                events.append("store")
+                return {**receipt, "status": "stored"}
+
+            def restore(self, receipt):
+                events.append("restore")
+                return self.recorded
+
+        custody = Custody()
+        app = cs.CryptoService((GATE, cs.VaultEngine(self.seal, self.secret, self.recipient),
+                                custody, Claims()), lambda: NOW)
+        too_large = asyncio.run(request(app, payload=payload + b"x"))
+        self.assertEqual(too_large[0], 400)
+        self.assertEqual(events, [])
+        status, headers, response = asyncio.run(request(app, payload=payload))
+        self.assertEqual(status, 201)
+        self.assertEqual(len(events), 3)
+        self.assertEqual(events[0], ("claim", GATE.instance, JOB, NOW,
+                                      hashlib.sha256(custody.recorded).hexdigest(), len(custody.recorded)))
+        self.assertEqual(events[1:], ["store", "restore"])
+        self.assertNotIn(b"synthetic acceptance fixture", response)
+        self.assertIn(b"x-vault-receipt-proof", headers)
+        clear = tool(self.secret, "--decrypt", input_bytes=custody.recorded)
+        self.assertEqual((len(clear), hashlib.sha256(clear).hexdigest()), (len(payload), digest))
+
     def test_same_approval_concurrency_allows_only_one(self):
         approval = self.signed()
         with ThreadPoolExecutor(max_workers=2) as pool:
