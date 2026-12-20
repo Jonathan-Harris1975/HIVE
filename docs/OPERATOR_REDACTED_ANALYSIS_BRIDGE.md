@@ -79,7 +79,10 @@ operator approval key. Install only the signer public key on AIMS and keep
 management secrets only in the authority's approved secret storage. Do not
 enable any paid flag, publish an authority endpoint or dispatch test inference
 until the exact private mesh/port, authenticated scope and budget proof are
-verified from the live deployment.
+verified from the live deployment. The signed permit’s HIVE deployment field
+must match the platform-provided `KOYEB_REGIONAL_DEPLOYMENT_ID`, not a service
+ID or the top-level deployment shown in the dashboard. A same-commit
+redeployment with a different regional ID invalidates the prior permit.
 
 ### Persistent paid-attempt counter (Cloudflare)
 

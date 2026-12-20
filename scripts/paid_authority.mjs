@@ -156,7 +156,8 @@ export function makePaidAuthority(config, { fetchOnce = fetch, now = Date.now, a
   if (typeof admitAttempt !== "function" || signer.asymmetricKeyType !== "ed25519" || createPublicKey(signer).export({ type: "spki", format: "pem" })
     === createPublicKey(config.ownerKey).export({ type: "spki", format: "pem" })
     || ![config.openRouterRead, config.cloudflareRead].every((value) => typeof value === "string" && TOKEN.test(value))
-    || config.openRouterRead === config.cloudflareRead || permit.binding.hiveRelease !== config.hiveRelease) throw invalid();
+    || config.openRouterRead === config.cloudflareRead || permit.binding.hiveRelease !== config.hiveRelease
+    || !UUID.test(config.hiveDeployment || "") || permit.binding.hiveDeployment !== config.hiveDeployment) throw invalid();
   let active = false;
   let custodyLeases = 0;
   return async (input, signal) => {
@@ -243,7 +244,8 @@ function run(env) {
   if (new Set([...secret, ...counter]).size !== 6) throw invalid();
   const admitAttempt = makePaidAttemptClient({ token: counter[0], clientId: counter[1], clientSecret: counter[2] });
   const issue = makePaidAuthority({ payload: value("PERMIT"), signature: value("PERMIT_SIGNATURE"), ownerKey: pem("OWNER_PUBLIC_KEY"),
-    signer: pem("SIGNER_PRIVATE_KEY"), hiveRelease: env.KOYEB_GIT_SHA, openRouterRead: secret[1], cloudflareRead: secret[2] }, { admitAttempt });
+    signer: pem("SIGNER_PRIVATE_KEY"), hiveRelease: env.KOYEB_GIT_SHA,
+    hiveDeployment: env.KOYEB_REGIONAL_DEPLOYMENT_ID, openRouterRead: secret[1], cloudflareRead: secret[2] }, { admitAttempt });
   const server = makePrivateLeaseServer({ issue, bind, peer, token });
   server.on("error", () => { process.exitCode = 1; });
   server.listen({ host: bind, port: PORT, exclusive: true });

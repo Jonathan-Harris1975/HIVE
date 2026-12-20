@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from app.services import paid_authority_runtime as runtime
 from app.services.paid_authority_runtime import start_paid_authority
 
 
@@ -27,3 +28,26 @@ def test_node_authority_safety_and_contract():
         cwd=root, check=False, capture_output=True, text=True, timeout=20,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_launcher_passes_only_scoped_env_and_live_regional_id(monkeypatch):
+    for key in runtime._SCOPED:
+        monkeypatch.setenv(runtime._PREFIX + key, "fixture")
+    monkeypatch.setenv("HIVE_PAID_AUTHORITY_ENABLED", "true")
+    for name in runtime._KOYEB:
+        monkeypatch.setenv(name, "fixture")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "not-for-lease-child")
+    monkeypatch.delenv("KOYEB_REGIONAL_DEPLOYMENT_ID")
+    launches = []
+    async def launch(*args, **kwargs):
+        launches.append(kwargs["env"])
+        return object()
+
+    monkeypatch.setattr(runtime.asyncio, "create_subprocess_exec", launch)
+    assert asyncio.run(start_paid_authority("production")) is None
+    assert not launches
+    regional_id = "bcd1ac99-6a7b-4bd4-b75c-bb7ae4e88888"
+    monkeypatch.setenv("KOYEB_REGIONAL_DEPLOYMENT_ID", regional_id)
+    assert asyncio.run(start_paid_authority("production")) is not None
+    assert launches[0]["KOYEB_REGIONAL_DEPLOYMENT_ID"] == regional_id
+    assert "OPENROUTER_API_KEY" not in launches[0]
