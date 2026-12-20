@@ -207,6 +207,45 @@ class VaultCli(unittest.TestCase):
         self.assertEqual(self.ok("verify-decryption", *self.object_args,
                                  root=target)["status"], "decryption_verified")
 
+    def test_real_gnupg_through_private_crypto_ingress(self):
+        import asyncio
+        import crypto_service as cs
+        from test_crypto_service import FIXTURE, GATE, JOB, NOW, request
+
+        original = self
+        events = []
+
+        class Claims:
+            def claim(self, instance, job, issued, digest, size):
+                original.assertEqual((instance, job, issued), (GATE.instance, JOB, NOW))
+                events.append(("claimed", digest, size))
+                return True
+
+        class Transport:
+            sealed = None
+
+            def put(self, descriptor, sealed):
+                original.assertNotIn(FIXTURE, sealed)
+                original.assertEqual((descriptor["sha256"], len(sealed)), events[0][1:])
+                self.sealed = sealed
+                events.append("put")
+                return {**descriptor, "status": "stored"}
+
+            def restore(self, descriptor):
+                original.assertEqual(descriptor["object_id"], JOB)
+                events.append("restore")
+                return self.sealed
+
+        transport = Transport()
+        app = cs.CryptoService((GATE, cs.VaultEngine(self.seal, self.secret, self.recipient),
+                                transport, Claims()), lambda: NOW)
+        status, headers, result = asyncio.run(request(app))
+        self.assertEqual(status, 201)
+        self.assertEqual(events[1:], ["put", "restore"])
+        self.assertNotIn(FIXTURE, result)
+        self.assertEqual(tool(self.secret, "--decrypt", input_bytes=transport.sealed), FIXTURE)
+        self.assertIn(b"x-vault-receipt-proof", headers)
+
     def test_same_approval_concurrency_allows_only_one(self):
         approval = self.signed()
         with ThreadPoolExecutor(max_workers=2) as pool:
