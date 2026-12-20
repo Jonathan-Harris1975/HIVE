@@ -47,6 +47,7 @@ from app.api.workflows import router as workflows_router
 from app.core.config import Settings, get_settings
 from app.core.middleware import ProductionMiddleware
 from app.core.production import enforce_production_readiness
+from app.services.paid_authority_runtime import start_paid_authority, stop_paid_authority
 from app.services import model_registry
 from app.services.repository_manager import rehydrate_registry_from_r2
 from app.storage.d1 import D1MetadataStore
@@ -109,7 +110,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             if not schema_result.get("ok") and active_settings.production_require_database:
                 raise RuntimeError(f"HIVE SQL schema auto-init failed: {schema_result.get('error')}")
-        yield
+        paid_authority = await start_paid_authority(active_settings.app_env)
+        try:
+            yield
+        finally:
+            await stop_paid_authority(paid_authority)
         logger.info("HIVE shutdown complete")
 
     docs_url = "/docs" if active_settings.expose_api_docs else None
