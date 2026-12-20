@@ -47,7 +47,7 @@ class FakeControl:
         return self.data
 
     @contextmanager
-    def __call__(self, _):
+    def __call__(self, _, *, cancel):
         self.open += 1
         try:
             yield self
@@ -315,6 +315,144 @@ class OutboundTest(unittest.TestCase):
                     self.assertIsNone(outbound.configured(env|changes))
         with patch("owner_delivery.os.geteuid",return_value=0):
             self.assertIsNone(outbound.configured(env))
+
+    def test_shutdown_during_dns_does_not_open_a_socket_after_join_times_out(self):
+        started = threading.Event()
+        unblock = threading.Event()
+
+        def resolver(*_a, **_k):
+            started.set()
+            if not unblock.wait(5):
+                raise AssertionError("DNS fixture was not released")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.11", 443))]
+
+        worker = outbound.Runtime(CONFIG, lambda *_: self.fail("no approval claim"))
+        with patch("owner_outbound.socket.getaddrinfo", side_effect=resolver), \
+                patch("owner_outbound.socket.socket") as s, patch("owner_outbound.tls_context") as tls:
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                worker.stop()
+                self.assertTrue(worker.thread.is_alive(), "simulates an uncancellable host DNS call")
+            finally:
+                unblock.set()
+                worker.thread.join(timeout=2)
+            self.assertFalse(worker.thread.is_alive())
+            s.assert_not_called()
+            tls.assert_not_called()
+
+    def test_shutdown_closes_inflight_tcp_and_does_not_enter_tls(self):
+        connected = threading.Event()
+        aborted = threading.Event()
+
+        class Raw:
+            def __init__(self):
+                self.closed = False
+
+            def settimeout(self, _):
+                pass
+
+            def connect(self, _):
+                connected.set()
+                if not aborted.wait(2):
+                    raise AssertionError("TCP fixture was not cancelled")
+                # Simulates the kernel reporting a racing successful connect.
+
+            def shutdown(self, _):
+                aborted.set()
+
+            def close(self):
+                self.closed = True
+
+        worker = outbound.Runtime(CONFIG, lambda *_: self.fail("no approval claim"))
+        raw = Raw()
+        address = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.12", 443))]
+        with patch("owner_outbound.socket.getaddrinfo", return_value=address), \
+                patch("owner_outbound.socket.socket", return_value=raw), \
+                patch("owner_outbound.tls_context") as tls:
+            worker.start()
+            self.assertTrue(connected.wait(2))
+            worker.stop()
+            self.assertFalse(worker.thread.is_alive())
+            self.assertTrue(raw.closed)
+            tls.assert_not_called()
+
+    def test_shutdown_closes_inflight_tls_and_does_not_enter_websocket(self):
+        started = threading.Event()
+        aborted = threading.Event()
+
+        class FakeSocket:
+            def __init__(self):
+                self.closed = False
+
+            def settimeout(self, _):
+                pass
+
+            def connect(self, _):
+                pass
+
+            def shutdown(self, _):
+                aborted.set()
+
+            def close(self):
+                self.closed = True
+
+        class FakeTLS(FakeSocket):
+            def do_handshake(self):
+                started.set()
+                if not aborted.wait(2):
+                    raise AssertionError("TLS fixture was not cancelled")
+
+        worker = outbound.Runtime(CONFIG, lambda *_: self.fail("no approval claim"))
+        raw, tls = FakeSocket(), FakeTLS()
+        address = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.13", 443))]
+        with patch("owner_outbound.socket.getaddrinfo", return_value=address), \
+                patch("owner_outbound.socket.socket", return_value=raw), \
+                patch("owner_outbound.tls_context") as context, \
+                patch("websockets.sync.client.ClientConnection") as ws:
+            context.return_value.wrap_socket.return_value = tls
+            worker.start()
+            self.assertTrue(started.wait(2))
+            worker.stop()
+            self.assertFalse(worker.thread.is_alive())
+            self.assertTrue(raw.closed)
+            self.assertTrue(tls.closed)
+            ws.assert_not_called()
+            self.assertFalse(context.return_value.wrap_socket.call_args.kwargs["do_handshake_on_connect"])
+
+    def test_shutdown_between_socket_and_websocket_context_sends_no_auth_handshake(self):
+        stop = outbound.ControlStop(threading.Event())
+        client, server = socket.socketpair()
+        self.addCleanup(server.close)
+        stopped_at_context = threading.Event()
+
+        class WS:
+            def __init__(self, *_a, **_kw):
+                # Stop while the already constructed TLS socket is about to
+                # enter the library's credential-bearing handshake.
+                stop.stop()
+                stopped_at_context.set()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def handshake(self, *_a, **_kw):
+                raise AssertionError("an authenticated handshake must not start")
+
+        def prepared(cancel):
+            cancel.attach(client)
+            return client
+
+        with patch("owner_outbound.direct_control_socket", side_effect=prepared), \
+                patch("websockets.sync.client.ClientConnection", WS):
+            with self.assertRaises(outbound.RelayDenied):
+                with outbound.control_link(CONFIG, cancel=stop):
+                    self.fail("shutdown cannot leave an open runtime path")
+        self.assertTrue(stopped_at_context.is_set())
+        self.assertEqual(server.recv(32), b"")
 
     def test_outbound_lifespan_starts_and_stops_without_opening_route(self):
         events=[]

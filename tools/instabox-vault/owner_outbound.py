@@ -88,13 +88,91 @@ def tls_context():
     return context
 
 
-def direct_control_socket():
-    raw = socket.create_connection((HOST, 443), timeout=4)
-    try:
-        return tls_context().wrap_socket(raw, server_hostname=HOST)
-    except Exception:
-        raw.close()
-        raise
+class ControlStop:
+    """Own at most the one raw/TLS control socket until its context exits."""
+
+    def __init__(self, event):
+        self.event = event
+        self.lock = threading.Lock()
+        self.active = None
+
+    def check(self):
+        if self.event.is_set():
+            raise RelayDenied()
+
+    def attach(self, active):
+        with self.lock:
+            self.check()
+            self.active = active
+
+    def detach(self, active):
+        with self.lock:
+            if self.active is active:
+                self.active = None
+
+    def stop(self):
+        with self.lock:
+            active, self.active = self.active, None
+            try:
+                if active is not None:
+                    # Close the live transport before publishing cancellation.
+                    # An attaching replacement is fenced by this same lock.
+                    with suppress(OSError):
+                        active.shutdown(socket.SHUT_RDWR)
+                    with suppress(OSError):
+                        active.close()
+            finally:
+                self.event.set()
+
+
+def direct_control_socket(cancel):
+    cancel.check()
+    deadline = time.monotonic() + 4
+    # DNS can block in the host resolver. Its return must not start a socket
+    # (or credential-bearing handshake) after ASGI shutdown.
+    addresses = socket.getaddrinfo(HOST, 443, type=socket.SOCK_STREAM)
+    cancel.check()
+    for family, kind, protocol, _, address in addresses:
+        cancel.check()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        raw = socket.socket(family, kind, protocol)
+        tls = None
+        connected = False
+        tcp_ready = False
+        try:
+            cancel.attach(raw)
+            raw.settimeout(left)
+            raw.connect(address)
+            tcp_ready = True
+            cancel.check()
+            # Register the active TLS socket before any TLS I/O. Wrap may
+            # transfer fd ownership while cancellation closes the raw socket.
+            tls = tls_context().wrap_socket(raw, server_hostname=HOST, do_handshake_on_connect=False)
+            cancel.attach(tls)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise RelayDenied()
+            tls.settimeout(left)
+            cancel.check()
+            tls.do_handshake()
+            cancel.check()
+            connected = True
+            return tls
+        except OSError:
+            cancel.check()
+            if tcp_ready:
+                # Do not try another endpoint after TLS/identity failed.
+                raise
+        finally:
+            if not connected:
+                cancel.detach(raw)
+                raw.close()
+                if tls is not None:
+                    cancel.detach(tls)
+                    tls.close()
+    raise RelayDenied()
 
 
 class Control:
@@ -110,7 +188,7 @@ class Control:
 
 
 @contextmanager
-def control_link(config):
+def control_link(config, *, cancel=None):
     # Explicit socket + established protocol handshake prevents the library's
     # redirect/reconnect/proxy convenience APIs from forwarding credentials.
     from websockets.client import ClientProtocol
@@ -118,18 +196,23 @@ def control_link(config):
     from websockets.sync.client import ClientConnection
     from websockets.uri import parse_uri
 
-    tls = direct_control_socket()
+    cancel = cancel if cancel is not None else ControlStop(threading.Event())
+    tls = direct_control_socket(cancel)
     try:
+        cancel.check()
         tls.settimeout(None)
         ws = ClientConnection(tls, ClientProtocol(parse_uri("wss://" + HOST + CONTROL),
                                                   origin=None, extensions=None, subprotocols=None,
                                                   max_size=FRAME_MAX, logger=QUIET),
                               ping_interval=15, ping_timeout=8, close_timeout=1, max_queue=1)
         with ws:
+            cancel.check()
             ws.handshake(additional_headers=config.headers(), user_agent_header=None, timeout=4)
+            cancel.check()
             ws.start_keepalive()
             yield Control(ws, State.OPEN)
     finally:
+        cancel.detach(tls)
         tls.close()
 
 
@@ -206,6 +289,7 @@ class Runtime:
         self.clock = clock
         self.monotonic = monotonic
         self.stop_event = threading.Event()
+        self.control_stop = ControlStop(self.stop_event)
         self.thread = None
         self.seen = {}
 
@@ -226,7 +310,7 @@ class Runtime:
     def one(self):
         if self.stop_event.is_set():
             raise RelayDenied()
-        with self.control(self.config) as channel:
+        with self.control(self.config, cancel=self.control_stop) as channel:
             end_control = self.monotonic() + SESSION_MAX
             while not self.stop_event.is_set() and self.monotonic() < end_control and channel.live():
                 try:
@@ -283,7 +367,7 @@ class Runtime:
             self.thread.start()
 
     def stop(self):
-        self.stop_event.set()
+        self.control_stop.stop()
         if self.thread is not None:
             self.thread.join(timeout=2)
 
