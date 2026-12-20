@@ -34,6 +34,7 @@ RUN test "$TARGETARCH" = amd64 \
     && python -I -B /build/fetch_instabox.py
 
 FROM crypto AS crypto-service
+COPY crypto_bootstrap.py /opt/vault/
 COPY --from=private-http-deps /build/deps /usr/local/lib/python3.14/site-packages/
 COPY crypto_service.py ingestion_claims.py owner_delivery.py owner_delivery_evidence.py \
      owner_release.py browser_approval.py claim_client.py private_app.py /opt/vault/

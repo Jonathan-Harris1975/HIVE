@@ -29,6 +29,8 @@ jobs:
           test -x /usr/bin/gpg
           test "$(id -u)" -ne 0
           python3 -B test_vault.py
+          python3 -B test_crypto_bootstrap.py
+          python3 -B test_crypto_bootstrap_real.py
           python3 -B test_instabox_transport.py
           python3 -B test_transport_service.py
           python3 -B test_custody_client.py
