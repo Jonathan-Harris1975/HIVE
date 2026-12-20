@@ -10,10 +10,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import provenance_attestation as pa
+from browser_approval import ED25519_SPKI, openssl_verify
 from crypto_bootstrap import (
     ENABLE, MARKER, PRIMARY, PUBLIC_EXPORT, PUBLIC_HOME, RECIPIENT, SANDBOX_PROBE,
     SECRET_EXPORT, SECRET_HOME, BootstrapDenied, clean_env, mount_is_ram,
-    no_visible_swap, prepare, serve, transfer_material,
+    cleanup, no_visible_swap, prepare, serve, transfer_material, verify_staged_signer,
 )
 
 MASTER = "1" * 40
@@ -145,13 +147,15 @@ class KeyBootstrapTest(unittest.TestCase):
             clean.assert_called_once_with(root, (pub, sec))
 
     def test_real_exec_replaces_initial_proc_environment_marker(self):
-        incoming = {**os.environ, **self.env}
+        incoming = {**os.environ, **self.env, pa.BOOT_SIGNER_MATERIAL: "synthetic-marker-only",
+                    pa.BOOT_SIGNER_ENABLE: "1"}
         clean = clean_env(incoming, self.root / "public", self.root / "decrypt")
         fixture = """
 import json, os, sys
 original = open('/proc/self/environ','rb').read()
 assert b'HIVE_VAULT_GPG_SECRET_SUBKEY_EXPORT_B64=' in original
-script = "x=open('/proc/self/environ','rb').read(); assert b'HIVE_VAULT_GPG_SECRET_SUBKEY_EXPORT_B64=' not in x; assert b'HIVE_VAULT_BOOTSTRAPPED=1' in x"
+assert b'HIVE_VAULT_PROVENANCE_SIGNER_PKCS8_B64=' in original
+script = "x=open('/proc/self/environ','rb').read(); assert b'HIVE_VAULT_GPG_SECRET_SUBKEY_EXPORT_B64=' not in x; assert b'HIVE_VAULT_BOOTSTRAPPED=1' in x; assert b'HIVE_VAULT_PROVENANCE_SIGNER_PKCS8_B64=' not in x"
 os.execve(sys.executable, [sys.executable, '-I', '-B', '-c', script], json.loads(sys.argv[1]))
 """
         # This argv carries only synthetic non-key settings. Production
@@ -160,6 +164,94 @@ os.execve(sys.executable, [sys.executable, '-I', '-B', '-c', script], json.loads
         proc = subprocess.run([sys.executable, "-I", "-B", "-c", fixture, json.dumps(clean)],
                               env=incoming, timeout=5, capture_output=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+class SignerBootstrapTest(unittest.TestCase):
+    setUp = KeyBootstrapTest.setUp
+    prove = KeyBootstrapTest.prove
+    gpg = KeyBootstrapTest.gpg
+    @classmethod
+    def setUpClass(cls):
+        cls.der = subprocess.check_output(
+            ["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519", "-outform", "DER"],
+            stderr=subprocess.DEVNULL, timeout=5,
+        )
+        derived = pa.openssl_with_memory(cls.der)
+        if not derived.startswith(ED25519_SPKI):
+            raise AssertionError("Unexpected synthetic public key format")
+        cls.public = derived[len(ED25519_SPKI):]
+
+    def signer_env(self):
+        return {**self.env, pa.ATTEST_ENABLE: "1", pa.BOOT_SIGNER_ENABLE: "1",
+                pa.BOOT_SIGNER_MATERIAL: base64.b64encode(self.der).decode(),
+                pa.SIGNER_PIN: self.public.hex(), pa.SIGNER_KID: "synthetic-custody",
+                "HIVE_VAULT_CRYPTO_SERVICE_ENABLED": "1"}
+
+    def stage_at(self, root, env, *, prove=None):
+        return prepare(env, stage=lambda: (root, prove or self.prove), runner=self.gpg)
+
+    def test_protected_signer_loads_and_signs_after_two_distinct_cold_starts(self):
+        # The real tmpfs and OpenSSL are used; only the GnuPG, producer,
+        # and external provider operations are synthetic in this test.
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as parent:
+            parent = Path(parent)
+            expected = {"object_id": "a" * 32, "sha256": "b" * 64, "size_bytes": 42,
+                        "status": pa.STATUS}
+            roots = []
+            with patch.object(pa, "BOOT_ROOT", parent):
+                for epoch in range(2):
+                    root = parent / (pa.BOOT_PREFIX + str(epoch))
+                    root.mkdir(mode=0o700)
+                    _, homes, clean = self.stage_at(root, self.signer_env())
+                    roots.append(root)
+                    self.assertNotIn(pa.BOOT_SIGNER_MATERIAL, clean)
+                    self.assertEqual(clean[pa.BOOT_SIGNER_ENABLE], "1")
+                    self.assertEqual((root / pa.BOOT_KEY_DIR / pa.KEYFILE).stat().st_mode & 0o777, 0o400)
+                    attestor = pa.enrolled_attestor(clean, instance="c" * 32, producer="fixture-producer")
+                    head, claims, signature = attestor.attest(expected, 42).encode().split(b".")
+                    openssl_verify(self.public, head + b"." + claims, base64.urlsafe_b64decode(signature + b"=="))
+                    with self.assertRaises(pa.AttestationUnavailable):
+                        pa.enrolled_attestor({**clean, MARKER: "0"}, instance="c" * 32, producer="fixture-producer")
+                    cleanup(root, homes)
+                    self.assertFalse(root.exists())
+                    with self.assertRaises(pa.AttestationUnavailable):
+                        pa.enrolled_attestor(clean, instance="c" * 32, producer="fixture-producer")
+            self.assertNotEqual(roots[0], roots[1])
+
+    def test_unbound_mismatched_or_noncanonical_signing_material_fails_without_residue(self):
+        allowed = self.signer_env()
+        for i, config in enumerate((
+            {**allowed, pa.BOOT_SIGNER_ENABLE: "0"},
+            {**allowed, pa.BOOT_SIGNER_ENABLE: "2"},
+            {**allowed, pa.ATTEST_ENABLE: "0"},
+            {**allowed, pa.SIGNER_PIN: "00" * 32},
+            {**allowed, pa.OWNER_PIN: self.public.hex()},
+            {**allowed, pa.BOOT_SIGNER_MATERIAL: "A" * 64},
+            {**allowed, pa.BOOT_SIGNER_MATERIAL: allowed[pa.BOOT_SIGNER_MATERIAL] + " "},
+            {k: v for k, v in allowed.items() if k != pa.BOOT_SIGNER_MATERIAL},
+        )):
+            root = self.parent / f"fixture-{i}"
+            root.mkdir(mode=0o700)
+            with self.subTest(case=i), self.assertRaises(BootstrapDenied):
+                self.stage_at(root, config)
+            self.assertFalse(root.exists())
+
+    def test_signer_must_be_on_the_proven_mount_before_first_write_and_at_serve(self):
+        seen = []
+        def refuse_key(path):
+            if path.name == pa.KEYFILE:
+                seen.append(path.stat().st_size)
+                raise BootstrapDenied()
+        with self.assertRaises(BootstrapDenied):
+            self.stage_at(self.root, self.signer_env(), prove=refuse_key)
+        self.assertEqual(seen, [0])
+        self.assertFalse(self.root.exists())
+        self.root.mkdir(mode=0o700)
+        _, _, clean = self.stage_at(self.root, self.signer_env())
+        verify_staged_signer(self.root, clean, self.prove)
+        path = self.root / pa.BOOT_KEY_DIR / pa.KEYFILE
+        path.chmod(0o644)
+        with self.assertRaises(BootstrapDenied):
+            verify_staged_signer(self.root, clean, self.prove)
 
 
 if __name__ == "__main__":
