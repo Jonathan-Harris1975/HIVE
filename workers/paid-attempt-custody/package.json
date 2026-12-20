@@ -1,0 +1,7 @@
+{
+  "name": "hive-paid-attempt-custody",
+  "private": true,
+  "devDependencies": {
+    "miniflare": "4.20260730.0"
+  }
+}
