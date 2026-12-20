@@ -145,7 +145,8 @@ def main():
         require(key.startswith("ibk_") and not any(c.isspace() for c in key))
         state = private_directory(Path(os.environ["HIVE_INSTABOX_TRANSPORT_HOME"]))
         env = {"PATH": "/usr/bin:/bin", "HOME": str(state), "XDG_CONFIG_HOME": str(state),
-               "LANG": "C", "INSTABOX_NO_UPDATE_CHECK": "1", "INSTABOX_API_KEY": key,
+               "LANG": "C", "INSTABOX_NO_UPDATE_CHECK": "1", "INSTABOX_NO_TELEMETRY": "1",
+               "INSTABOX_API_KEY": key,
                "INSTABOX_API_URL": "https://api.instabox.sh"}
 
         # The child inherits the per-file cap, including its staging and

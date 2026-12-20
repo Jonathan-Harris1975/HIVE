@@ -8,7 +8,8 @@ import re
 import time
 
 MAX_BYTES = 33 * 1024 * 1024
-HOST = "hive-vault-transport.hive-vault"
+# Use the exact same-region Koyeb private DNS name shown by the service.
+HOST = "hive-vault-transport.hive-vault.internal"
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 ID = re.compile(r"[0-9a-f]{32}\Z")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,86}\Z")
