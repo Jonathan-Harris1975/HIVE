@@ -29,6 +29,7 @@ from app.api.optimisation_engine import (
 )
 from app.api.optimisation_engine import router as optimisation_engine_router
 from app.api.providers import router as providers_router
+from app.api.public_web_search import router as public_web_search_router
 from app.api.recovery import router as recovery_router
 from app.api.repositories import router as repositories_router
 from app.api.repository_council import router as repository_council_router
@@ -180,6 +181,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(runtime_router)
     application.include_router(models_router, prefix="/v1")
     application.include_router(chat_router, prefix="/v1")
+    application.include_router(public_web_search_router, prefix="/v1")
     application.include_router(files_router, prefix="/v1")
     application.include_router(db_router, prefix="/v1")
     application.include_router(vectorize_router, prefix="/v1")
