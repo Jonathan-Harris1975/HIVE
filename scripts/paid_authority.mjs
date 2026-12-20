@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { isIPv4 } from "node:net";
 import { networkInterfaces } from "node:os";
 import { fileURLToPath } from "node:url";
+import { makePaidAttemptClient } from "./paid_attempt_client.mjs";
 
 const PORT = 18769;
 const HOST = "hive.liable-loreen.internal";
@@ -149,10 +150,10 @@ function proofFor(permit, purpose, checkedAtMs) {
 }
 
 /** Issue leases only after a separately signed, tightly scoped operator permit AND live official readbacks. */
-export function makePaidAuthority(config, { fetchOnce = fetch, now = Date.now } = {}) {
+export function makePaidAuthority(config, { fetchOnce = fetch, now = Date.now, admitAttempt } = {}) {
   const permit = verifyPermit(config);
   const signer = createPrivateKey(config.signer);
-  if (signer.asymmetricKeyType !== "ed25519" || createPublicKey(signer).export({ type: "spki", format: "pem" })
+  if (typeof admitAttempt !== "function" || signer.asymmetricKeyType !== "ed25519" || createPublicKey(signer).export({ type: "spki", format: "pem" })
     === createPublicKey(config.ownerKey).export({ type: "spki", format: "pem" })
     || ![config.openRouterRead, config.cloudflareRead].every((value) => typeof value === "string" && TOKEN.test(value))
     || config.openRouterRead === config.cloudflareRead || permit.binding.hiveRelease !== config.hiveRelease) throw invalid();
@@ -168,13 +169,15 @@ export function makePaidAuthority(config, { fetchOnce = fetch, now = Date.now } 
     active = true;
     try {
       if (!await verifyLive({ ...config, permit }, fetchOnce, signal)) throw invalid();
+      await admitAttempt(input.purpose === "custody" ? "claim" : "verify", permit.grant,
+        permit.admission.maxPaidAttemptLeases, signal, input.challenge);
+      if (input.purpose === "custody") custodyLeases++;
       const checkedAtMs = now();
       if (signal.aborted || !int(checkedAtMs) || checkedAtMs < before || checkedAtMs >= permit.expiresAtMs
         || checkedAtMs - before >= 2500) throw invalid();
       const evidence = proofFor(permit, input.purpose, checkedAtMs);
       const raw = Buffer.from(JSON.stringify({ schema: ATTESTATION, purpose: input.purpose, challenge: input.challenge,
         binding: permit.binding, grant: permit.grant, evidence }));
-      if (input.purpose === "custody") custodyLeases++;
       return { payload: raw.toString("base64url"), signature: sign(null, raw, signer).toString("base64url") };
     } finally { active = false; }
   };
@@ -236,8 +239,11 @@ function run(env) {
   if (!addresses.some((record) => !record.internal && record.family === "IPv4" && record.address === bind)
     || addresses.some((record) => record.address === peer)) throw invalid();
   const pem = (key) => value(key).replaceAll("\\n", "\n");
+  const counter = [value("ATTEMPT_CALL_TOKEN"), value("ATTEMPT_ACCESS_CLIENT_ID"), value("ATTEMPT_ACCESS_CLIENT_SECRET")];
+  if (new Set([...secret, ...counter]).size !== 6) throw invalid();
+  const admitAttempt = makePaidAttemptClient({ token: counter[0], clientId: counter[1], clientSecret: counter[2] });
   const issue = makePaidAuthority({ payload: value("PERMIT"), signature: value("PERMIT_SIGNATURE"), ownerKey: pem("OWNER_PUBLIC_KEY"),
-    signer: pem("SIGNER_PRIVATE_KEY"), hiveRelease: env.KOYEB_GIT_SHA, openRouterRead: secret[1], cloudflareRead: secret[2] });
+    signer: pem("SIGNER_PRIVATE_KEY"), hiveRelease: env.KOYEB_GIT_SHA, openRouterRead: secret[1], cloudflareRead: secret[2] }, { admitAttempt });
   const server = makePrivateLeaseServer({ issue, bind, peer, token });
   server.on("error", () => { process.exitCode = 1; });
   server.listen({ host: bind, port: PORT, exclusive: true });

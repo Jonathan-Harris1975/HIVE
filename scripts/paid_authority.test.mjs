@@ -37,14 +37,14 @@ const actual = {
   lock: { rules: [{ enabled: true, prefix: `hive-paid-zdr/v1/${EPOCH}/`, condition: { type: "Indefinite" } }] },
 };
 
-function setup({ patch = {}, overrides = {}, privateKey = owner.privateKey, clock = NOW } = {}) {
+function setup({ patch = {}, overrides = {}, privateKey = owner.privateKey, clock = NOW, admitAttempt = async () => {} } = {}) {
   const bytes = Buffer.from(JSON.stringify({ ...permit, ...patch }), "utf8");
   const cfg = { payload: bytes.toString("base64url"), signature: sign(null, bytes, privateKey).toString("base64url"),
     ownerKey: owner.publicKey.export({ type: "spki", format: "pem" }),
     signer: signer.privateKey.export({ type: "pkcs8", format: "pem" }), hiveRelease: binding.hiveRelease,
     openRouterRead: OKEY, cloudflareRead: CKEY };
   const calls = [];
-  const issue = makePaidAuthority(cfg, { now: () => clock, fetchOnce: async (url, init) => {
+  const issue = makePaidAuthority(cfg, { admitAttempt, now: () => clock, fetchOnce: async (url, init) => {
     calls.push(url);
     const path = new URL(url).pathname;
     const isOpenRouter = url.startsWith("https://openrouter.ai/api/v1/");
@@ -144,4 +144,18 @@ test("private HTTP route denies wrong host, wrong bearer and public-like paths b
   const accepted = await send();
   assert.equal(accepted.status, 200);
   assert.equal(unsigned(JSON.parse(accepted.body)).purpose, "release");
+});
+
+test("counter refusal cannot sign a lease or fall back to process-local admission", async () => {
+  let attempts = 0;
+  const f = setup({ admitAttempt: async (purpose, g, limit, scope, challenge) => {
+    assert.equal(purpose, "claim");
+    assert.deepEqual(g, grant);
+    assert.equal(limit, 1);
+    assert.ok(!scope.aborted && challenge);
+    attempts++;
+    throw new Error("counter unavailable");
+  } });
+  await assert.rejects(f.issue(fork("custody"), signal()));
+  assert.equal(attempts, 1);
 });
