@@ -79,4 +79,42 @@ operator approval key. Install only the signer public key on AIMS and keep
 management secrets only in the authority's approved secret storage. Do not
 enable any paid flag, publish an authority endpoint or dispatch test inference
 until the exact private mesh/port, authenticated scope and budget proof are
-verified from the live deployment.
+verified from the live deployment. The signed permit’s HIVE deployment field
+must match the platform-provided `KOYEB_REGIONAL_DEPLOYMENT_ID`, not a service
+ID or the top-level deployment shown in the dashboard. A same-commit
+redeployment with a different regional ID invalidates the prior permit.
+
+### Persistent paid-attempt counter (Cloudflare)
+
+The independent authority must claim a slot from the dedicated SQLite-backed
+`hive-paid-attempt-custody` Durable Object before it signs a custody lease.
+It performs a separate no-mutation check for release leases. An exhausted,
+missing, expired, unverified or unreachable counter never falls back to
+in-memory approval. R2 still owns the immutable reservation and settlement.
+Only fixed grant metadata and the one-time authority challenge reach the
+counter: no prompts, answers, inference credentials or raw receipts.
+
+1. Verify the current Cloudflare plan and available included usage for Workers,
+   SQLite Durable Objects and R2. Do not change account-wide spend settings.
+   Deploy only the isolated Worker, with both flags false, no public route,
+   no workers.dev or preview access and no log or trace sinks.
+2. Before attaching the exact custom domain, require a Cloudflare Access
+   service-auth policy for it, with no bypass, wildcard or public allowance.
+   The Worker additionally authenticates its distinct call bearer and exact
+   hostname. Keep the short-lived enrollment bearer and Access principal
+   separate from HIVE's caller credentials. Verify unsigned/deauthorized traffic
+   is denied by Access before it reaches the Worker; never add a public fallback.
+3. Retain the independently verified DO namespace identity across versions.
+   Never recreate the binding, restore older counter data, or enroll a
+   replacement for a month whose admission history is uncertain. If continuity
+   cannot be guaranteed, disable the counter and do not sign another grant.
+4. Under operator change control, temporarily enable enrollment, supply the
+   exact approved grant and cap once, and disable enrollment and revoke the
+   enrollment credentials. One UTC month admits at most one grant; test with
+   a separate namespace so a synthetic run cannot consume a production grant.
+   Keep the short signed operator permit, exact releases, immutable R2 lock,
+   restricted writer and storage allowance requirements in force.
+5. Bind only the dedicated call/Access credentials in HIVE's secret store.
+   Exercise missing and exhausted claims, concurrency, runtime replacement,
+   enrollment disabled and the rollback off switch without any model requests.
+   Launch requires separate provider policy and private HIVE–AIMS acceptance.
