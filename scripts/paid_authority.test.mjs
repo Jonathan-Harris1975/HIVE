@@ -37,12 +37,12 @@ const actual = {
   lock: { rules: [{ enabled: true, prefix: `hive-paid-zdr/v1/${EPOCH}/`, condition: { type: "Indefinite" } }] },
 };
 
-function setup({ patch = {}, overrides = {}, privateKey = owner.privateKey, clock = NOW, admitAttempt = async () => {} } = {}) {
+function setup({ patch = {}, overrides = {}, privateKey = owner.privateKey, clock = NOW, hiveDeployment = binding.hiveDeployment, admitAttempt = async () => {} } = {}) {
   const bytes = Buffer.from(JSON.stringify({ ...permit, ...patch }), "utf8");
   const cfg = { payload: bytes.toString("base64url"), signature: sign(null, bytes, privateKey).toString("base64url"),
     ownerKey: owner.publicKey.export({ type: "spki", format: "pem" }),
     signer: signer.privateKey.export({ type: "pkcs8", format: "pem" }), hiveRelease: binding.hiveRelease,
-    openRouterRead: OKEY, cloudflareRead: CKEY };
+    hiveDeployment, openRouterRead: OKEY, cloudflareRead: CKEY };
   const calls = [];
   const issue = makePaidAuthority(cfg, { admitAttempt, now: () => clock, fetchOnce: async (url, init) => {
     calls.push(url);
@@ -95,6 +95,12 @@ test("forged, expired, unmetered and mismatched permits cannot authorize or trig
   for (const bad of [fork(undefined, { text: "must not sign" }), fork("new"), fork("release", { binding: { ...binding, hiveRelease: "f".repeat(40) } }),
     fork("custody", { grant: { ...grant, slotCount: 2 } })]) await assert.rejects(f.issue(bad, signal()), /lease unavailable/);
   assert.deepEqual(f.calls, []);
+});
+
+test("a same-commit redeployment cannot use the previous regional deployment permit", () => {
+  for (const hiveDeployment of ["", "unverified", EPOCH]) {
+    assert.throws(() => setup({ hiveDeployment, admitAttempt: () => assert.fail("must not reach custody") }), /lease unavailable/);
+  }
 });
 
 test("logging drift, key mismatch, missing role or modified R2 scope never produce a signature", async () => {
