@@ -69,12 +69,12 @@ jobs:
           for image in private-vault-crypto-service:fixture private-vault-transport:fixture; do
             handle="$(docker run --detach --network none --read-only "$image")"
             denied=0
-            for check in 1 2 3 4 5; do
+            for delay in 1 1 1 1 1; do
               if docker exec "$handle" python -c 'import http.client; c=http.client.HTTPConnection("127.0.0.1",8000,timeout=1); c.request("GET","/readyz"); assert c.getresponse().status==503'; then
                 denied=1
                 break
               fi
-              sleep 1
+              sleep "$delay"
             done
             docker rm -f "$handle" >/dev/null
             handle=""
