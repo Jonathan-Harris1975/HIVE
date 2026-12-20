@@ -41,7 +41,8 @@ jobs:
           python3 -B test_owner_delivery.py
           python3 -B test_owner_delivery_evidence.py
           python3 -B deployment/ingestion-ledger/test_ingestion_ledger.py
-          node --test deployment/claim-ledger/test_worker.mjs deployment/ingestion-ledger/test_worker.mjs
+          python3 -B test_provenance_attestation.py
+          node --test deployment/claim-ledger/test_worker.mjs deployment/ingestion-ledger/test_worker.mjs deployment/verified-provenance/test_worker.mjs
 
   images:
     runs-on: ubuntu-latest

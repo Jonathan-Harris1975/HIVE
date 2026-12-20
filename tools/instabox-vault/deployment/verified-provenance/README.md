@@ -1,0 +1,83 @@
+# Independent verified ciphertext provenance (off/unbound)
+
+Worker template name: `hive-vault-verified-provenance`. Use a **dedicated**
+EU-jurisdiction D1 database after reviewed adoption. Do not read, reuse or
+bind the ingestion-claim or export-grant databases. No database ID, DNS,
+routes, secret, or binding belongs in the checked-in template.
+
+An ingestion claim begins **before** provider I/O. It is not verified storage.
+This separate record is admitted only after the isolated crypto runtime has
+matched actual InstaBox ciphertext byte-for-byte and passed GnuPG integrity
+verification by discarding the decrypted stream. The runtime keeps its
+existing producer response HMAC. When optional attestation is explicitly
+enabled, it adds a purpose-specific compact Ed25519 provenance attestation
+in `X-Vault-Provenance-Proof`. The registered producer verifies the original
+v1 HMAC and exact successful response before handing its attestation to the
+private writer. The `producer-binding.mjs` completion adapter is for an
+isolated, enrolled Cloudflare Worker producer only: it verifies the original
+HMAC and exact descriptor, forwards only the signed attestation over the
+fixed `VAULT_PRODUCER_PROVENANCE_WRITER` service binding, and separately
+matches the durable 201 response. Use it only after the producer receives
+its genuine authenticated crypto response. No producer/ingress is created
+or enabled by this file. If the writer already committed but the reply was
+lost or a duplicate is returned, the caller sees an unconfirmed result;
+it never retries or switches storage routes. An absent/invalid attestation,
+mismatching ciphertext or uncertain result is not success.
+
+## Separate read/write identities
+
+- **Write only with an enrolled producer and separately reviewed private
+  service binding:** `POST https://hive-vault-provenance-writer.internal/v1/record-verified-ciphertext`,
+  canonical body `{attestation}`, exact independent writer bearer. This is
+  a binding-only address, never a public DNS hostname. The Worker rejects
+  writes to the read hostname. No registered producer or private write
+  binding is provisioned by this change. The optional completion helper uses
+  the producer-only `VAULT_PRODUCER_PROVENANCE_ENABLED=1`,
+  `VAULT_PRODUCER_INSTANCE`, `VAULT_PRODUCER_RESPONSE_HMAC_HEX`, and
+  `VAULT_PRODUCER_PROVENANCE_WRITER_TOKEN`. Never introduce a public hostname
+  for writes or grant the shared Chat/transport runtime these values.
+- **Read only via the approved Access Service Auth provenance host:**
+  `POST https://hive-vault-provenance.jonathan-harris.online/v1/verified-ciphertext-provenance`,
+  canonical `{instance,object_id}`, distinct reader bearer and verified
+  scoped Access identity outside this Worker. Return only canonical
+  `{instance,object_id,sha256,size_bytes,status:"verified"}` with no-store.
+  No writer credential in the release runtime. No override or fallback.
+- Apply `0001_verified_provenance.sql` only after protected acceptance.
+  The D1 clock and primary key enforce short-lived proof and append-only
+  durable identity. Expiry governs insertion, not later read of already
+  verified provenance. A duplicate fails, never overwrites or sends a
+  second provider action. Keep database access audited and route-scoped.
+  Do not store attestation, HMAC, input hash, raw file/path, owner evidence
+  or ciphertext in D1. Neither this record nor its attestation approves an
+  export; the separate owner grant is still mandatory.
+
+## Crypto signer custody
+
+Keep `HIVE_VAULT_PROVENANCE_ATTESTATION_ENABLED` off until accepted. The signer
+requires pre-provisioned `HIVE_VAULT_PROVENANCE_KEY_ID` and
+`HIVE_VAULT_PROVENANCE_PUBLIC_KEY` (64 hex characters). That public key is also
+pinned in the verifier—only the public key. The crypto UID can read exactly
+`/dev/shm/hive-vault-provenance/signer.pkcs8.der`, a private canonical Ed25519
+PKCS#8 key provided by the reviewed supervisor. Verify the deepest mount for
+both directory and key is actually tmpfs and the exact public key derives
+from it. No auto-generation, key argument/environment injection, persistent
+key file, reuse of GnuPG/owner signing materials, or fallback. The separate
+restart-safe custody bootstrap must be approved and verified; this module
+deliberately does not provision it.
+
+Out-of-band snapshot/swap/core-dump and host-admin exposure controls still
+matter on managed compute. No service should claim a permanent key can be
+protected from administrators of the running host. This never goes into
+HIVE Chat, InstaBox, the owner approval issuer or transport.
+
+## Acceptance
+
+Tests below operate only on synthetic files/keys/database bindings. They do
+not prove an enrolled producer, secure key mount, Access policies, existing
+provenance, production cloud storage, or a successful export.
+
+```sh
+python3 -B test_provenance_attestation.py
+node --test deployment/verified-provenance/test_worker.mjs
+```
+
