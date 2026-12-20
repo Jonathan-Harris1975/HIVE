@@ -3,10 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { timingSafeEqual } from "node:crypto";
+import { timingSafeEqual, createHmac } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { INSERT_SQL, READ_SQL } from "./worker.mjs";
+import { persistVerifiedReceipt, RegistrationUnavailable } from "./producer-binding.mjs";
 
 Object.defineProperty(crypto.subtle, "timingSafeEqual", { value: timingSafeEqual });
 const INSTANCE = "a".repeat(32), OBJ = "b".repeat(32), DIGEST = "c".repeat(64);
@@ -185,3 +186,62 @@ print(json.dumps({"public":public,"proof":proof}))
   assert.deepEqual(await response.json(),expected);
 });
 
+
+const producerKey = "12".repeat(32), requestProof = "91".repeat(32);
+async function producerFixture(t) {
+  const { env: server, calls, mint } = await fixture(t);
+  const binding = { calls: [], fetch(request) {
+    this.calls.push({ url: request.url, method: request.method, redirect: request.redirect });
+    return worker.fetch(request, server);
+  } };
+  const env = { VAULT_PRODUCER_PROVENANCE_ENABLED: "1", VAULT_PRODUCER_INSTANCE: INSTANCE,
+    VAULT_PRODUCER_RESPONSE_HMAC_HEX: producerKey, VAULT_PRODUCER_PROVENANCE_WRITER_TOKEN: W,
+    VAULT_PRODUCER_PROVENANCE_WRITER: binding };
+  const respond = async ({ proof, mutateBody = {}, mutateHeaders = {}, status = 201 } = {}) => {
+    const raw = compact({ object_id: OBJ, sha256: DIGEST, size_bytes: 280, status: "sealed_stored_restored", ...mutateBody });
+    const signature = createHmac("sha256", Buffer.from(producerKey, "hex"))
+      .update("hive-vault/private-seal/response/v1\n" + OBJ + "\n" + requestProof + "\n" + raw).digest("hex");
+    return new Response(raw, { status, headers: { "content-type": "application/json", "cache-control": "no-store",
+      "content-length": String(Buffer.byteLength(raw)), "x-vault-receipt-proof": signature,
+      "x-vault-provenance-proof": proof ?? await mint(), ...mutateHeaders } });
+  };
+  return { env, calls, binding, mint, respond };
+}
+
+test("producer binding verifies exact crypto HMAC and obtains real writer insertion before confirmation", async (t) => {
+  const { env, binding, calls, respond } = await producerFixture(t);
+  const f = async () => persistVerifiedReceipt(env, { jobId: OBJ, requestProof, response: await respond() });
+  assert.deepEqual(await f(), expected);
+  assert.deepEqual(binding.calls, [{url: WRITE, method: "POST", redirect: "manual"}]);
+  assert.equal(calls.length, 1);
+  await assert.rejects(f, RegistrationUnavailable);
+  assert.equal(binding.calls.length, 2, "only the distinct fixture invocation attempted confirmation");
+});
+
+test("unsigned, mismatched, disabled, missing, oversized or malformed evidence never touches the binding", async (t) => {
+  const { env, binding, calls, mint, respond } = await producerFixture(t);
+  const run = async (response, config = env) => persistVerifiedReceipt(config, { jobId: OBJ, requestProof,
+    response: await response });
+  await assert.rejects(run(respond({ mutateHeaders: {"x-vault-receipt-proof": "00".repeat(32)} })), RegistrationUnavailable);
+  await assert.rejects(run(respond({ proof: await mint({sha256: "e".repeat(64)}) })), RegistrationUnavailable);
+  await assert.rejects(run(respond({ proof: "" })), RegistrationUnavailable);
+  await assert.rejects(run(respond({ status: 503 })), RegistrationUnavailable);
+  await assert.rejects(run(respond({ mutateHeaders: {"content-length":"513"} })), RegistrationUnavailable);
+  await assert.rejects(run(respond(), {...env,VAULT_PRODUCER_PROVENANCE_ENABLED:"0"}), RegistrationUnavailable);
+  await assert.rejects(run(respond(), {...env,VAULT_PRODUCER_PROVENANCE_WRITER:null}), RegistrationUnavailable);
+  assert.deepEqual(binding.calls, []);
+  assert.deepEqual(calls, []);
+});
+
+test("an uncertain writer outcome does not retry, switch routes or report success", async (t) => {
+  const { env, binding, calls, respond } = await producerFixture(t);
+  const failingBinding = { async fetch(request) {
+    const result = await binding.fetch(request);
+    assert.equal(result.status, 201);
+    throw Error("synthetic response lost after durable commit");
+  } };
+  await assert.rejects(persistVerifiedReceipt({...env,VAULT_PRODUCER_PROVENANCE_WRITER:failingBinding},
+    { jobId: OBJ, requestProof, response: await respond() }), RegistrationUnavailable);
+  assert.equal(binding.calls.length, 1);
+  assert.equal(calls.length, 1);
+});

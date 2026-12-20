@@ -13,8 +13,16 @@ existing producer response HMAC. When optional attestation is explicitly
 enabled, it adds a purpose-specific compact Ed25519 provenance attestation
 in `X-Vault-Provenance-Proof`. The registered producer verifies the original
 v1 HMAC and exact successful response before handing its attestation to the
-private writer using `verified_for_registration`. An absent/invalid
-attestation, mismatching ciphertext or uncertain result is not success.
+private writer. The `producer-binding.mjs` completion adapter is for an
+isolated, enrolled Cloudflare Worker producer only: it verifies the original
+HMAC and exact descriptor, forwards only the signed attestation over the
+fixed `VAULT_PRODUCER_PROVENANCE_WRITER` service binding, and separately
+matches the durable 201 response. Use it only after the producer receives
+its genuine authenticated crypto response. No producer/ingress is created
+or enabled by this file. If the writer already committed but the reply was
+lost or a duplicate is returned, the caller sees an unconfirmed result;
+it never retries or switches storage routes. An absent/invalid attestation,
+mismatching ciphertext or uncertain result is not success.
 
 ## Separate read/write identities
 
@@ -23,7 +31,11 @@ attestation, mismatching ciphertext or uncertain result is not success.
   canonical body `{attestation}`, exact independent writer bearer. This is
   a binding-only address, never a public DNS hostname. The Worker rejects
   writes to the read hostname. No registered producer or private write
-  binding is provisioned by this change.
+  binding is provisioned by this change. The optional completion helper uses
+  the producer-only `VAULT_PRODUCER_PROVENANCE_ENABLED=1`,
+  `VAULT_PRODUCER_INSTANCE`, `VAULT_PRODUCER_RESPONSE_HMAC_HEX`, and
+  `VAULT_PRODUCER_PROVENANCE_WRITER_TOKEN`. Never introduce a public hostname
+  for writes or grant the shared Chat/transport runtime these values.
 - **Read only via the approved Access Service Auth provenance host:**
   `POST https://hive-vault-provenance.jonathan-harris.online/v1/verified-ciphertext-provenance`,
   canonical `{instance,object_id}`, distinct reader bearer and verified
