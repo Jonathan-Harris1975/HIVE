@@ -139,6 +139,20 @@ class Settings(BaseSettings):
         "https://zeroth-kara-jonathanharris-3296ed37.koyeb.app", validation_alias=AliasChoices("AIMS_BASE_URL")
     )
     aims_api_key: str = Field("", validation_alias=AliasChoices("AIMS_API_KEY"))
+    # Ordinary interactive Chat only. No generic Tavily key or account fallback.
+    hive_chat_tavily_enabled: str = Field("", validation_alias="HIVE_CHAT_TAVILY_ENABLED")
+    hive_chat_tavily_api_key: SecretStr = Field(
+        default_factory=lambda: SecretStr(""), validation_alias="HIVE_CHAT_TAVILY_API_KEY"
+    )
+    hive_chat_tavily_free_no_overages_key_limit_verified: str = Field(
+        "", validation_alias="HIVE_CHAT_TAVILY_FREE_NO_OVERAGES_KEY_LIMIT_VERIFIED"
+    )
+    hive_chat_tavily_verified_key_sha256: SecretStr = Field(
+        default_factory=lambda: SecretStr(""), validation_alias="HIVE_CHAT_TAVILY_VERIFIED_KEY_SHA256"
+    )
+    hive_chat_tavily_release_expires_at: str = Field(
+        "", validation_alias="HIVE_CHAT_TAVILY_RELEASE_EXPIRES_AT"
+    )
     # Separately scoped, default-off operator bridge; not a provider/service route.
     redacted_analysis_enabled: bool = Field(
         False, validation_alias=AliasChoices("HIVE_REDACTED_ANALYSIS_ENABLED")
