@@ -13,6 +13,8 @@ import tempfile
 import time
 import unittest
 
+import instabox_transport as ib
+
 HERE = Path(__file__).resolve().parent
 GPG = "/usr/bin/gpg"
 INSTANCE = "4" * 32
@@ -82,23 +84,32 @@ class VaultCli(unittest.TestCase):
         for name in ("objects", "used", "exports"):
             (self.root / name).mkdir(mode=0o700)
         private_write(self.root / "fixture", DUMMY)
-        self.info = self.ok("seal", "--input", self.root / "fixture", "--keyring", self.seal,
-                            "--recipient", self.recipient)
+        self.info = self.ok("seal", "--input", self.root / "fixture")
         self.object_id = self.info["object_id"]
         self.object_args = ("--object-id", self.object_id)
-        self.scope = (*self.object_args, "--instance", INSTANCE)
+        self.scope = self.object_args
         self.object_path = self.root / "objects" / (self.object_id + ".gpg")
         self.export_path = self.root / "exports" / (self.object_id + ".gpg")
 
-    def cli(self, *args, enabled=True):
+    def cli(self, *args, enabled=True, role=None, decrypt_home=None, root=None):
+        expected_role = {"seal": "seal", "verify-decryption": "verify",
+                         "export-request": "export", "export": "export"}[args[0]]
+        env = {**os.environ, "HIVE_VAULT_ENABLED": "1" if enabled else "0",
+               "HIVE_VAULT_ROLE": role or expected_role,
+               "HIVE_VAULT_ROOT": str(root or self.root),
+               "HIVE_VAULT_INSTANCE": INSTANCE,
+               "HIVE_VAULT_ENCRYPTION_KEYRING": str(self.seal),
+               "HIVE_VAULT_ENCRYPTION_FINGERPRINT": self.recipient,
+               "HIVE_VAULT_DECRYPTION_KEYRING": str(decrypt_home or self.secret),
+               "HIVE_VAULT_OWNER_PUBLIC_KEYRING": str(self.verify),
+               "HIVE_VAULT_OWNER_SIGNING_FINGERPRINT": self.fingerprint}
         return subprocess.run(
-            [sys.executable, str(HERE / "vault.py"), "--root", str(self.root),
-             *(["--enabled"] if enabled else []), *map(str, args)],
-            capture_output=True, timeout=15, check=False,
+            [sys.executable, str(HERE / "vault.py"), *map(str, args)],
+            capture_output=True, timeout=15, check=False, env=env,
         )
 
-    def ok(self, *args):
-        r = self.cli(*args)
+    def ok(self, *args, **kwargs):
+        r = self.cli(*args, **kwargs)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn(DUMMY, r.stdout + r.stderr)
         return json.loads(r.stdout)
@@ -114,8 +125,7 @@ class VaultCli(unittest.TestCase):
             permit = self.ok("export-request", *self.scope)
         body = private_write(self.root / "permit", json.dumps(permit).encode("utf-8"))
         sig = private_write(self.root / "signature", tool(by or self.owner, "--output", "-", "--detach-sign", str(body)))
-        return ("--owner-keyring", self.verify, "--owner-fingerprint", self.fingerprint,
-                "--permit", body, "--signature", sig)
+        return ("--permit", body, "--signature", sig)
 
     def test_real_round_trip_public_key_only_to_seal_and_real_private_key_to_verify(self):
         ciphertext = self.object_path.read_bytes()
@@ -123,10 +133,10 @@ class VaultCli(unittest.TestCase):
         self.assertEqual(hashlib.sha256(ciphertext).hexdigest(), self.info["sha256"])
         self.assertEqual(tool(self.secret, "--decrypt", input_bytes=ciphertext), DUMMY)
         _, = self.root.joinpath("objects").iterdir()
-        self.assertEqual(self.ok("verify-decryption", *self.object_args, "--keyring", self.secret)["status"],
+        self.assertEqual(self.ok("verify-decryption", *self.object_args)["status"],
                          "decryption_verified")
-        self.deny(self.cli("verify-decryption", *self.object_args, "--keyring", self.seal))
-        self.deny(self.cli("verify-decryption", *self.object_args, "--keyring", self.secret, enabled=False))
+        self.deny(self.cli("verify-decryption", *self.object_args, decrypt_home=self.seal))
+        self.deny(self.cli("verify-decryption", *self.object_args, enabled=False))
 
     def test_ciphertext_export_exact_mode_readback_and_replay_after_handoff_removal(self):
         approval = self.signed()
@@ -157,7 +167,40 @@ class VaultCli(unittest.TestCase):
         data[-1] ^= 1
         private_write(self.object_path, data)
         self.deny(self.cli("export", *self.scope, *approval))
-        self.deny(self.cli("verify-decryption", *self.object_args, "--keyring", self.secret))
+        self.deny(self.cli("verify-decryption", *self.object_args))
+
+    def test_request_cannot_override_deployment_scope_or_approver(self):
+        approval = self.signed()
+        self.deny(self.cli("export", *self.scope, *approval,
+                           "--owner-fingerprint", self.wrong_fingerprint))
+        self.deny(self.cli("export", *self.scope, *approval, role="seal"))
+
+    def test_actual_gpg_bytes_pass_adapter_round_trip_and_restore_in_separate_root(self):
+        remote = self.root / "synthetic-provider"
+        target = self.root / "restored"
+        target.mkdir(mode=0o700)
+        (target / "objects").mkdir(mode=0o700)
+        obj = self.object_path.name
+
+        def invoke(args, data=None):
+            if args[0] == "cp":
+                private_write(Path(args[2]), (remote / obj).read_bytes())
+                return b""
+            if args[0] != "exec":
+                raise AssertionError("unexpected fixture transport command")
+            return subprocess.check_output([sys.executable, "-I", "-B", "-c", args[10],
+                                            str(remote), *args[12:]], input=data,
+                                           stderr=subprocess.DEVNULL)
+
+        raw = json.dumps(self.info).encode("utf-8")
+        machine = "m_abcdefghijklmnop"
+        stored = ib.run("store", self.root / "objects", machine, raw, invoke)
+        restored = ib.run("restore-internal", target / "objects", machine, raw, invoke)
+        self.assertEqual(stored["status"], "stored")
+        self.assertEqual(restored["status"], "restored_internal")
+        self.assertEqual((target / "objects" / obj).read_bytes(), self.object_path.read_bytes())
+        self.assertEqual(self.ok("verify-decryption", *self.object_args,
+                                 root=target)["status"], "decryption_verified")
 
     def test_same_approval_concurrency_allows_only_one(self):
         approval = self.signed()
@@ -173,7 +216,7 @@ class VaultCli(unittest.TestCase):
         self.object_path.rename(renamed)
         self.object_path.symlink_to(renamed)
         self.deny(self.cli("export", *self.scope, *approval))
-        self.deny(self.cli("export-request", "--object-id", "../not-an-object", "--instance", INSTANCE))
+        self.deny(self.cli("export-request", "--object-id", "../not-an-object"))
 
 
 if __name__ == "__main__":

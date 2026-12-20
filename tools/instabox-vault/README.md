@@ -26,11 +26,18 @@ InstaBox, create keys, authorise an export, invoke a model, or move an existing
   GnuPG release at `/usr/bin/gpg`. Verify OS/mount/UID boundaries separately. The
   `used` directory must survive restarts and restore; restoring older state
   without the current receipts is not allowed.
-- `--enabled` is an explicit invocation; do not add it to an automated job
-  until standalone Linux acceptance is complete. Keys, secrets and raw input
-  never go in CLI option values, logs, source control or the transport user's
-  account. Use out-of-band key enrolment. The sample below passes paths and
-  public identifiers only.
+- The service supervisor, not each request, sets `HIVE_VAULT_ENABLED=1`,
+  `HIVE_VAULT_ROOT` and exactly one `HIVE_VAULT_ROLE` (`seal`, `verify`, or
+  `export`). Do not enable runtime jobs until Linux acceptance is complete.
+  Pin `HIVE_VAULT_ENCRYPTION_KEYRING` and `HIVE_VAULT_ENCRYPTION_FINGERPRINT`
+  for the seal role, `HIVE_VAULT_DECRYPTION_KEYRING` for the verify role, and
+  `HIVE_VAULT_OWNER_PUBLIC_KEYRING`, `HIVE_VAULT_OWNER_SIGNING_FINGERPRINT` and
+  `HIVE_VAULT_INSTANCE` for the export role. None are request flags. Do not
+  allow an untrusted caller to set process environment variables, pick
+  command arguments or use a shell as the runner's service UID. Keys,
+  secrets and raw input never go in CLI options, logs, source control, or
+  the transport user's account. Use out-of-band key enrolment; no live
+  trust anchor, authenticated approval handoff or scheduler is created here.
 
 ## Commands
 
@@ -41,11 +48,8 @@ stage source plaintext on a persistent disk for this workflow. Disable shell
 tracing for operational commands.
 
 ```sh
-python3 vault.py --enabled --root "$VAULT" seal \
-  --keyring "$RECIPIENT_PUBLIC_KEYRING" --recipient "$ENCRYPTION_FINGERPRINT" \
-  --input "$PRIVATE_INPUT"
-python3 vault.py --enabled --root "$VAULT" verify-decryption \
-  --keyring "$DECRYPTION_KEYRING" --object-id "$OBJECT_ID"
+python3 vault.py seal --input "$PRIVATE_INPUT"
+python3 vault.py verify-decryption --object-id "$OBJECT_ID"
 ```
 
 `seal` returns only opaque object ID, SHA-256 and byte size. Transfer may only
@@ -53,7 +57,8 @@ access a dedicated ciphertext spool, not the seal/decrypt processes or their
 keyrings. Transport to/from InstaBox must round-trip and reconcile ID/hash/size
 against protected provenance before trusted staging at `objects/<id>.gpg` with
 mode 0600. Transfer must not overwrite objects, access existing `.age` files,
-or have a way to export to the user's device. An intact ciphertext is not
+or have a way to export to the user's device. See [the separate
+handoff instructions](TRANSPORT.md). An intact ciphertext is not
 proof of its provenance unless tied to that trusted receipt.
 
 `verify-decryption` performs GnuPG decryption with integrity checking, discards
@@ -67,8 +72,7 @@ deployment**, provisioned once outside the repo and pinned by the supervisor.
 
 ```sh
 umask 077
-python3 vault.py --enabled --root "$VAULT" export-request \
-  --instance "$VAULT_INSTANCE" --object-id "$OBJECT_ID" > approval.json
+python3 vault.py export-request --object-id "$OBJECT_ID" > approval.json
 ```
 
 The owner verifies the instance, the exact ciphertext ID/hash/size, the purpose
@@ -86,10 +90,7 @@ On the runner, stage the returned request and signature in a private folder
 with mode 0600 and submit:
 
 ```sh
-python3 vault.py --enabled --root "$VAULT" export \
-  --instance "$VAULT_INSTANCE" --object-id "$OBJECT_ID" \
-  --owner-keyring "$OWNER_PUBLIC_KEYRING" \
-  --owner-fingerprint "$OWNER_SIGNING_FINGERPRINT" \
+python3 vault.py export --object-id "$OBJECT_ID" \
   --permit /protected/inbox/approval.json --signature /protected/inbox/approval.sig
 ```
 

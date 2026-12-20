@@ -29,3 +29,4 @@ jobs:
           test "$(id -u)" -ne 0
           test -x /usr/bin/gpg
           python3 -B tools/instabox-vault/test_vault.py
+          python3 -B tools/instabox-vault/test_instabox_transport.py

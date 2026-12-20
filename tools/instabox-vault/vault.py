@@ -153,15 +153,21 @@ def approval_for(raw, expected, instance):
 
 
 def run(args):
-    if not args.enabled or os.geteuid() == 0:
-        raise Denied("runner disabled or privileged")
-    root = private_directory(args.root)
+    role = {"seal": "seal", "verify-decryption": "verify",
+            "export-request": "export", "export": "export"}[args.command]
+    if (os.environ.get("HIVE_VAULT_ENABLED") != "1"
+            or os.environ.get("HIVE_VAULT_ROLE") != role or os.geteuid() == 0):
+        raise Denied("runner disabled, wrong role, or privileged")
+    # A fixed service supervisor supplies these values, never an untrusted
+    # request. Paths and the trust anchor are not accepted as command options.
+    root = private_directory(Path(os.environ["HIVE_VAULT_ROOT"]))
     objects = private_directory(root / "objects")
     if args.command == "seal":
-        recipient = check_name(FINGERPRINT, args.recipient)
+        recipient = check_name(FINGERPRINT, os.environ.get("HIVE_VAULT_ENCRYPTION_FINGERPRINT"))
         object_id = uuid.uuid4().hex
         clear = bounded_read(args.input, MAX_CLEAR)
-        data = gpg(args.keyring, ["--trust-model", "always", "--set-filename", "",
+        keyring = Path(os.environ["HIVE_VAULT_ENCRYPTION_KEYRING"])
+        data = gpg(keyring, ["--trust-model", "always", "--set-filename", "",
                                 "--compress-algo", "none", "--recipient", recipient + "!",
                                 "--output", "-", "--encrypt"], clear)
         if not data or len(data) > MAX_SEALED:
@@ -173,11 +179,12 @@ def run(args):
     data = bounded_read(objects / (object_id + ".gpg"), MAX_SEALED)
     expected = descriptor(data, object_id)
     if args.command == "verify-decryption":
-        gpg(args.keyring, ["--max-output", str(MAX_CLEAR), "--output", "-", "--decrypt"], data,
+        keyring = Path(os.environ["HIVE_VAULT_DECRYPTION_KEYRING"])
+        gpg(keyring, ["--max-output", str(MAX_CLEAR), "--output", "-", "--decrypt"], data,
             output=subprocess.DEVNULL)
         return {"status": "decryption_verified", **expected}
 
-    instance = check_name(OBJECT_ID, args.instance)
+    instance = check_name(OBJECT_ID, os.environ.get("HIVE_VAULT_INSTANCE"))
     if args.command == "export-request":
         now = int(time.time())
         return {"version": 1, "action": "export-ciphertext", "instance": instance,
@@ -189,7 +196,9 @@ def run(args):
     raw = bounded_read(args.permit, 2048)
     signature = bounded_read(args.signature, 8192)
     permit = approval_for(raw, expected, instance)
-    verify_owner(receipts, args.owner_keyring, args.owner_fingerprint, raw, signature)
+    owner_keyring = Path(os.environ["HIVE_VAULT_OWNER_PUBLIC_KEYRING"])
+    owner_fingerprint = os.environ.get("HIVE_VAULT_OWNER_SIGNING_FINGERPRINT")
+    verify_owner(receipts, owner_keyring, owner_fingerprint, raw, signature)
     # Recheck expiry after GPG, then durably consume before writing the ciphertext.
     approval_for(raw, expected, instance)
     publish(receipts / permit["grant"], b"consumed\n")
@@ -202,32 +211,23 @@ def main():
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--enabled", action="store_true", help="explicit operator activation")
-    parser.add_argument("--root", type=Path, required=True)
     sub = parser.add_subparsers(dest="command", required=True)
     seal = sub.add_parser("seal")
     seal.add_argument("--input", type=Path, required=True)
-    seal.add_argument("--keyring", type=Path, required=True)
-    seal.add_argument("--recipient", required=True)
     verify = sub.add_parser("verify-decryption")
     verify.add_argument("--object-id", required=True)
-    verify.add_argument("--keyring", type=Path, required=True)
     request = sub.add_parser("export-request")
     request.add_argument("--object-id", required=True)
-    request.add_argument("--instance", required=True)
     export = sub.add_parser("export")
     export.add_argument("--object-id", required=True)
-    export.add_argument("--instance", required=True)
     export.add_argument("--permit", type=Path, required=True)
     export.add_argument("--signature", type=Path, required=True)
-    export.add_argument("--owner-keyring", type=Path, required=True)
-    export.add_argument("--owner-fingerprint", required=True)
     try:
         result = run(parser.parse_args())
     except Denied as problem:
         print("Denied:", str(problem), file=sys.stderr)
         return 1
-    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+    except (OSError, KeyError, ValueError, RecursionError, subprocess.SubprocessError):
         print("Denied: file, approval, or runtime operation failed", file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
