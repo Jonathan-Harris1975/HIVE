@@ -62,6 +62,13 @@ class TestCustody(unittest.TestCase):
         self.assertEqual(self.f.calls[0][3]["Authorization"], "Bearer " + "a" * 43)
         self.assertEqual(self.f.closed, 2)
 
+    def test_pin_requires_the_fully_qualified_private_mesh_name(self):
+        self.assertEqual(HOST, "hive-vault-transport.hive-vault.internal")
+        for host in ("hive-vault-transport.hive-vault", HOST + ".", "hive-vault-transport"):
+            with self.subTest(host=host), self.assertRaises(CustodyUnavailable):
+                Custody(host, "a" * 43, connection=self.f.connect)
+        self.assertFalse(self.f.calls)
+
     def test_redirect_is_denied_without_second_request(self):
         self.f.status = 302
         self.f.extra.append(("Location", "https://example.com/"))
