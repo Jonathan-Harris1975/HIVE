@@ -35,14 +35,15 @@ RUN test "$TARGETARCH" = amd64 \
 
 FROM crypto AS crypto-service
 COPY --from=private-http-deps /build/deps /usr/local/lib/python3.14/site-packages/
-COPY crypto_service.py ingestion_claims.py /opt/vault/
+COPY crypto_service.py ingestion_claims.py owner_delivery.py owner_delivery_evidence.py \
+     owner_release.py browser_approval.py claim_client.py private_app.py /opt/vault/
 # This authenticated operator producer ingress is Koyeb Private only.
 # No release route, signing key, InstaBox CLI, or provider credential here.
 ENTRYPOINT ["python", "-I", "-B", "-m", "uvicorn", "--app-dir", "/opt/vault", \
             "--http", "h11", "--h11-max-incomplete-event-size", "8192", "--host", "0.0.0.0", "--port", "8000", \
             "--workers", "1", "--ws", "none", "--no-proxy-headers", "--no-access-log", \
             "--limit-concurrency", "8", "--timeout-keep-alive", "2", \
-            "crypto_service:app"]
+            "private_app:app"]
 
 FROM python-base AS transport
 # hadolint ignore=DL3008

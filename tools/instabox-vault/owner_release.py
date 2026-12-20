@@ -53,8 +53,9 @@ def release(
                          config.signing_fingerprint, signed_permit, binary_signature)
         return None
 
-    return _release(config, verified_actor, signed_permit, read_provenance,
-                    restore_ciphertext, consume_claim, authorize, clock)
+    ciphertext, _ = _release(config, verified_actor, signed_permit, read_provenance,
+                             restore_ciphertext, consume_claim, authorize, clock)
+    return ciphertext
 
 
 def release_browser(
@@ -75,6 +76,19 @@ def release_browser(
     explicit approval. None of its fields comes from file or chat request
     parameters, raw headers, or the proof itself. No signing key here.
     """
+    ciphertext, _ = release_browser_window(
+        config=config, browser_policy=browser_policy, owner_context=owner_context,
+        signed_permit=signed_permit, approval_jws=approval_jws, read_provenance=read_provenance,
+        restore_ciphertext=restore_ciphertext, consume_claim=consume_claim, clock=clock,
+    )
+    return ciphertext
+
+
+def release_browser_window(
+    *, config, browser_policy, owner_context, signed_permit, approval_jws,
+    read_provenance, restore_ciphertext, consume_claim, clock=time.time,
+):
+    """Private handoff also checks the immutable proof window just before sending."""
     if type(owner_context) is not BrowserOwnerContext:
         deny()
 
@@ -129,6 +143,6 @@ def _release(config, verified_actor, signed_permit, read_provenance,
                 or not grant["issued_at"] <= actual["claimed_at"] <= now < grant["expires_at"]
                 or (window is not None and (not window.live(actual["claimed_at"]) or not window.live(now)))):
             deny()
-        return ciphertext
+        return ciphertext, window
     except (ClaimDenied, InvalidApproval, custody_client.CustodyUnavailable, vault.Denied, OSError, ValueError, KeyError, RecursionError):
         deny()

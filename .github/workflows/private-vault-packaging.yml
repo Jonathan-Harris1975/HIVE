@@ -38,6 +38,8 @@ jobs:
           python3 -B test_claim_client.py
           python3 -B test_owner_release.py
           python3 -B test_browser_approval.py
+          python3 -B test_owner_delivery.py
+          python3 -B test_owner_delivery_evidence.py
           python3 -B deployment/ingestion-ledger/test_ingestion_ledger.py
           node --test deployment/claim-ledger/test_worker.mjs deployment/ingestion-ledger/test_worker.mjs
 
@@ -78,6 +80,9 @@ jobs:
               fi
               sleep "$delay"
             done
+            if [ "$image" = private-vault-crypto-service:fixture ] && [ "$denied" = 1 ]; then
+              docker exec "$handle" python -c 'import http.client; c=http.client.HTTPConnection("127.0.0.1",8000,timeout=2); c.request("POST","/v1/owner-ciphertext-release"); assert c.getresponse().status==404'
+            fi
             docker rm -f "$handle" >/dev/null
             handle=""
             test "$denied" = 1
