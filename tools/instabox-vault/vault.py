@@ -129,8 +129,11 @@ def verify_owner(approvals_directory, owner_keyring, owner_fingerprint, request,
                  b"BADSIG", b"ERRSIG", b"NODATA", b"NO_PUBKEY"}
     if any(m[1] in forbidden for m in markers):
         raise Denied("invalid owner approval")
-    if len(valid) != 1 or valid[0][2] != owner_fingerprint.encode("ascii"):
-        raise Denied("owner approval required")
+    # Only binary detached signatures sign the exact request bytes. GnuPG
+    # text-mode signatures allow newline canonicalisation.
+    if (len(valid) != 1 or len(valid[0]) < 11 or valid[0][10] != b"00"
+            or valid[0][2] != owner_fingerprint.encode("ascii")):
+        raise Denied("binary owner approval required")
 
 
 def approval_for(raw, expected, instance):

@@ -120,11 +120,13 @@ class VaultCli(unittest.TestCase):
         self.assertNotIn(DUMMY, r.stderr)
         self.assertFalse(self.export_path.exists())
 
-    def signed(self, permit=None, by=None):
+    def signed(self, permit=None, by=None, *, textmode=False):
         if permit is None:
             permit = self.ok("export-request", *self.scope)
         body = private_write(self.root / "permit", json.dumps(permit).encode("utf-8"))
-        sig = private_write(self.root / "signature", tool(by or self.owner, "--output", "-", "--detach-sign", str(body)))
+        mode = "--textmode" if textmode else "--no-textmode"
+        sig = private_write(self.root / "signature",
+                            tool(by or self.owner, mode, "--output", "-", "--detach-sign", str(body)))
         return ("--permit", body, "--signature", sig)
 
     def test_real_round_trip_public_key_only_to_seal_and_real_private_key_to_verify(self):
@@ -148,6 +150,9 @@ class VaultCli(unittest.TestCase):
 
     def test_signature_from_other_known_key_denied(self):
         self.deny(self.cli("export", *self.scope, *self.signed(by=self.wrong)))
+
+    def test_text_mode_signature_from_correct_owner_is_denied(self):
+        self.deny(self.cli("export", *self.scope, *self.signed(textmode=True)))
 
     def test_modified_signature_or_manifest_denied(self):
         approval = self.signed()

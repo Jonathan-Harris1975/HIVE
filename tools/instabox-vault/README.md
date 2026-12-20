@@ -82,7 +82,7 @@ the owner signs that exact file (no editing/reserialisation). Then return
 Never put the signing key on the server. An unattended worker cannot sign.
 
 ```sh
-gpg --local-user "${OWNER_SIGNING_FINGERPRINT}!" \
+gpg --no-textmode --local-user "${OWNER_SIGNING_FINGERPRINT}!" \
   --output approval.sig --detach-sign approval.json
 ```
 
@@ -94,7 +94,7 @@ python3 vault.py export --object-id "$OBJECT_ID" \
   --permit /protected/inbox/approval.json --signature /protected/inbox/approval.sig
 ```
 
-The runner checks a signature from the pinned key, instance, exact bytes, and
+The runner requires a binary detached signature from the pinned key and checks the instance, exact bytes, and
 ten-minute maximum expiry. It durably consumes that permit before writing the
 private `exports/<id>.gpg` handoff. Duplicate requests, failed publishes after
 consumption and competing calls cannot reuse that permit. Start over with a
