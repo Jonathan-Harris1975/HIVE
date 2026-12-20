@@ -43,8 +43,18 @@ class ServiceConfig:
     consume_claim: object
 
 
-def settings(env):
-    if env.get("HIVE_VAULT_PRIVATE_OWNER_DELIVERY_ENABLED") != "1" or os.geteuid() == 0:
+INBOUND_FLAG = "HIVE_VAULT_PRIVATE_OWNER_DELIVERY_ENABLED"
+OUTBOUND_FLAG = "HIVE_VAULT_OUTBOUND_OWNER_DELIVERY_ENABLED"
+INBOUND_CLIENT = "HIVE_VAULT_OWNER_DELIVERY_CALLER_TOKEN"
+OUTBOUND_CLIENT = "HIVE_VAULT_OUTBOUND_RELAY_CLIENT_TOKEN"
+
+
+def settings(env, mode="inbound"):
+    if (mode not in ("inbound", "outbound") or os.geteuid() == 0
+            or env.get(INBOUND_FLAG, "0") not in ("0", "1")
+            or env.get(OUTBOUND_FLAG, "0") not in ("0", "1")
+            or env.get(INBOUND_FLAG, "0") != ("1" if mode == "inbound" else "0")
+            or env.get(OUTBOUND_FLAG, "0") != ("1" if mode == "outbound" else "0")):
         return None
     try:
         if env.get("HIVE_VAULT_EXPORT_CLAIMS_ENABLED") != "1":
@@ -56,13 +66,14 @@ def settings(env):
         origin = env["HIVE_VAULT_BROWSER_APPROVAL_ORIGIN"]
         kid = env["HIVE_VAULT_BROWSER_APPROVAL_KID"]
         public_key = env["HIVE_VAULT_BROWSER_APPROVAL_PUBLIC_KEY"]
-        caller = env["HIVE_VAULT_OWNER_DELIVERY_CALLER_TOKEN"]
+        caller = env[INBOUND_CLIENT if mode == "inbound" else OUTBOUND_CLIENT]
         transport_token = env["HIVE_VAULT_TRANSPORT_CALLER_TOKEN"]
         claim_token = env["HIVE_VAULT_EXPORT_CALLER_TOKEN"]
         evidence_token = env["HIVE_VAULT_DELIVERY_EVIDENCE_TOKEN"]
         provenance_token = env["HIVE_VAULT_VERIFIED_PROVENANCE_TOKEN"]
         role_tokens = (caller, transport_token, claim_token, evidence_token, provenance_token,
-                       env.get("HIVE_VAULT_CRYPTO_CALLER_TOKEN"), env.get("HIVE_VAULT_INGESTION_CLAIM_TOKEN"))
+                       env.get("HIVE_VAULT_CRYPTO_CALLER_TOKEN"), env.get("HIVE_VAULT_INGESTION_CLAIM_TOKEN"),
+                       env.get(OUTBOUND_CLIENT if mode == "inbound" else INBOUND_CLIENT))
         provisioned_tokens = tuple(value for value in role_tokens if value is not None)
         if (not valid(ID, instance) or not valid(OWNER, actor) or not valid(TOKEN_TEXT, issuer)
                 or not valid(TOKEN_TEXT, audience) or not valid(ORIGIN, origin)

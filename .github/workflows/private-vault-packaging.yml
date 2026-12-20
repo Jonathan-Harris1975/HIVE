@@ -45,6 +45,12 @@ jobs:
           python3 -B test_crypto_bootstrap.py
           python3 -B test_crypto_bootstrap_real.py
           node --test deployment/claim-ledger/test_worker.mjs deployment/ingestion-ledger/test_worker.mjs deployment/verified-provenance/test_worker.mjs
+      - name: Verify the outbound relay wire and release gates with synthetic ciphertext
+        working-directory: tools/instabox-vault
+        run: |
+          set -eu
+          python3 -m pip install --disable-pip-version-check --no-cache-dir --require-hashes --only-binary=:all: --target "$RUNNER_TEMP/vault-owner-ws" --requirement deployment/outbound-requirements.txt
+          PYTHONPATH="$RUNNER_TEMP/vault-owner-ws" python3 -B test_owner_outbound.py
 
   images:
     runs-on: ubuntu-latest

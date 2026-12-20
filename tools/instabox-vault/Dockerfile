@@ -27,6 +27,12 @@ RUN python -m pip install --disable-pip-version-check --no-cache-dir \
     --only-binary=:all: --require-hashes --target /build/deps \
     --requirement /build/transport-requirements.txt
 
+FROM python-base AS private-owner-outbound-deps
+COPY deployment/outbound-requirements.txt /build/
+RUN python -m pip install --disable-pip-version-check --no-cache-dir \
+    --only-binary=:all: --require-hashes --target /build/deps \
+    --requirement /build/outbound-requirements.txt
+
 FROM python-base AS transport-build
 ARG TARGETARCH
 COPY deployment/fetch_instabox.py /build/
@@ -35,7 +41,8 @@ RUN test "$TARGETARCH" = amd64 \
 
 FROM crypto AS crypto-service
 COPY --from=private-http-deps /build/deps /usr/local/lib/python3.14/site-packages/
-COPY crypto_service.py ingestion_claims.py owner_delivery.py owner_delivery_evidence.py \
+COPY --from=private-owner-outbound-deps /build/deps /usr/local/lib/python3.14/site-packages/
+COPY crypto_service.py ingestion_claims.py owner_delivery.py owner_delivery_evidence.py owner_outbound.py \
      owner_release.py browser_approval.py claim_client.py private_app.py provenance_attestation.py /opt/vault/
 # This authenticated operator producer ingress is Koyeb Private only.
 # No release route, signing key, InstaBox CLI, or provider credential here.
