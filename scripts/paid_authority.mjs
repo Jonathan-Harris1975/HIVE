@@ -100,16 +100,20 @@ async function verifyLive(config, fetchOnce, signal) {
   const router = "https://openrouter.ai/api/v1/";
   const r2 = `https://api.cloudflare.com/client/v4/accounts/${grant.account}/r2/buckets/${BUCKET}`;
   const callOR = (path) => readRemote(fetchOnce, router + path, config.openRouterRead, signal).then((x) => x.data);
+  const listOR = (path) => readRemote(fetchOnce, router + path, config.openRouterRead, signal).then((x) => {
+    if (!x || typeof x !== "object") throw invalid();
+    return x;
+  });
   const callCF = (path) => readRemote(fetchOnce, r2 + path, config.cloudflareRead, signal).then((x) => {
     if (x.success !== true) throw invalid();
     return x.result;
   });
-  const [workspace, keys, guard, assignments, bucket, lock, managed, custom] = await Promise.all([
-    callOR("workspaces/" + binding.workspaceId), callOR("keys?workspace_id=" + binding.workspaceId),
-    callOR("guardrails/" + guardrailId), callOR("guardrails/" + guardrailId + "/assignments/keys?limit=2"),
+  const [workspace, keysPage, guard, assignmentsPage, bucket, lock, managed, custom] = await Promise.all([
+    callOR("workspaces/" + binding.workspaceId), listOR("keys?workspace_id=" + binding.workspaceId),
+    callOR("guardrails/" + guardrailId), listOR("guardrails/" + guardrailId + "/assignments/keys"),
     callCF(""), callCF("/lock"), callCF("/domains/managed"), callCF("/domains/custom"),
   ]);
-  const key = Array.isArray(keys) && keys.length === 1 ? keys[0] : null;
+  const key = Array.isArray(keysPage?.data) && keysPage.total_count === 1 && keysPage.data.length === 1 ? keysPage.data[0] : null;
   const rule = Array.isArray(lock?.rules) && lock.rules.length === 1 ? lock.rules[0] : null;
   const prefix = `hive-paid-zdr/v1/${grant.epoch}/`;
   return workspace?.id === binding.workspaceId && workspace.slug === WORKSPACE
@@ -120,8 +124,8 @@ async function verifyLive(config, fetchOnce, signal) {
     && guard?.id === guardrailId && guard.workspace_id === binding.workspaceId && guard.enforce_zdr === true
     && JSON.stringify(guard.allowed_models) === '["openai/gpt-oss-120b"]'
     && JSON.stringify(guard.allowed_providers) === '["amazon-bedrock"]'
-    && Array.isArray(assignments) && assignments.length === 1 && assignments[0].key_hash === providerKeyHash
-    && assignments[0].guardrail_id === guardrailId
+    && Array.isArray(assignmentsPage?.data) && assignmentsPage.total_count === 1 && assignmentsPage.data.length === 1
+    && assignmentsPage.data[0].key_hash === providerKeyHash && assignmentsPage.data[0].guardrail_id === guardrailId
     && bucket?.name === BUCKET && bucket.storage_class === "Standard" && managed?.enabled === false
     && Array.isArray(custom?.domains) && custom.domains.length === 0
     && rule?.enabled === true && rule.prefix === prefix && rule.condition?.type === "Indefinite";

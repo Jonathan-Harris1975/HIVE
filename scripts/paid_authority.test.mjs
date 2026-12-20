@@ -55,7 +55,7 @@ function setup({ patch = {}, overrides = {}, privateKey = owner.privateKey, cloc
       : path.endsWith("/domains/managed") ? "managed" : path.endsWith("/domains/custom") ? "custom"
       : path.endsWith("/lock") ? "lock" : "bucket";
     const value = Object.hasOwn(overrides, key) ? overrides[key] : actual[key];
-    return Response.json(isOpenRouter ? { data: value } : { success: true, result: value });
+    return Response.json(isOpenRouter ? { data: value, total_count: Array.isArray(value) ? value.length : undefined } : { success: true, result: value });
   } });
   return { issue, calls };
 }
@@ -104,6 +104,13 @@ test("logging drift, key mismatch, missing role or modified R2 scope never produ
     { assignments: [] }, { custom: { domains: [{ name: "unapproved.example" }] } },
     { managed: { enabled: true } }, { lock: { rules: [] } }, { bucket: { ...actual.bucket, storage_class: "InfrequentAccess" } },
   ]) await assert.rejects(setup({ overrides }).issue(fork(), signal()), /lease unavailable/);
+});
+
+test("more than one key or assignment across the complete listing fails closed even when the first page looks exclusive", async () => {
+  const manyKeys = [{ ...actual.keys[0], hash: "a".repeat(64) }, { ...actual.keys[0], hash: "b".repeat(64) }];
+  await assert.rejects(setup({ overrides: { keys: manyKeys } }).issue(fork(), signal()), /lease unavailable/);
+  const manyAssignments = [{ ...actual.assignments[0] }, { ...actual.assignments[0] }];
+  await assert.rejects(setup({ overrides: { assignments: manyAssignments } }).issue(fork(), signal()), /lease unavailable/);
 });
 
 test("private HTTP route denies wrong host, wrong bearer and public-like paths before reading evidence", async (t) => {
