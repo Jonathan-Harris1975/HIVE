@@ -51,6 +51,34 @@ mismatching ciphertext or uncertain result is not success.
   or ciphertext in D1. Neither this record nor its attestation approves an
   export; the separate owner grant is still mandatory.
 
+## Private review producer read (off/unbound)
+
+The authoritative Worker build entry is `entrypoint.mjs`; it imports
+`worker.mjs` and preserves that module's default external/writer dispatch.
+After protected review, bind only `hive-vault-entry-producer`'s
+`VAULT_PRODUCER_VERIFIED_CUSTODY` to this Worker's named
+`VaultVerifiedProvenanceRead` entrypoint, never the default entrypoint.
+Keep `VAULT_PROVENANCE_PRIVATE_READER_ENABLED=0` until the exact deployed
+binding is confirmed. Both the master and private-reader flags must be `1`
+and the existing instance pin and D1 binding must be valid. Neither HIVE-UI's
+shared gateway, the transport service, nor ordinary HTTP gets this binding.
+
+The private reader accepts only `POST
+https://vault-provenance.internal/v1/verified-ciphertext-provenance` and the
+exact canonical JSON body `{instance,object_id}`. It uses the existing
+pinned-instance SELECT and returns only the same five verified metadata
+fields. It rejects browser or runtime-auth headers; the named Cloudflare
+binding is this role's capability, not a request-supplied identity. Do not
+publish this hostname, configure a route, or share the external runtime's
+reader/writer credentials. The default entrypoint still rejects this origin.
+
+A repeated authorized metadata lookup is deliberately read-only and idempotent.
+It cannot authorize, reissue, consume or replay an export. Review intent,
+one-use owner approval and the independent export claim remain separate.
+Before activation verify the real producer holds the only inbound binding to
+this named entrypoint, and exercise a separate synthetic verified custody
+object and the default-route negative case.
+
 ## Crypto signer custody
 
 Keep `HIVE_VAULT_PROVENANCE_ATTESTATION_ENABLED` off until accepted. The signer
@@ -81,4 +109,3 @@ provenance, production cloud storage, or a successful export.
 python3 -B test_provenance_attestation.py
 node --test deployment/verified-provenance/test_worker.mjs
 ```
-

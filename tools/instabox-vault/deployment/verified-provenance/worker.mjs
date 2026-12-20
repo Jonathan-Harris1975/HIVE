@@ -8,6 +8,7 @@ export const READ_SQL = `SELECT instance_id AS instance, object_id, ciphertext_s
 FROM hive_vault_verified_provenance WHERE instance_id = ?1 AND object_id = ?2;`;
 
 const READ_ROUTE = "/v1/verified-ciphertext-provenance";
+const PRIVATE_READ_URL = "https://vault-provenance.internal" + READ_ROUTE;
 const WRITE_URL = "https://hive-vault-provenance-writer.internal/v1/record-verified-ciphertext";
 const READ_HOST = /^hive-vault-provenance\.[a-z0-9][a-z0-9-]{0,62}\.[a-z]{2,24}$/;
 const ID = /^[a-f0-9]{32}$/;
@@ -84,11 +85,15 @@ function role(request, env) {
   return "read";
 }
 
-async function data(request, keys) {
-  const sizeText = request.headers.get("content-length");
+async function data(request, keys, exactBytes = null) {
+  // The binding caller builds a Request directly. Its Content-Length can be
+  // absent, but the private canonical two-ID body has one exact byte length.
+  const declared = request.headers.get("content-length");
+  const sizeText = declared ?? (exactBytes === null ? null : String(exactBytes));
   if (request.headers.get("content-type") !== "application/json"
       || request.headers.has("content-encoding") || request.headers.has("transfer-encoding")
-      || !sizeText || !/^[1-9][0-9]{0,3}$/.test(sizeText) || Number(sizeText) > LIMIT || !request.body) {
+      || !sizeText || !/^[1-9][0-9]{0,3}$/.test(sizeText) || Number(sizeText) > LIMIT || !request.body
+      || (exactBytes !== null && Number(sizeText) !== exactBytes)) {
     throw new Unavailable(400);
   }
   const bytes = new Uint8Array(Number(sizeText));
@@ -205,3 +210,27 @@ export default {
     }
   },
 };
+
+const PRIVATE_READ_BYTES = encoder.encode(json({ instance: "0".repeat(32), object_id: "0".repeat(32) })).byteLength;
+
+// Only the named service entrypoint delegates here. Leaving the default
+// dispatch above unchanged keeps this origin out of both existing lanes.
+export async function readForReviewProducer(request, env) {
+  try {
+    if (env.VAULT_PROVENANCE_ENABLED !== "1" || env.VAULT_PROVENANCE_PRIVATE_READER_ENABLED !== "1"
+        || !valid(ID, env.VAULT_PROVENANCE_INSTANCE)
+        || typeof env.VAULT_VERIFIED_PROVENANCE?.prepare !== "function") return respond(503);
+    if (request.method !== "POST" || request.url !== PRIVATE_READ_URL) return respond(404);
+    for (const name of ["authorization", "cookie", "origin", "referer", "cf-access-jwt-assertion",
+      "cf-access-client-id", "cf-access-client-secret", "range", "sec-fetch-site", "sec-fetch-mode",
+      "sec-fetch-dest", "sec-fetch-user"]) {
+      if (request.headers.has(name)) return respond(400);
+    }
+    const input = await data(request, ["instance", "object_id"], PRIVATE_READ_BYTES);
+    if (input.instance !== env.VAULT_PROVENANCE_INSTANCE || !valid(ID, input.object_id)) return respond(400);
+    const rowset = await env.VAULT_VERIFIED_PROVENANCE.prepare(READ_SQL).bind(input.instance, input.object_id).all();
+    return respond(200, exact(single(rowset, 404), input.instance, input.object_id));
+  } catch (e) {
+    return respond(e instanceof Unavailable ? e.status : 503);
+  }
+}

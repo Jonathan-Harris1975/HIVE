@@ -2,10 +2,10 @@
   // Deliberately no DNS, routes, databases, identities or signing credentials.
   // The writer uses a separately reviewed private service-only binding.
   "name": "hive-vault-verified-provenance",
-  "main": "worker.mjs",
+  "main": "entrypoint.mjs",
   "compatibility_date": "2026-12-20",
   "workers_dev": false,
   "preview_urls": false,
   "observability": { "enabled": false },
-  "vars": { "VAULT_PROVENANCE_ENABLED": "0", "VAULT_PROVENANCE_PRIVATE_WRITER_ENABLED": "0" }
+  "vars": { "VAULT_PROVENANCE_ENABLED": "0", "VAULT_PROVENANCE_PRIVATE_WRITER_ENABLED": "0", "VAULT_PROVENANCE_PRIVATE_READER_ENABLED": "0" }
 }
