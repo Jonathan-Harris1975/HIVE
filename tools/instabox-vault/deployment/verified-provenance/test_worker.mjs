@@ -5,9 +5,20 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { timingSafeEqual, createHmac } from "node:crypto";
 import test from "node:test";
+import { register } from "node:module";
 import assert from "node:assert/strict";
 import worker, { INSERT_SQL, READ_SQL } from "./worker.mjs";
 import { persistVerifiedReceipt, RegistrationUnavailable } from "./producer-binding.mjs";
+
+// Exercise the actual named and default exports through the deployment module.
+const shim = "data:text/javascript," + encodeURIComponent(
+  "export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }");
+register("data:text/javascript," + encodeURIComponent(`
+  export function resolve(specifier, context, next) {
+    if (specifier === "cloudflare:workers") return { url: ${JSON.stringify(shim)}, shortCircuit: true };
+    return next(specifier, context);
+  }`), import.meta.url);
+const { default: deployedDefault, VaultVerifiedProvenanceRead } = await import("./entrypoint.mjs");
 
 Object.defineProperty(crypto.subtle, "timingSafeEqual", { value: timingSafeEqual });
 const INSTANCE = "a".repeat(32), OBJ = "b".repeat(32), DIGEST = "c".repeat(64);
@@ -160,6 +171,9 @@ test("deployment template has no bindings/routes and both stages default off", (
   assert.equal(cfg.preview_urls, false);
   assert.equal(cfg.vars.VAULT_PROVENANCE_ENABLED, "0");
   assert.equal(cfg.vars.VAULT_PROVENANCE_PRIVATE_WRITER_ENABLED, "0");
+  assert.equal(cfg.vars.VAULT_PROVENANCE_PRIVATE_READER_ENABLED, "0");
+  assert.equal(cfg.main, "entrypoint.mjs");
+  assert.equal(cfg.services, undefined);
   assert.equal(cfg.routes, undefined);
   assert.equal(cfg.d1_databases, undefined);
 });
@@ -244,4 +258,97 @@ test("an uncertain writer outcome does not retry, switch routes or report succes
     { jobId: OBJ, requestProof, response: await respond() }), RegistrationUnavailable);
   assert.equal(binding.calls.length, 1);
   assert.equal(calls.length, 1);
+});
+
+const PRIVATE_READ = "https://vault-provenance.internal/v1/verified-ciphertext-provenance";
+// Request shape constructed by HIVE-UI entry-producer: content type only,
+// unencoded JSON projection and browser/Access identity never forwarded.
+function reviewRequest({ url = PRIVATE_READ, method = "POST", doc = lookup, raw = compact(doc), headers = {} } = {}) {
+  return new Request(url, { method, headers: { "content-type": "application/json", ...headers },
+    body: method === "GET" ? undefined : raw, redirect: "error" });
+}
+function privateReader(env, enable = { VAULT_PROVENANCE_PRIVATE_READER_ENABLED: "1" }) {
+  return new VaultVerifiedProvenanceRead({}, { ...env, ...enable });
+}
+async function assertUnavailable(result, status) {
+  assert.equal(result.status, status);
+  assert.equal(result.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await result.json(), {status: "unavailable"});
+}
+test("named read returns only verified custody; replay is metadata-only and default replay denied", async (t) => {
+  const { env, calls, mint, binding } = await fixture(t);
+  assert.equal(deployedDefault, worker);
+  const proof = await mint({size_bytes: 9437184});
+  assert.equal((await deployedDefault.fetch(req(WRITE,W,{attestation:proof}), env)).status, 201);
+  const restarted = {...env, VAULT_VERIFIED_PROVENANCE: binding()};
+  for (const current of [env, restarted]) {
+    const response = await privateReader(current).fetch(reviewRequest());
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), {...expected,size_bytes:9437184});
+  }
+  await assertUnavailable(await deployedDefault.fetch(reviewRequest(), {...env, VAULT_PROVENANCE_PRIVATE_READER_ENABLED:"1"}),404);
+  await assertUnavailable(await deployedDefault.fetch(req(PRIVATE_READ,R,lookup),env),404);
+  assert.deepEqual(calls.map(({stmt})=>stmt), [INSERT_SQL,READ_SQL,READ_SQL]);
+  assert.deepEqual(calls[1].args, [INSTANCE,OBJ]);
+  assert.equal((await deployedDefault.fetch(req(WRITE,W,{attestation:proof}), env)).status,409);
+});
+
+test("named read is independently disabled and wrong bindings do no D1 work", async (t) => {
+  const { env, calls } = await fixture(t);
+  for (const variant of [{}, {VAULT_PROVENANCE_PRIVATE_READER_ENABLED:"true"},
+    {VAULT_PROVENANCE_PRIVATE_READER_ENABLED:"0"},
+    {VAULT_PROVENANCE_PRIVATE_READER_ENABLED:"1",VAULT_PROVENANCE_ENABLED:"0"},
+    {VAULT_PROVENANCE_PRIVATE_READER_ENABLED:"1",VAULT_PROVENANCE_INSTANCE:"broken"},
+    {VAULT_PROVENANCE_PRIVATE_READER_ENABLED:"1",VAULT_VERIFIED_PROVENANCE:null}]) {
+    await assertUnavailable(await privateReader(env,variant).fetch(reviewRequest()),503);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("named read rejects other methods, origins, paths, query and public or writer URLs before D1", async (t) => {
+  const { env, calls } = await fixture(t);
+  const reader = privateReader(env);
+  for (const testCase of [{method:"GET"}, {method:"PUT"}, {method:"OPTIONS"},
+    {url:PRIVATE_READ+"?unused=1"}, {url:PRIVATE_READ+"#fragment"}, {url:PRIVATE_READ+"/"},
+    {url:PRIVATE_READ.replace("https:", "http:")}, {url:PRIVATE_READ.replace(".internal", ".example.invalid")},
+    {url:READ}, {url:WRITE}]) {
+    await assertUnavailable(await reader.fetch(reviewRequest(testCase)),404);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("named read rejects forwarding browser headers, other credentials and noncanonical or oversized data", async (t) => {
+  const { env, calls } = await fixture(t);
+  const reader = privateReader(env);
+  for (const testCase of [
+    ...Object.entries({"cookie":"sid=synthetic","origin":"https://example.invalid","referer":"https://example.invalid/",
+      "authorization":"Bearer fixture","cf-access-jwt-assertion":"fixture","cf-access-client-id":"fixture",
+      "cf-access-client-secret":"fixture","range":"bytes=0-1","content-encoding":"gzip",
+      "transfer-encoding":"chunked","sec-fetch-mode":"navigate","content-length":"1",
+      "content-type":"text/plain"}).map(([k,v])=>({headers:{[k]:v}})),
+    {doc:{...lookup,instance:"d".repeat(32)}}, {doc:{...lookup,object_id:"d".repeat(31)+"x"}},
+    {doc:{...lookup,approval_proof:"not-a-read"}}, {doc:{attestation:"not-a-read"}},
+    {raw:compact(lookup)+" "}, {raw:JSON.stringify({object_id:OBJ,instance:INSTANCE})},
+    {raw:" ".repeat(4097)}, {raw:compact(lookup).slice(1)},
+    {raw:'{"instance":"'+INSTANCE+'","instance":"'+INSTANCE+'","object_id":"'+OBJ+'"}'},
+  ]) {
+    await assertUnavailable(await reader.fetch(reviewRequest(testCase)),400);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("synthetic storage failures and bad rows never invent custody or leak extra fields", async (t) => {
+  const { env, calls } = await fixture(t);
+  await assertUnavailable(await privateReader(env).fetch(reviewRequest()),404);
+  assert.deepEqual(calls,[{stmt:READ_SQL,args:[INSTANCE,OBJ]}]);
+  for (const invalid of [{...expected,instance:"d".repeat(32)}, {...expected,object_id:"d".repeat(32)},
+    {...expected,sha256:"malformed"}, {...expected,size_bytes:0}, {...expected,size_bytes:9437185}]) {
+    const wrong = {prepare:()=>({bind:()=>({all:()=>({success:true,results:[invalid]})})})};
+    await assertUnavailable(await privateReader({...env,VAULT_VERIFIED_PROVENANCE:wrong}).fetch(reviewRequest()),503);
+  }
+  const projected = {prepare:()=>({bind:()=>({all:()=>({success:true,results:[{...expected,private_hint:"not exposed"}]})})})};
+  const result = await privateReader({...env,VAULT_VERIFIED_PROVENANCE:projected}).fetch(reviewRequest());
+  assert.equal(result.status,200);
+  assert.deepEqual(await result.json(),expected);
 });
