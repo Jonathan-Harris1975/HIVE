@@ -31,7 +31,8 @@ const actual = {
     is_data_discount_logging_enabled: false, is_observability_broadcast_enabled: false },
   keys: [{ hash: H, disabled: false, limit: 1, limit_reset: "monthly" }],
   assignments: [{ key_hash: H, guardrail_id: G }],
-  guardrail: { id: G, workspace_id: W, enforce_zdr: true, allowed_models: ["openai/gpt-oss-120b"], allowed_providers: ["amazon-bedrock"] },
+  guardrail: { id: G, workspace_id: W, enforce_zdr_openai: true, enforce_zdr_other: true,
+    allow_safety_retention_other: false, allowed_models: ["openai/gpt-oss-120b"], allowed_providers: ["amazon-bedrock"] },
   bucket: { name: B, storage_class: "Standard" }, managed: { enabled: false }, custom: { domains: [] },
   lock: { rules: [{ enabled: true, prefix: `hive-paid-zdr/v1/${EPOCH}/`, condition: { type: "Indefinite" } }] },
 };
@@ -100,7 +101,12 @@ test("logging drift, key mismatch, missing role or modified R2 scope never produ
   for (const overrides of [
     { workspace: { ...actual.workspace, is_observability_io_logging_enabled: true } },
     { keys: [{ ...actual.keys[0], limit: 1.1 }] },
-    { guardrail: { ...actual.guardrail, enforce_zdr: false } },
+    { guardrail: { ...actual.guardrail, enforce_zdr_other: false, enforce_zdr: true } },
+    { guardrail: { ...actual.guardrail, enforce_zdr_openai: false } },
+    { guardrail: { ...actual.guardrail, allow_safety_retention_other: true } },
+    { guardrail: { ...actual.guardrail, allow_safety_retention_other: undefined } },
+    { guardrail: { ...actual.guardrail, allow_safety_retention_openai: true } },
+    { guardrail: { ...actual.guardrail, enforce_zdr_other: undefined, enforce_zdr_openai: undefined, enforce_zdr: true } },
     { assignments: [] }, { custom: { domains: [{ name: "unapproved.example" }] } },
     { managed: { enabled: true } }, { lock: { rules: [] } }, { bucket: { ...actual.bucket, storage_class: "InfrequentAccess" } },
   ]) await assert.rejects(setup({ overrides }).issue(fork(), signal()), /lease unavailable/);
