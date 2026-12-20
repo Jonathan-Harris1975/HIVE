@@ -24,7 +24,7 @@ POSSIBLE_CREDENTIAL = "gh" + "p_" + "SyntheticFixtureToken000123456789"
         ("/v1/chat/stream", {"message": POSSIBLE_CREDENTIAL}),
         ("/v1/chat/stream", {"message": "benign", "history": [{"role": "user", "content": POSSIBLE_CREDENTIAL}]}),
         ("/v1/chat/with-file", {"message": "benign", "object_key": "uploads/test.txt", "chunk_query": POSSIBLE_CREDENTIAL}),
-        ("/v1/chat/with-file", {"message": "benign", "object_key": "uploads/test.txt", "data_classification": "restricted"}),
+        ("/v1/chat/with-file", {"message": "benign", "object_key": "uploads/test.txt", "data_classification": "restricted", "include_source_evidence": True}),
         ("/v1/chat/stream", {"message": "benign", "data_classification": "confidential"}),
     ],
 )
@@ -188,3 +188,60 @@ def test_new_archive_upload_is_refused_before_durable_storage(monkeypatch, name,
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "hive_upload_not_scannable"
     assert "Synthetic readable sample" not in response.text
+
+
+
+def test_existing_file_with_material_cannot_be_revealed_by_evidence_opt_in(monkeypatch):
+    from app.storage.r2 import ReadObject
+
+    def unsafe_stored_object(_settings, _lane, key, *, max_bytes):  # noqa: ANN001, ARG001
+        raw = ("Existing legacy file contents: " + POSSIBLE_CREDENTIAL).encode()
+        return ReadObject(
+            key=key,
+            bucket="synthetic",
+            content=raw,
+            size_bytes=len(raw),
+            content_type="text/plain",
+            public_url=None,
+        )
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("A file containing a possible credential reached the model")
+
+    monkeypatch.setattr("app.api.files._read_object_for_lane", unsafe_stored_object)
+    monkeypatch.setattr(openrouter.OpenRouterClient, "__init__", unexpected)
+    response = TestClient(app).post(
+        "/v1/chat/with-file",
+        json={
+            "message": "What does the selected file say?",
+            "object_key": "uploads/old-note.txt",
+            "include_source_evidence": True,
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "hive_credential_detected"
+    assert POSSIBLE_CREDENTIAL not in response.text
+    assert "Existing legacy file contents" not in response.text
+    assert "source_evidence" not in response.json()
+
+
+
+def test_file_evidence_opt_in_does_not_bypass_existing_authentication(monkeypatch):
+    from app.core.config import Settings
+    from app.main import create_app
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("Unauthorised file evidence request reached storage")
+
+    monkeypatch.setattr("app.api.files._storage", unexpected)
+    protected = create_app(Settings(APP_ENV="test", ADMIN_BEARER_TOKEN="synthetic-fixture-credential"))
+    response = TestClient(protected).post(
+        "/v1/chat/with-file",
+        json={
+            "message": "Return the selected excerpt.",
+            "object_key": "uploads/old-note.txt",
+            "include_source_evidence": True,
+        },
+    )
+    assert response.status_code == 401
+    assert "source_evidence" not in response.json()

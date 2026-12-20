@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
@@ -135,6 +135,9 @@ class ChatWithFileRequest(BaseModel):
     temperature: float = 0.3
     max_tokens: int = 1200
     max_file_chars: int | None = None
+    include_source_evidence: bool = Field(
+        False, strict=True, description="Return bounded previews of the passages supplied with a successful answer."
+    )
     model_timeout_seconds: float | None = Field(
         None,
         ge=0.5,
@@ -1160,6 +1163,7 @@ async def chat_with_file(
         chunk_mode_note = "Persisted chunk retrieval is limited to the uploads lane; this lane used a bounded direct read."
 
     chunks: list[dict[str, object]] = []
+    source_evidence: list[dict[str, object]] = []
     if use_persisted_chunks:
         stage = "chunk_retrieval"
         query = request.chunk_query or request.message
@@ -1286,6 +1290,7 @@ async def chat_with_file(
                 settings=settings,
                 source_refs=source_refs,
                 max_chars=request.max_file_chars or settings.max_file_chat_chars,
+                include_source_evidence=request.include_source_evidence,
             )
             timings["read_file_seconds"] = round(time.perf_counter() - read_started, 3)
         except FileNotFoundError as exc:
@@ -1315,8 +1320,11 @@ async def chat_with_file(
         excerpt = str(direct_context["excerpt"])
         truncated = bool(direct_context["truncated"])
         retrieval_metadata = None
+        source_evidence = cast(list[dict[str, object]], direct_context["source_evidence"])
 
     require_credential_free(source_label, excerpt)
+    if request.include_source_evidence and use_persisted_chunks:
+        source_evidence = _chunk_source_evidence(chunks)
     primary_source_citation = source_citations[0]
     if len(source_citations) > 1:
         primary_source_citation = {
@@ -1483,6 +1491,8 @@ async def chat_with_file(
         "chunk_mode_note": chunk_mode_note,
         "source_citation": primary_source_citation,
         "source_citations": source_citations,
+        # Keep exact source previews in this response only; never in chat history.
+        **({"source_evidence": source_evidence} if ok and request.include_source_evidence else {}),
     }
 
 
@@ -1819,11 +1829,61 @@ def _normalise_delete_keys(payload: DeleteR2ObjectsRequest) -> list[str]:
     return clean_keys
 
 
+_SOURCE_EVIDENCE_PREVIEW_CHARS = 360
+
+
+def _source_evidence_preview(
+    source_index: int,
+    text: str,
+    *,
+    excerpt_start: int | None,
+    chunk_index: int | None = None,
+) -> dict[str, object] | None:
+    """Copy a bounded prefix of a supplied excerpt, without source/URL metadata."""
+
+    excerpt = text[:_SOURCE_EVIDENCE_PREVIEW_CHARS]
+    if not excerpt.strip():
+        return None
+    return {
+        "source_index": source_index,
+        "excerpt": excerpt,
+        "excerpt_start": excerpt_start,
+        "excerpt_end": excerpt_start + len(excerpt) if excerpt_start is not None else None,
+        "chunk_index": chunk_index,
+        "preview_truncated": len(excerpt) < len(text),
+    }
+
+
+def _chunk_source_evidence(chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+    evidence: list[dict[str, object]] = []
+    for chunk in chunks[:30]:
+        # Match _chunks_to_excerpt: the separator header keeps leading whitespace,
+        # while the final strip removes trailing whitespace from the content.
+        text = str(chunk.get("content") or chunk.get("content_preview") or "").rstrip()
+        start, end = chunk.get("char_start"), chunk.get("char_end")
+        offset = (
+            start
+            if type(start) is int and type(end) is int and 0 <= start <= end and end - start == len(text)
+            else None
+        )
+        index = chunk.get("chunk_index")
+        item = _source_evidence_preview(
+            1,
+            text,
+            excerpt_start=offset,
+            chunk_index=index if type(index) is int and index >= 0 else None,
+        )
+        if item is not None:
+            evidence.append(item)
+    return evidence
+
+
 def _read_file_sources_for_chat(
     *,
     settings: Settings,
     source_refs: list[FileReference],
     max_chars: int,
+    include_source_evidence: bool = False,
 ) -> dict[str, object]:
     total_budget = max(1000, min(int(max_chars), settings.document_extract_max_chars))
     per_file_budget = max(1000, total_budget // max(1, len(source_refs)))
@@ -1831,6 +1891,7 @@ def _read_file_sources_for_chat(
     decode_seconds = 0.0
     sources: list[dict[str, object]] = []
     citations: list[dict[str, object]] = []
+    source_evidence: list[dict[str, object]] = []
     blocks: list[str] = []
     primary_obj = None
     truncated_any = False
@@ -1892,6 +1953,13 @@ def _read_file_sources_for_chat(
             body = excerpt
         if source_truncated and excerpt:
             body = f"{body}\n[THIS FILE EXCERPT WAS TRUNCATED]"
+        if include_source_evidence and excerpt:
+            # Report only raw extracted characters, not diagnostic labels. The
+            # block's trailing strip only reaches text without a truncation marker.
+            supplied = excerpt if source_truncated else excerpt.rstrip()
+            item = _source_evidence_preview(index, supplied, excerpt_start=0)
+            if item is not None:
+                source_evidence.append(item)
         blocks.append(
             "\n".join(
                 [
@@ -1916,6 +1984,7 @@ def _read_file_sources_for_chat(
         "source": sources[0],
         "sources": sources,
         "source_citations": citations,
+        "source_evidence": source_evidence,
         "source_label": source_label,
         "excerpt": "\n\n---\n\n".join(block for block in blocks if block),
         "truncated": truncated_any,
