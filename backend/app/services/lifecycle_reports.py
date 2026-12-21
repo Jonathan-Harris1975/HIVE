@@ -771,7 +771,36 @@ def _read_legacy_weekly_report(storage: R2Storage, year: int, week: int) -> tupl
 def read_latest_weekly_report(storage: R2Storage, year: int, week: int) -> tuple[str, dict[str, Any]]:
     """Read the single current JSON report for an ISO week."""
     key = f"reports/weekly/{year}-W{week:02d}.json"
-    report = json.loads(storage.read_object(key, max_bytes=WEEKLY_REPORT_MAX_BYTES, bucket=BUCKET).content)
+    try:
+        raw = storage.read_object(key, max_bytes=WEEKLY_REPORT_MAX_BYTES, bucket=BUCKET).content
+    except ValueError as exc:
+        # R2 read_object reports either a HEAD size limit or an overflow limit.
+        # Ordinary validation errors must continue to propagate unchanged.
+        if not re.fullmatch(r"Object (?:is [0-9]+ bytes; max read size is|exceeds max read size of) [0-9]+ bytes", str(exc)):
+            raise
+        head = storage.head_object(key, bucket=BUCKET)
+        size = head.size_bytes
+        etag = head.etag
+        if type(size) is not int or size <= WEEKLY_REPORT_MAX_BYTES or not etag:
+            raise
+        projection_key = key[:-5] + ".compact.json"
+        projection = json.loads(storage.read_object(projection_key,
+            max_bytes=WEEKLY_REPORT_MAX_BYTES, bucket=BUCKET).content)
+        if not isinstance(projection, dict):
+            raise ValueError("Invalid historical report projection")
+        # The protected create-only migration hashes the full source and verifies
+        # its readback. Here ETag and size bind the projection to its retained R2
+        # object version; the SHA-256 is an audit field, not a reader-recomputed
+        # digest. A live read intentionally does not download the oversized source.
+        provenance = projection.get("historical_source")
+        if (not isinstance(provenance, dict) or provenance.get("key") != key
+                or provenance.get("etag") != etag or provenance.get("size") != size
+                or not re.fullmatch(r"[0-9a-f]{64}", str(provenance.get("sha256", "")))
+                or projection.get("period") != {"iso_year": year, "iso_week": week}
+                or projection.get("report_id") != f"weekly-{year}-W{week:02d}"):
+            raise ValueError("Historical report projection does not match its retained source")
+        return key, _with_autonomy_measurement(_project_stored_weekly_details(projection))
+    report = json.loads(raw)
     if not isinstance(report, dict):
         raise ValueError("Weekly report must be an object")
     return key, _with_autonomy_measurement(_project_stored_weekly_details(report))
