@@ -249,6 +249,65 @@ class D1MetadataStore:
             row["metadata"] = _json_or_none(row.pop("metadata_json", None))
         return {"ok": True, "enabled": True, "count": len(rows), "items": rows}
 
+    def list_metadata_for_sources(self, *, lane: str, source_type: str,
+                                  source_ids: set[str]) -> dict[str, object]:
+        """Read a bounded complete source-scoped inventory, never a recent-row sample.
+
+        Stable primary-key pagination does not depend on mutable updated_at values.
+        A malformed response, exhausted budget or ambiguous page fails closed.
+        """
+        if not self.enabled or len(source_ids) > 4000 or any(not item for item in source_ids):
+            return {"ok": False, "enabled": self.enabled}
+        ordered = sorted(source_ids)
+        items: list[dict[str, Any]] = []
+        deadline = time.monotonic() + 90
+        pages = 0
+        for offset in range(0, len(ordered), 20):
+            batch = ordered[offset:offset + 20]
+            params = batch + [batch[-1]] * (20 - len(batch))
+            cursor = ""
+            while True:
+                if pages >= 250 or time.monotonic() >= deadline:
+                    return {"ok": False, "reason": "source_inventory_budget_exhausted"}
+                pages += 1
+                result = self.query(
+                    """SELECT id, lane, source_type, source_id, metadata_json
+                    FROM hive_ecosystem_metadata
+                    WHERE lane = ? AND source_type = ?
+                      AND source_id COLLATE NOCASE IN (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                      AND id > ?
+                    ORDER BY id ASC LIMIT 100""",
+                    [lane, source_type, *params, cursor],
+                )
+                raw = result.get("result")
+                if (result.get("ok") is not True or not isinstance(raw, list) or len(raw) != 1
+                        or not isinstance(raw[0], dict) or raw[0].get("success") is not True
+                        or not isinstance(raw[0].get("results"), list)):
+                    return {"ok": False, "reason": "source_inventory_unavailable"}
+                rows = raw[0]["results"]
+                if len(rows) > 100:
+                    return {"ok": False, "reason": "source_inventory_invalid"}
+                allowed = {item.casefold() for item in batch}
+                for row in rows:
+                    if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                            or row["id"] <= cursor or row.get("lane") != lane
+                            or row.get("source_type") != source_type
+                            or not isinstance(row.get("source_id"), str)
+                            or row["source_id"].casefold() not in allowed
+                            or not isinstance(row.get("metadata_json"), str)):
+                        return {"ok": False, "reason": "source_inventory_invalid"}
+                    try:
+                        metadata = json.loads(row["metadata_json"])
+                    except (TypeError, ValueError):
+                        return {"ok": False, "reason": "source_inventory_invalid"}
+                    if not isinstance(metadata, dict):
+                        return {"ok": False, "reason": "source_inventory_invalid"}
+                    cursor = row["id"]
+                    items.append({**row, "metadata": metadata})
+                if len(rows) < 100:
+                    break
+        return {"ok": True, "enabled": True, "count": len(items), "items": items}
+
     def get_metadata(self, *, item_id: str) -> dict[str, object]:
         """Read one ecosystem record by its primary key."""
         if not self.enabled:

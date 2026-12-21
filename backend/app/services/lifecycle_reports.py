@@ -8,7 +8,7 @@ import hashlib
 import html
 import threading
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
-from app.services.maintenance_ledger import POLICY, approval_intervention_events, measure_operations
+from app.services.maintenance_ledger import POLICY, approval_intervention_events, measure_operations, valid_event
 
 if TYPE_CHECKING:
     from app.storage.r2 import R2Storage
@@ -833,10 +833,13 @@ def _generate_and_store_weekly_report(storage: R2Storage, year: int, week: int, 
         settings = getattr(storage, "settings", None)
         approvals: dict[str, Any] = {"ok": False}
         if settings:
-            approvals = D1MetadataStore(settings).list_metadata(lane="github_pr_risk_approvals",
-                source_type="github_pr_risk_approval", limit=500)
+            source_ids = {f"{event['repository_slug']}#{event['pr_number']}"
+                          for event in ledger["events"] if valid_event(event)}
+            approvals = D1MetadataStore(settings).list_metadata_for_sources(
+                lane="github_pr_risk_approvals", source_type="github_pr_risk_approval",
+                source_ids=source_ids)
         items = approvals.get("items")
-        complete = approvals.get("ok") is True and isinstance(items, list) and len(items) < 500
+        complete = approvals.get("ok") is True and isinstance(items, list)
         ledger["intervention_collection"] = {"complete": complete,
             "reason": "durable_owner_receipts" if complete else "owner_receipt_inventory_unavailable_or_truncated"}
         if complete and isinstance(items, list):
