@@ -7,6 +7,8 @@ from app.services.lifecycle_reports import (
     BUCKET,
     REPOSITORIES,
     _put_immutable,
+    _compact_weekly_report,
+    WEEKLY_REPORT_MAX_BYTES,
     _recovered_failed_check,
     build_review_objects,
     build_weekly_overview,
@@ -45,6 +47,37 @@ def row(repository: str, **overrides):
 
 
 class LifecycleReportTests(unittest.TestCase):
+    def test_compact_weekly_index_preserves_measurement_and_source_records(self):
+        # Large invalid observations still count as invalid; compacting cannot
+        # drop them before measurement or turn an incomplete cohort green.
+        event = {"schema_version": 0, "large_history": "x" * 100_000}
+        records = {"HIVE": [row("HIVE", schema_version=2,
+            maintenance_events=[event] * 40,
+            maintenance_collection={"complete": False, "observed_at": "2026-10-12T07:00:00Z"})]}
+        report = build_weekly_overview(records, 2026, 42, "2026-10-12T10:00:00Z",
+                                      current_heads={"HIVE": "a" * 40})
+        self.assertGreater(len(json.dumps(report).encode()), WEEKLY_REPORT_MAX_BYTES)
+        summary = _compact_weekly_report(report)
+        body = json.dumps(summary).encode()
+        self.assertLess(len(body), WEEKLY_REPORT_MAX_BYTES)
+        self.assertEqual(summary["maintenance_ledger"]["source_event_count"], 40)
+        self.assertNotIn("events", summary["maintenance_ledger"])
+        self.assertEqual(len(records["HIVE"][0]["maintenance_events"]), 40)
+        self.assertEqual(summary["maintenance_autonomy"]["invalid_events"], 40)
+        self.assertFalse(summary["maintenance_autonomy"]["target_met"])
+
+        class Storage:
+            def read_object(self, key, **kwargs):
+                self.assert_bound = kwargs["max_bytes"]
+                return SimpleNamespace(content=json.dumps(summary).encode())
+
+        _, restored = read_latest_weekly_report(Storage(), 2026, 42)
+        self.assertEqual(restored["maintenance_autonomy"], summary["maintenance_autonomy"])
+        summary["maintenance_autonomy"]["target_met"] = True
+        _, altered = read_latest_weekly_report(Storage(), 2026, 42)
+        self.assertEqual(altered["maintenance_autonomy"]["status"], "unverified")
+        self.assertIsNone(altered["maintenance_autonomy"]["autonomy_percent"])
+
     def test_missing_repository_evidence_never_produces_green(self):
         inputs = {repo: [row(repo)] for repo in REPOSITORIES[:-1]}
         report = build_weekly_overview(inputs, 2026, 42, current_heads={repo: "a" * 40 for repo in REPOSITORIES})
