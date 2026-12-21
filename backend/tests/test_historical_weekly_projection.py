@@ -50,7 +50,7 @@ def test_projection_preserves_original_measurement_and_is_source_bound():
 
         def read_object(self, name, **kwargs):
             if name == key:
-                raise ValueError("oversized")
+                raise ValueError(f"Object is {len(raw)} bytes; max read size is {WEEKLY_REPORT_MAX_BYTES} bytes")
             assert name == key[:-5] + ".compact.json"
             return SimpleNamespace(content=projected)
 
