@@ -64,8 +64,17 @@ def build_projection(raw: bytes, key: str, etag: str) -> bytes:
             k: v for k, v in calculated["maintenance_autonomy"].items() if k != "operations"}:
         raise ValueError("Historical measurement differs from its original recorded summary")
     compact = _compact_weekly_report(calculated)
-    compact["historical_source"] = {"key": key, "etag": etag, "size": len(raw),
-                                    "sha256": hashlib.sha256(raw).hexdigest()}
+    # The live reader cannot download the oversized source, so it verifies the
+    # projection it actually holds instead of trusting an unverifiable source
+    # digest. Hash the projection content (excluding the self-referential digest
+    # field) so a read can recompute the same digest from the retained bytes and
+    # detect a tampered projection.
+    source_identity = {"key": key, "etag": etag, "size": len(raw)}
+    projection_for_digest = {**compact, "historical_source": dict(source_identity)}
+    payload = (json.dumps(projection_for_digest, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":")) + "\n").encode()
+    compact["historical_source"] = {**source_identity,
+                                    "sha256": hashlib.sha256(payload).hexdigest()}
     body = (json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
     if len(body) > WEEKLY_REPORT_MAX_BYTES:
         raise ValueError("Historical projection exceeds reader bound")

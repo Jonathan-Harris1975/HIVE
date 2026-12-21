@@ -234,6 +234,20 @@ def _compact_weekly_report(report: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
+def _projection_content_digest(projection: dict[str, Any], provenance: dict[str, Any]) -> str:
+    """Recompute the retained projection digest without the digest field itself.
+
+    The digest field is self-referential (it is part of the serialized body), so
+    it is excluded before hashing. A live read recomputes the same value from the
+    projection bytes it already holds, bounded by WEEKLY_REPORT_MAX_BYTES, and
+    compares it to historical_source.sha256 to detect a tampered projection.
+    """
+    prov_without_digest = {field: value for field, value in provenance.items() if field != "sha256"}
+    payload = (json.dumps({**projection, "historical_source": prov_without_digest},
+                          ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
 def _project_stored_weekly_details(report: dict[str, Any]) -> dict[str, Any]:
     """Project independent evidence observations onto historical snapshots without rewriting R2."""
     rows = report.get("repositories")
@@ -784,18 +798,25 @@ def read_latest_weekly_report(storage: R2Storage, year: int, week: int) -> tuple
         if type(size) is not int or size <= WEEKLY_REPORT_MAX_BYTES or not etag:
             raise
         projection_key = key[:-5] + ".compact.json"
-        projection = json.loads(storage.read_object(projection_key,
-            max_bytes=WEEKLY_REPORT_MAX_BYTES, bucket=BUCKET).content)
+        projection_bytes = storage.read_object(projection_key,
+            max_bytes=WEEKLY_REPORT_MAX_BYTES, bucket=BUCKET).content
+        try:
+            projection = json.loads(projection_bytes)
+        except (ValueError, UnicodeDecodeError):
+            raise ValueError("Invalid historical report projection")
         if not isinstance(projection, dict):
             raise ValueError("Invalid historical report projection")
-        # The protected create-only migration hashes the full source and verifies
-        # its readback. Here ETag and size bind the projection to its retained R2
-        # object version; the SHA-256 is an audit field, not a reader-recomputed
-        # digest. A live read intentionally does not download the oversized source.
+        # Verify the projection's own integrity from the retained bytes it holds.
+        # historical_source.sha256 is the digest of the projection content (the
+        # digest field itself is excluded from the hash), so a live read can
+        # recompute it without downloading the oversized source. ETag and size
+        # still bind the projection to its retained source version.
         provenance = projection.get("historical_source")
+        digest = provenance.get("sha256") if isinstance(provenance, dict) else None
         if (not isinstance(provenance, dict) or provenance.get("key") != key
                 or provenance.get("etag") != etag or provenance.get("size") != size
-                or not re.fullmatch(r"[0-9a-f]{64}", str(provenance.get("sha256", "")))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(digest or ""))
+                or digest != _projection_content_digest(projection, provenance)
                 or projection.get("period") != {"iso_year": year, "iso_week": week}
                 or projection.get("report_id") != f"weekly-{year}-W{week:02d}"):
             raise ValueError("Historical report projection does not match its retained source")

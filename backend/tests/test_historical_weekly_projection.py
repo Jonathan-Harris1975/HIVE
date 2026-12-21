@@ -76,3 +76,42 @@ def test_mismatched_historical_measurement_cannot_be_migrated():
         "maintenance_autonomy": {"target_met": True}}
     with pytest.raises(ValueError, match="recorded summary"):
         migration.build_projection(json.dumps(report).encode(), key, "etag-1")
+
+
+def test_tampered_projection_is_rejected_despite_matching_source_etag_and_size():
+    key = "reports/weekly/2026-W51.json"
+    original = _with_autonomy_measurement({
+        "report_id": "weekly-2026-W51", "period": {"iso_year": 2026, "iso_week": 51},
+        "generated_at": "2026-12-20T18:00:00Z", "scope": "current_heads_at_observation",
+        "repositories": [{"repository": name, "status": "UNKNOWN"} for name in REPOSITORIES],
+        "maintenance_ledger": {"schema_version": 1, "start": "2026-12-14T00:00:00+00:00",
+            "end": "2026-12-21T00:00:00+00:00", "covered_repositories": [],
+            "events": [{"bad": "x" * WEEKLY_REPORT_MAX_BYTES}]},
+    })
+    raw = json.dumps(original).encode()
+    projected = migration.build_projection(raw, key, "etag-1")
+    compact = json.loads(projected)
+
+    # Tamper the projection content while leaving the source-binding fields
+    # (key, etag, size) and the format-valid sha256 exactly as the migration
+    # recorded them. A reader that only checks ETag+size+sha256-format would
+    # accept this; the digest comparison must reject it.
+    tampered = dict(compact)
+    tampered["repositories"][0]["status"] = "GREEN"
+    tampered_bytes = (json.dumps(tampered, ensure_ascii=False, sort_keys=True,
+                                 separators=(",", ":")) + "\n").encode()
+
+    class Storage:
+        etag = "etag-1"
+
+        def read_object(self, name, **kwargs):
+            if name == key:
+                raise ValueError(f"Object is {len(raw)} bytes; max read size is {WEEKLY_REPORT_MAX_BYTES} bytes")
+            assert name == key[:-5] + ".compact.json"
+            return SimpleNamespace(content=tampered_bytes)
+
+        def head_object(self, name, **kwargs):
+            return SimpleNamespace(size_bytes=len(raw), etag=self.etag)
+
+    with pytest.raises(ValueError, match="retained source"):
+        read_latest_weekly_report(Storage(), 2026, 51)
