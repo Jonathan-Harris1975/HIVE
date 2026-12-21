@@ -52,16 +52,27 @@ CRYPTO_ENV = {
     "HIVE_VAULT_INGESTION_CF_ACCESS_ID", "HIVE_VAULT_INGESTION_CF_ACCESS_SECRET",
     ATTEST_ENABLE, SIGNER_KID, SIGNER_PIN, BOOT_SIGNER_ENABLE,
 }
-OWNER_ENV = {
-    "HIVE_VAULT_PRIVATE_OWNER_DELIVERY_ENABLED", "HIVE_VAULT_EXPORT_CLAIMS_ENABLED",
+OWNER_INBOUND = "HIVE_VAULT_PRIVATE_OWNER_DELIVERY_ENABLED"
+OWNER_OUTBOUND = "HIVE_VAULT_OUTBOUND_OWNER_DELIVERY_ENABLED"
+OWNER_COMMON_ENV = {
+    "HIVE_VAULT_EXPORT_CLAIMS_ENABLED",
     "HIVE_VAULT_OWNER_ACTOR", "HIVE_VAULT_BROWSER_APPROVAL_ISSUER", "HIVE_VAULT_BROWSER_APPROVAL_AUDIENCE",
     "HIVE_VAULT_BROWSER_APPROVAL_ORIGIN", "HIVE_VAULT_BROWSER_APPROVAL_KID", "HIVE_VAULT_BROWSER_APPROVAL_PUBLIC_KEY",
-    "HIVE_VAULT_OWNER_DELIVERY_CALLER_TOKEN", "HIVE_VAULT_DELIVERY_EVIDENCE_HOST", "HIVE_VAULT_DELIVERY_EVIDENCE_TOKEN",
+    "HIVE_VAULT_DELIVERY_EVIDENCE_HOST", "HIVE_VAULT_DELIVERY_EVIDENCE_TOKEN",
     "HIVE_VAULT_DELIVERY_EVIDENCE_ACCESS_ID", "HIVE_VAULT_DELIVERY_EVIDENCE_ACCESS_SECRET",
     "HIVE_VAULT_VERIFIED_PROVENANCE_HOST", "HIVE_VAULT_VERIFIED_PROVENANCE_TOKEN",
     "HIVE_VAULT_VERIFIED_PROVENANCE_ACCESS_ID", "HIVE_VAULT_VERIFIED_PROVENANCE_ACCESS_SECRET",
     "HIVE_VAULT_EXPORT_CALLER_TOKEN", "HIVE_VAULT_EXPORT_CLAIM_HOST",
     "HIVE_VAULT_EXPORT_ACCESS_CLIENT_ID", "HIVE_VAULT_EXPORT_ACCESS_CLIENT_SECRET",
+}
+
+# Relay credentials are projected only to the explicitly enabled owner mode.
+# Keep the pre-exec GnuPG/bootstrap path independent of the web client imports.
+OWNER_INBOUND_ENV = {OWNER_INBOUND, "HIVE_VAULT_OWNER_DELIVERY_CALLER_TOKEN"}
+OWNER_OUTBOUND_ENV = {
+    OWNER_OUTBOUND, "HIVE_VAULT_OUTBOUND_RELAY_CLIENT_TOKEN",
+    "HIVE_VAULT_OUTBOUND_RELEASE_RELAY_HOST", "HIVE_VAULT_OUTBOUND_RELEASE_RELAY_ACCESS_ID",
+    "HIVE_VAULT_OUTBOUND_RELEASE_RELAY_ACCESS_SECRET",
 }
 
 
@@ -207,8 +218,13 @@ def identities(env):
 
 def clean_env(env, pub, sec):
     eligible = CRYPTO_ENV | {PRIMARY, RECIPIENT}
-    if env.get("HIVE_VAULT_PRIVATE_OWNER_DELIVERY_ENABLED") == "1":
-        eligible = eligible | OWNER_ENV
+    inbound, outbound = env.get(OWNER_INBOUND, "0"), env.get(OWNER_OUTBOUND, "0")
+    if inbound not in {"0", "1"} or outbound not in {"0", "1"} or inbound == outbound == "1":
+        fail()
+    if inbound == "1":
+        eligible |= OWNER_COMMON_ENV | OWNER_INBOUND_ENV
+    elif outbound == "1":
+        eligible |= OWNER_COMMON_ENV | OWNER_OUTBOUND_ENV
     filtered = {key: env[key] for key in eligible if key in env}
     # execve, not merely deleting Python environ, replaces the old
     # process image/initial environment. No arbitrary process flags.
@@ -319,6 +335,11 @@ def serve(env):
     try:
         assert_keys(pub, sec, *identities(env))
         verify_staged_signer(common, env, require_ram)
+        if env.get(OWNER_OUTBOUND) == "1":
+            from owner_outbound import configured
+            if configured(env) is None:
+                # A requested but unusable outbound mode must not look healthy.
+                fail()
         import uvicorn
         uvicorn.run("private_app:app", app_dir="/opt/vault", host="0.0.0.0", port=8000, http="h11",
                     h11_max_incomplete_event_size=8192, workers=1, ws="none", proxy_headers=False,

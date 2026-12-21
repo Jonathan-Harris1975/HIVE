@@ -146,6 +146,25 @@ class KeyBootstrapTest(unittest.TestCase):
             serve(env)
             clean.assert_called_once_with(root, (pub, sec))
 
+    def test_enabled_outbound_missing_runtime_config_refuses_to_serve(self):
+        import crypto_bootstrap as bootstrap
+        root = self.parent / (bootstrap.PREFIX + "outbound-fixture")
+        pub, sec = root / "public", root / "decrypt"
+        root.mkdir(mode=0o700)
+        for home in (pub, sec):
+            home.mkdir(mode=0o700)
+        env = clean_env(self.env | {bootstrap.OWNER_OUTBOUND: "1"}, pub, sec)
+        with (patch.object(bootstrap, "SHM", self.parent), patch.object(bootstrap, "validate_base"),
+              patch.object(bootstrap, "require_ram"), patch.object(bootstrap, "assert_keys"),
+              patch.object(bootstrap, "cleanup") as clean,
+              patch.dict(sys.modules, {
+                  "owner_outbound": SimpleNamespace(configured=lambda _: None),
+                  "uvicorn": SimpleNamespace(run=lambda *a, **kw: self.fail("served without relay config")),
+              })):
+            with self.assertRaises(BootstrapDenied):
+                serve(env)
+            clean.assert_called_once_with(root, (pub, sec))
+
     def test_real_exec_replaces_initial_proc_environment_marker(self):
         incoming = {**os.environ, **self.env, pa.BOOT_SIGNER_MATERIAL: "synthetic-marker-only",
                     pa.BOOT_SIGNER_ENABLE: "1"}
