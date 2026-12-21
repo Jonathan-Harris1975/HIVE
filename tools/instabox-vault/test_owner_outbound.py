@@ -300,6 +300,37 @@ class OutboundTest(unittest.TestCase):
         with patch("owner_delivery.os.geteuid", return_value=10001):
             self.assertIsInstance(outbound.configured(env),outbound.Runtime)
             self.assertIsNone(settings(env))  # does not open the Koyeb inbound route
+
+            # Exercise the real Koyeb bootstrap's pre-exec environment
+            # projection, not an unfiltered in-process environment.
+            from pathlib import Path
+            import crypto_bootstrap as bootstrap
+            pub, sec = Path("/synthetic/public"), Path("/synthetic/decrypt")
+            def project(values):
+                return bootstrap.clean_env(values, pub, sec)
+
+            projected = project(env | {bootstrap.SECRET_EXPORT: "fixture-not-for-serving",
+                                       "INSTABOX_API_KEY": "fixture-transport-only"})
+            self.assertIsInstance(outbound.configured(projected), outbound.Runtime)
+            self.assertIsNone(settings(projected))
+            for name in (bootstrap.SECRET_EXPORT, "INSTABOX_API_KEY",
+                         "HIVE_VAULT_OWNER_DELIVERY_CALLER_TOKEN"):
+                self.assertNotIn(name, projected)
+            inbound = project(env | {bootstrap.OWNER_OUTBOUND: "0", bootstrap.OWNER_INBOUND: "1"})
+            self.assertIsNotNone(settings(inbound))
+            self.assertIsNone(outbound.configured(inbound))
+            for name in (outbound.RELAY_HOST, outbound.RELAY_ACCESS_ID,
+                         outbound.RELAY_ACCESS_SECRET, outbound.OUTBOUND_CLIENT):
+                self.assertNotIn(name, inbound)
+            off = project(env | {bootstrap.OWNER_OUTBOUND: "0"})
+            self.assertIsNone(outbound.configured(off))
+            self.assertIsNone(settings(off))
+            self.assertNotIn(outbound.RELAY_ACCESS_SECRET, off)
+            with self.assertRaises(bootstrap.BootstrapDenied):
+                project(env | {bootstrap.OWNER_INBOUND: "1"})
+            with self.assertRaises(bootstrap.BootstrapDenied):
+                project(env | {bootstrap.OWNER_OUTBOUND: "yes"})
+
             for changes in (
                 {"HIVE_VAULT_PRIVATE_OWNER_DELIVERY_ENABLED":"1"},
                 {"HIVE_VAULT_OUTBOUND_OWNER_DELIVERY_ENABLED":"0"},
