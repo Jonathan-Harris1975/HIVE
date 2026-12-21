@@ -475,6 +475,42 @@ class LifecycleReportTests(unittest.TestCase):
         self.assertEqual(records["AIMS"], [valid])
         self.assertEqual(records["HIVE"], [])
 
+    def test_unreadable_source_fences_coverage_even_with_a_newer_complete_inventory(self):
+        valid = row("AIMS", schema_version=2, maintenance_events=[],
+                    maintenance_collection={"complete": True, "observed_at": "2026-10-12T07:00:00Z"})
+
+        class Storage:
+            def list_objects_page(self, **kwargs):
+                prefix = kwargs["prefix"]
+                keys = [prefix + name + "/lifecycle/evidence.json" for name in ("valid", "broken", "invalid")] if "/AIMS/" in prefix else []
+                return SimpleNamespace(objects=[SimpleNamespace(key=key) for key in keys], next_cursor=None)
+
+            def read_object(self, key, **kwargs):
+                if "/broken/" in key:
+                    raise RuntimeError("unreadable source")
+                return SimpleNamespace(content=json.dumps(valid if "/valid/" in key else {}).encode())
+
+        incomplete: set[str] = set()
+        records = collect_weekly_evidence(Storage(), 2026, 42, incomplete_repositories=incomplete)
+        self.assertEqual(incomplete, {"AIMS"})
+        self.assertEqual(records["AIMS"], [valid])
+        report = build_weekly_overview(records, 2026, 42, "2026-10-12T10:00:00Z",
+                                      current_heads={"AIMS": "a" * 40}, incomplete_repositories=incomplete)
+        aims = next(item for item in report["repositories"] if item["repository"] == "AIMS")
+        self.assertEqual(aims["status"], "UNKNOWN")
+        self.assertEqual(aims["evidence_issue"], "source_evidence_incomplete")
+        self.assertNotIn("AIMS", report["maintenance_ledger"]["covered_repositories"])
+        self.assertFalse(report["maintenance_autonomy"]["target_met"])
+        self.assertFalse(report["evidence_complete"])
+
+    def test_repeated_evidence_cursor_is_not_an_infinite_scan(self):
+        class Storage:
+            def list_objects_page(self, **kwargs):
+                return SimpleNamespace(objects=[], next_cursor="repeat")
+
+        with self.assertRaisesRegex(RuntimeError, "pagination repeated"):
+            collect_weekly_evidence(Storage(), 2026, 42)
+
     def test_immutable_write_reports_collision_without_overwriting(self):
         class Storage:
             def __init__(self, error=None):
