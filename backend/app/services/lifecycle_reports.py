@@ -254,7 +254,7 @@ def _status_label(status: Any) -> Any:
     return "Coverage not verified" if status == "COVERAGE_UNVERIFIED" else status
 
 
-def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str, Any]]], year: int, week: int, generated_at: str | None = None, *, current_heads: Mapping[str, str] | None = None) -> dict[str, Any]:
+def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str, Any]]], year: int, week: int, generated_at: str | None = None, *, current_heads: Mapping[str, str] | None = None, incomplete_repositories: set[str] | None = None) -> dict[str, Any]:
     observed_at = generated_at or dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
     observation = dt.datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
     if observation.tzinfo is None:
@@ -265,6 +265,7 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
     covered: list[str] = []
     ledger_available = False
     for name in REPOSITORIES:
+        collection_incomplete = name in (incomplete_repositories or set())
         valid = [item for item in records_by_repository.get(name, ()) if _valid_record(item, name)]
         operation_records = [item for item in valid if item.get("schema_version") == 2
                              and isinstance(item.get("maintenance_events"), list)]
@@ -274,7 +275,7 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
                 operation_events.extend(item["maintenance_events"])
             newest = max(operation_records, key=lambda item: str((item.get("maintenance_collection") or {}).get("observed_at") or ""))
             collection = newest.get("maintenance_collection") or {}
-            if collection.get("complete") is True and str(collection.get("observed_at") or "") <= observed_at:
+            if not collection_incomplete and collection.get("complete") is True and str(collection.get("observed_at") or "") <= observed_at:
                 covered.append(name)
         current_sha = str((current_heads or {}).get(name) or "")
         current: list[tuple[dt.datetime, dict[str, Any]]] = []
@@ -293,8 +294,11 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
         current.sort(key=lambda item: item[0])
         latest = current[-1][1] if current else None
         status = _state(latest)
+        if collection_incomplete and status == "GREEN":
+            status = "UNKNOWN"
         issue = (
-            "current_head_unavailable" if not SHA_RE.fullmatch(current_sha)
+            "source_evidence_incomplete" if collection_incomplete
+            else "current_head_unavailable" if not SHA_RE.fullmatch(current_sha)
             else "missing_evidence" if not valid
             else "stale_or_undated_evidence" if latest is None
             else "incomplete_evidence" if status == "UNKNOWN"
@@ -599,11 +603,13 @@ def build_review_objects(record: dict[str, Any], year: int, *, include_operation
     }
 
 
-def collect_weekly_evidence(storage: R2Storage, year: int, week: int) -> dict[str, list[dict[str, Any]]]:
+def collect_weekly_evidence(storage: R2Storage, year: int, week: int, *, incomplete_repositories: set[str] | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Retain readable evidence while explicitly fencing incomplete inventories."""
     records: dict[str, list[dict[str, Any]]] = {name: [] for name in REPOSITORIES}
     for repository in REPOSITORIES:
         prefix = f"ci-reports/{repository}/{year}/{week:02d}/"
         cursor = None
+        seen_cursors: set[str] = set()
         scanned = 0
         while True:
             page = storage.list_objects_page(prefix=prefix, bucket=BUCKET, limit=1000, cursor=cursor, delimiter=None, max_scan_keys=50_000)
@@ -620,13 +626,19 @@ def collect_weekly_evidence(storage: R2Storage, year: int, week: int) -> dict[st
                     object_path = key
                     payload = storage.read_object(object_path, max_bytes=WEEKLY_REPORT_MAX_BYTES, bucket=BUCKET).content
                     row = json.loads(payload)
-                except (FileNotFoundError, RuntimeError, ValueError, json.JSONDecodeError):
-                    continue
-                if _valid_record(row, repository):
-                    records[repository].append(row)
+                    if _valid_record(row, repository):
+                        records[repository].append(row)
+                        continue
+                except (FileNotFoundError, RuntimeError, ValueError, TypeError, AttributeError):
+                    pass
+                if incomplete_repositories is not None:
+                    incomplete_repositories.add(repository)
             cursor = page.next_cursor
             if not cursor:
                 break
+            if cursor in seen_cursors:
+                raise RuntimeError(f"Evidence pagination repeated for {repository}")
+            seen_cursors.add(cursor)
     return records
 
 
@@ -788,8 +800,10 @@ def _generate_and_store_weekly_report(storage: R2Storage, year: int, week: int, 
         raise ValueError("ISO year/week is out of range")
     observation = dt.datetime.now(dt.timezone.utc)
     current_heads = _current_repository_heads(storage)
-    records = collect_weekly_evidence(storage, year, week)
-    report = build_weekly_overview(records, year, week, observation.isoformat().replace("+00:00", "Z"), current_heads=current_heads)
+    incomplete_repositories: set[str] = set()
+    records = collect_weekly_evidence(storage, year, week, incomplete_repositories=incomplete_repositories)
+    report = build_weekly_overview(records, year, week, observation.isoformat().replace("+00:00", "Z"),
+        current_heads=current_heads, incomplete_repositories=incomplete_repositories)
     ledger = report.get("maintenance_ledger")
     if isinstance(ledger, dict):
         from app.storage.d1 import D1MetadataStore
