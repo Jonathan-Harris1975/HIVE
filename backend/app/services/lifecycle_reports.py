@@ -174,13 +174,13 @@ def _with_autonomy_measurement(report: dict[str, Any]) -> dict[str, Any]:
             excluded_no_ops=ledger.get("excluded_no_ops", 0))
         return {**report, "metrics": metrics, "maintenance_autonomy": measurement}
     if isinstance(ledger, dict) and ledger.get("schema_version") == 2:
-        measurement = report.get("maintenance_autonomy")
-        if (isinstance(measurement, dict) and measurement.get("metric_policy") == POLICY
-                and measurement.get("observed_at") == report.get("generated_at")
-                and measurement.get("cohort") == {"basis": "operation_created_at",
+        persisted = report.get("maintenance_autonomy")
+        if (isinstance(persisted, dict) and persisted.get("metric_policy") == POLICY
+                and persisted.get("observed_at") == report.get("generated_at")
+                and persisted.get("cohort") == {"basis": "operation_created_at",
                     "start_inclusive": ledger.get("start"), "end_exclusive": ledger.get("end")}
-                and ledger.get("measurement_sha256") == _measurement_digest(measurement)):
-            return {**report, "metrics": metrics, "maintenance_autonomy": measurement}
+                and ledger.get("measurement_sha256") == _measurement_digest(persisted)):
+            return {**report, "metrics": metrics, "maintenance_autonomy": persisted}
         # Missing or inconsistent persisted summary must never certify autonomy.
     return {
         **report, "metrics": metrics,
