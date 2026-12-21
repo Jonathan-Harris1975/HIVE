@@ -776,9 +776,9 @@ def read_latest_weekly_report(storage: R2Storage, year: int, week: int) -> tuple
     except ValueError:
         # Only an oversized original may use the historical projection. Never
         # substitute a projection for a missing, small or malformed source.
-        head = storage.client().head_object(Bucket=BUCKET, Key=key)
-        size = head.get("ContentLength")
-        etag = str(head.get("ETag") or "").strip('"')
+        head = storage.head_object(key, bucket=BUCKET)
+        size = head.size_bytes
+        etag = head.etag
         if type(size) is not int or size <= WEEKLY_REPORT_MAX_BYTES or not etag:
             raise
         projection_key = key[:-5] + ".compact.json"
