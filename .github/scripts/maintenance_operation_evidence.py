@@ -18,6 +18,8 @@ from pathlib import Path
 
 PREFIX = "<!-- maintenance-classification-v1:"
 SHA = re.compile(r"^[0-9a-f]{40}$")
+INVENTORY_PAGE_SIZE = 20
+INVENTORY_MAX_PAGES = 20  # Keep the existing maximum of 400 PRs.
 
 
 def repair_origin_receipt(pr, kind):
@@ -238,8 +240,10 @@ def collect_maintenance_operations(record, read=None):
     try:
         complete = False
         seen = set()
-        for page in range(1, 5):
-            rows = read(f"/pulls?state=all&sort=updated&direction=desc&per_page=100&page={page}")
+        for page in range(1, INVENTORY_MAX_PAGES + 1):
+            # PR bodies and metadata can make 100-row responses exceed the
+            # existing 2 MB transport bound before any PR is observed.
+            rows = read(f"/pulls?state=all&sort=updated&direction=desc&per_page={INVENTORY_PAGE_SIZE}&page={page}")
             if not isinstance(rows, list):
                 raise ValueError("maintenance_inventory_unavailable")
             for row in rows:
@@ -263,10 +267,15 @@ def collect_maintenance_operations(record, read=None):
                 event = operation_event(pr, check_rows, record, observed_at=observed, source=source)
                 record["maintenance_events"].append(event)
                 collect_operation_attribution(pr, read, event)
-            if complete or len(rows) < 100:
+            if complete or len(rows) < INVENTORY_PAGE_SIZE:
                 complete = True
                 break
         record["maintenance_collection"].update(complete=complete,
             reason="complete_bounded_inventory" if complete else "maintenance_inventory_page_limit")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        record["maintenance_collection"]["reason"] = "maintenance_inventory_incomplete"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        # Never persist exception bodies, URLs, credentials or PR content.
+        safe_reasons = {"maintenance_read_budget_exhausted", "maintenance_payload_limit",
+                        "incomplete_maintenance_checks", "moving_maintenance_inventory",
+                        "operation_comment_inventory_incomplete", "operation_comment_inventory_unavailable"}
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc) in safe_reasons else "maintenance_inventory_incomplete"
+        record["maintenance_collection"]["reason"] = reason
