@@ -114,3 +114,7 @@ new fields can be ignored by older consumers. Preserve all D1 approval snapshots
 claims and observations and all R2 run evidence. There is no destructive migration
 or new credential. Deployment failure remains visible independently of approval
 and merge success.
+
+## Bounded operator index
+
+Weekly flat JSON is a compact, reader-bounded projection of the complete measurement. Raw lifecycle observations remain in the existing immutable run objects and durable owner receipts remain in D1; neither is deleted or rewritten by report generation. The index retains the fixed cohort counts, repository coverage, attribution totals and a digest of the persisted measurement. Raw observation histories and per-operation classification histories are not duplicated into the index. Legacy schema-1 ledgers remain readable when within the existing reader bound. An inconsistent compact measurement is unverified. Regenerate older oversized reports from retained evidence using the governed report restoration workflow.
