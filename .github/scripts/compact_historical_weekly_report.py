@@ -112,5 +112,19 @@ if __name__ == "__main__":
     try:
         print(json.dumps(migrate(parser.parse_args().period)))
     except Exception as exc:
-        print(json.dumps({"status": "held", "error_type": type(exc).__name__}), file=sys.stderr)
+        # Diagnostics must never include a provider response, endpoint or credentials.
+        safe_reasons = {
+            "Existing R2 account identifier required", "Source size or identity is outside the migration contract",
+            "Incomplete source response", "Historical source changed during projection",
+            "Historical projection readback mismatch", "Historical projection exceeds reader bound",
+            "Historical measurement differs from its original recorded summary", "Source identity mismatch",
+            "Complete historical report structure required", "Expected a bounded oversized source with an object identity",
+            "Only completed historical weeks may be compacted", "Exact ISO week required",
+        }
+        result: dict[str, str | int] = {"status": "held", "error_type": type(exc).__name__}
+        if str(exc) in safe_reasons:
+            result["reason"] = str(exc)
+        if isinstance(exc, urllib.error.HTTPError):
+            result["http_status"] = exc.code
+        print(json.dumps(result), file=sys.stderr)
         raise SystemExit(1) from None
