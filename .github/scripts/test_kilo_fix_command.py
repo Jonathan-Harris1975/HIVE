@@ -38,6 +38,15 @@ class ExplicitKiloFixCommandTests(unittest.TestCase):
             },
         }
 
+    def test_zero_diff_pr_never_routes_or_dispatches_kilo(self):
+        pr = {**self.pr, "changed_files": 0}
+        with patch.object(router, "api", return_value=pr), patch.object(
+            router, "REPO", "owner/repository"
+        ), patch.object(router, "DEFAULT", "main"):
+            self.assertIsNone(router.pr_details(7))
+        with patch.object(router, "all_pages", side_effect=AssertionError("No dispatch bookkeeping")):
+            self.assertEqual(router.dispatch(pr, "fix-command", ["stale finding"]), "no-op")
+
     def test_exact_owner_command_routes_current_pr(self):
         with patch.object(router, "EVENT", "issue_comment"), patch.object(
             router, "pr_details", return_value=self.pr
