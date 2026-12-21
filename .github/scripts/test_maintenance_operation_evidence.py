@@ -46,6 +46,24 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         pr["base"]["sha"] = "e" * 40
         self.assertEqual(operation_event(pr, checks, record, observed_at=now, source={})["classification"]["eligibility"], "unknown")
 
+    def test_inventory_uses_bounded_pages_and_preserves_partial_diagnostics(self):
+        _, _, _, record = self.fixture()
+        requests = []
+        def read(path):
+            requests.append(path)
+            if "per_page=100" in path:
+                raise ValueError("maintenance_payload_limit")
+            return []
+        collect_maintenance_operations(record, read=read)
+        self.assertTrue(record["maintenance_collection"]["complete"])
+        self.assertIn("per_page=20&page=1", requests[0])
+
+        def oversized(_path):
+            raise ValueError("maintenance_payload_limit")
+        collect_maintenance_operations(record, read=oversized)
+        self.assertFalse(record["maintenance_collection"]["complete"])
+        self.assertEqual(record["maintenance_collection"]["reason"], "maintenance_payload_limit")
+
     def test_empty_sweep_emits_no_operation_and_complete_inventory(self):
         _, _, _, record = self.fixture()
         collect_maintenance_operations(record, read=lambda _: [])
