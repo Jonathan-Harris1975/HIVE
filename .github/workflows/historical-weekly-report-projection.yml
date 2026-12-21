@@ -1,0 +1,39 @@
+name: Historical weekly report projection
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/historical-weekly-report-projection.yml"
+  workflow_dispatch:
+    inputs:
+      period:
+        description: Completed ISO week (YYYY-Www)
+        required: true
+        type: string
+        default: "2026-W51"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: historical-weekly-report-projection
+  cancel-in-progress: false
+
+jobs:
+  project:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out protected source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create and read back a source-bound historical projection
+        env:
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID || vars.CF_R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID || secrets.CF_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY || secrets.CF_R2_SECRET_ACCESS_KEY }}
+          PERIOD: ${{ inputs.period || '2026-W51' }}
+        run: python3 .github/scripts/compact_historical_weekly_report.py "$PERIOD"
