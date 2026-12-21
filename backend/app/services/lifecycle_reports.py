@@ -8,7 +8,7 @@ import hashlib
 import html
 import threading
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
-from app.services.maintenance_ledger import approval_intervention_events, measure_operations
+from app.services.maintenance_ledger import POLICY, approval_intervention_events, measure_operations
 
 if TYPE_CHECKING:
     from app.storage.r2 import R2Storage
@@ -17,6 +17,7 @@ REPOSITORIES = (
     "AIMS", "AIMS-UI", "HIVE", "HIVE-UI", "IRS", "RAMS", "MAST", "jonathan-harris-website",
 )
 BUCKET = "hive-repositories"
+WEEKLY_REPORT_MAX_BYTES = 2 * 1024 * 1024
 STATUSES = {"pass", "fail", "running", "unknown", "not_applicable"}
 WEEKLY_REQUIRED_CHECKS = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status")
 FINAL_STATES = {"GREEN", "RECOVERING", "REVIEW_REQUIRED", "SERVICE_BLOCKED", "UNKNOWN"}
@@ -172,6 +173,15 @@ def _with_autonomy_measurement(report: dict[str, Any]) -> dict[str, Any]:
             observed_at=report["generated_at"], covered_repositories=ledger.get("covered_repositories", []),
             excluded_no_ops=ledger.get("excluded_no_ops", 0))
         return {**report, "metrics": metrics, "maintenance_autonomy": measurement}
+    if isinstance(ledger, dict) and ledger.get("schema_version") == 2:
+        measurement = report.get("maintenance_autonomy")
+        if (isinstance(measurement, dict) and measurement.get("metric_policy") == POLICY
+                and measurement.get("observed_at") == report.get("generated_at")
+                and measurement.get("cohort") == {"basis": "operation_created_at",
+                    "start_inclusive": ledger.get("start"), "end_exclusive": ledger.get("end")}
+                and ledger.get("measurement_sha256") == _measurement_digest(measurement)):
+            return {**report, "metrics": metrics, "maintenance_autonomy": measurement}
+        # Missing or inconsistent persisted summary must never certify autonomy.
     return {
         **report, "metrics": metrics,
         "maintenance_autonomy": {
@@ -187,6 +197,41 @@ def _with_autonomy_measurement(report: dict[str, Any]) -> dict[str, Any]:
             "reason": "operation_ledger_with_actor_and_terminal_evidence_unavailable",
         },
     }
+
+
+def _measurement_digest(measurement: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(measurement, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False).encode()).hexdigest()
+
+
+def _compact_weekly_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Persist a bounded operator index, not a second copy of immutable source observations.
+
+    The original lifecycle run objects and durable owner receipts remain in their
+    existing storage/retention lanes. The complete ledger is measured before this
+    projection; no event is discarded from the calculation.
+    """
+    compact = dict(report)
+    compact["repositories"] = [
+        {**row, "latest_evidence": {
+            key: value for key, value in row["latest_evidence"].items()
+            if key != "maintenance_events"
+        } if isinstance(row.get("latest_evidence"), dict) else row.get("latest_evidence")}
+        for row in report["repositories"]
+    ]
+    ledger = report.get("maintenance_ledger")
+    if isinstance(ledger, dict) and ledger.get("schema_version") == 1:
+        measurement = {key: value for key, value in report["maintenance_autonomy"].items()
+                       if key != "operations"}
+        compact["maintenance_autonomy"] = measurement
+        compact["maintenance_ledger"] = {
+            **{key: value for key, value in ledger.items() if key != "events"},
+            "schema_version": 2,
+            "detail_storage": "immutable_lifecycle_run_evidence_and_durable_owner_receipts",
+            "source_event_count": len(ledger["events"]),
+            "measurement_sha256": _measurement_digest(measurement),
+        }
+    return compact
 
 
 def _project_stored_weekly_details(report: dict[str, Any]) -> dict[str, Any]:
@@ -573,7 +618,7 @@ def collect_weekly_evidence(storage: R2Storage, year: int, week: int) -> dict[st
                     continue
                 try:
                     object_path = key
-                    payload = storage.read_object(object_path, max_bytes=256 * 1024, bucket=BUCKET).content
+                    payload = storage.read_object(object_path, max_bytes=WEEKLY_REPORT_MAX_BYTES, bucket=BUCKET).content
                     row = json.loads(payload)
                 except (FileNotFoundError, RuntimeError, ValueError, json.JSONDecodeError):
                     continue
@@ -714,7 +759,7 @@ def _read_legacy_weekly_report(storage: R2Storage, year: int, week: int) -> tupl
 def read_latest_weekly_report(storage: R2Storage, year: int, week: int) -> tuple[str, dict[str, Any]]:
     """Read the single current JSON report for an ISO week."""
     key = f"reports/weekly/{year}-W{week:02d}.json"
-    report = json.loads(storage.read_object(key, max_bytes=2 * 1024 * 1024, bucket=BUCKET).content)
+    report = json.loads(storage.read_object(key, max_bytes=WEEKLY_REPORT_MAX_BYTES, bucket=BUCKET).content)
     if not isinstance(report, dict):
         raise ValueError("Weekly report must be an object")
     return key, _with_autonomy_measurement(_project_stored_weekly_details(report))
@@ -783,6 +828,11 @@ def _generate_and_store_weekly_report(storage: R2Storage, year: int, week: int, 
         )
         row["report_created"] = True
         repository_report_keys[repository] = key
+    # Build the bounded JSON before publishing any of the paired HTML objects.
+    report = _compact_weekly_report(report)
+    json_body = (json.dumps(report, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n").encode()
+    if len(json_body) > WEEKLY_REPORT_MAX_BYTES:
+        raise ValueError("Compact weekly report exceeds its reader bound")
     # Write the eight user-facing reports first; the compact JSON index is the commit marker.
     for row in report["repositories"]:
         body = render_repository_html(report, row).encode()
@@ -790,7 +840,6 @@ def _generate_and_store_weekly_report(storage: R2Storage, year: int, week: int, 
             Bucket=BUCKET, Key=repository_report_keys[str(row["repository"])],
             Body=body, ContentType="text/html; charset=utf-8",
         )
-    json_body = (json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
     storage.client().put_object(Bucket=BUCKET, Key=json_key, Body=json_body, ContentType="application/json")
     review_ids: set[str] = set()
     open_review_count = 0
