@@ -64,6 +64,11 @@ def pr_details(number: int) -> dict | None:
             pr.get("base", {}).get("ref") != DEFAULT or
             pr.get("head", {}).get("repo", {}).get("full_name") != REPO):
         return None
+    # A reopened or rebased PR can have no remaining diff. No code remedy
+    # exists on that branch; never spend a provider repair on it.
+    if type(pr.get("changed_files")) is int and pr["changed_files"] == 0:
+        print(f"PR #{number} has no remaining changed files; no Kilo dispatch.")
+        return None
     labels = {label.get("name") for label in pr.get("labels", [])}
     if labels.intersection({"autonomy:obsolete", "autonomy:superseded"}):
         return None
@@ -362,6 +367,9 @@ def active_implementation(pr: dict) -> int | None:
 
 
 def dispatch(pr: dict, kind: str, findings: list[str]) -> str:
+    if type(pr.get("changed_files")) is int and pr["changed_files"] == 0:
+        print(f"PR #{pr.get('number')} has no remaining changed files; no Kilo dispatch.")
+        return "no-op"
     number, sha = pr["number"], pr["head"]["sha"]
     marker = f"<!-- kilo-auto-repair:{sha}:{kind} -->"
     comments = all_pages(f"/repos/{REPO}/issues/{number}/comments")
