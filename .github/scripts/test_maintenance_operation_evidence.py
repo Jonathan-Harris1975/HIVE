@@ -5,7 +5,7 @@ import unittest
 import urllib.error
 from datetime import datetime, timezone
 
-from maintenance_operation_evidence import collect_maintenance_operations, collect_operation_attribution, operation_event, digest
+from maintenance_operation_evidence import collect_maintenance_operations, collect_operation_attribution, operation_event, digest, collect_check_history
 
 
 class MaintenanceEvidenceTests(unittest.TestCase):
@@ -163,6 +163,35 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         self.assertFalse(record["maintenance_collection"]["complete"])
         self.assertEqual(record["maintenance_collection"]["reason"], "maintenance_github_http_429_inventory")
         self.assertNotIn("private-body", json.dumps(record))
+
+    def test_check_history_preserves_exact_pr_receipt(self):
+        _, pr, checks, record = self.fixture()
+        other = {**checks[0], "id": 30, "external_id": "trusted-autonomy-admission:99:" + "a" * 40}
+        first_page = [other] + [{"id": n} for n in range(10, 29)]
+        calls = []
+        def read(path):
+            calls.append(path)
+            self.assertIn("filter=all", path)
+            if path.endswith("page=1"):
+                return {"total_count": 22, "check_runs": first_page}
+            return {"total_count": 22, "check_runs": checks}
+        history = collect_check_history(read, "a" * 40)
+        self.assertEqual(len(calls), 2)
+        value = operation_event(pr, history, record, observed_at=pr["created_at"], source={})
+        self.assertEqual(value["classification"]["eligibility"], "eligible")
+        self.assertTrue(value["checks"]["verified"])
+
+    def test_check_history_fails_closed_on_moving_or_truncated_pages(self):
+        first = [{"id": n} for n in range(1, 21)]
+        for second in ({"total_count": 22, "check_runs": [{"id": 21}]},
+                       {"total_count": 21, "check_runs": [{"id": 21}]},
+                       {"total_count": 22, "check_runs": [{"id": 20}, {"id": 21}]}):
+            replies = iter([{"total_count": 22, "check_runs": first}, second])
+            with self.assertRaisesRegex(ValueError, "incomplete_maintenance_checks"):
+                collect_check_history(lambda _: next(replies), "a" * 40)
+        with self.assertRaisesRegex(ValueError, "incomplete_maintenance_checks"):
+            collect_check_history(lambda _: {"total_count": 401, "check_runs": first}, "a" * 40)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -203,6 +203,38 @@ def operation_event(pr, checks, record, *, observed_at, source):
     return event
 
 
+def collect_check_history(read, sha):
+    """Keep exact-PR receipts even when another PR shares the same head.
+
+    GitHub's latest filter can collapse check names across distinct PRs.
+    Observe a bounded, stable history and fail closed on truncation.
+    """
+    rows = []
+    seen = set()
+    total = None
+    page_size = 20
+    for page in range(1, 21):
+        result = read(f"/commits/{sha}/check-runs?filter=all&per_page={page_size}&page={page}")
+        batch = result.get("check_runs") if isinstance(result, dict) else None
+        count = result.get("total_count") if isinstance(result, dict) else None
+        if (type(count) is not int or count < 0 or count > 400
+                or not isinstance(batch, list) or len(batch) > page_size
+                or (total is not None and count != total)):
+            raise ValueError("incomplete_maintenance_checks")
+        total = count
+        for row in batch:
+            ident = row.get("id") if isinstance(row, dict) else None
+            if type(ident) is not int or ident in seen:
+                raise ValueError("incomplete_maintenance_checks")
+            seen.add(ident)
+            rows.append(row)
+        if len(rows) == total:
+            return rows
+        if len(rows) > total or len(batch) < page_size:
+            raise ValueError("incomplete_maintenance_checks")
+    raise ValueError("incomplete_maintenance_checks")
+
+
 def collect_maintenance_operations(record, read=None):
     """Bounded updated-PR inventory; partial inventory is explicitly incomplete."""
     now = datetime.now(timezone.utc)
@@ -265,10 +297,7 @@ def collect_maintenance_operations(record, read=None):
                 pr = read(f"/pulls/{number}")
                 sha = pr.get("head", {}).get("sha")
                 stage = "checks"
-                checks = read(f"/commits/{sha}/check-runs?filter=latest&per_page=100")
-                check_rows = checks.get("check_runs")
-                if not isinstance(check_rows, list) or checks.get("total_count") != len(check_rows):
-                    raise ValueError("incomplete_maintenance_checks")
+                check_rows = collect_check_history(read, sha)
                 # The immutable observation is not a reservation and does not dispatch work.
                 event = operation_event(pr, check_rows, record, observed_at=observed, source=source)
                 # Attribution mutates the event before its digest is recalculated.
