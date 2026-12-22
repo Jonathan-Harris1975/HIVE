@@ -24,6 +24,34 @@ INVENTORY_PAGE_SIZE = 20
 INVENTORY_MAX_PAGES = 20  # Keep the existing maximum of 400 PRs.
 
 
+PROVIDER_CAPTURE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+PROVIDER_CAPTURE_PREFIX = "<!-- maintenance-provider-capture-v1:"
+
+
+def capture_provider_request_id(response):
+    """Read only Kilo's bounded acknowledgement UUID; never a terminal result."""
+    try:
+        raw = response.read(16385)
+        if not isinstance(raw, bytes) or len(raw) > 16384:
+            return None
+        envelope = json.loads(raw)
+        if not isinstance(envelope, dict) or envelope.get("success") is not True:
+            return None
+        data = envelope.get("data")
+        value = data.get("requestId") if isinstance(data, dict) else None
+        return value if isinstance(value, str) and PROVIDER_CAPTURE_ID.fullmatch(value) else None
+    except Exception:
+        # A read error after HTTP acceptance must not create a retry opportunity.
+        return None
+
+
+def provider_capture_marker(request_id):
+    """The opaque capture receipt does not identify the account or repaired head."""
+    if isinstance(request_id, str) and PROVIDER_CAPTURE_ID.fullmatch(request_id):
+        return "\n" + PROVIDER_CAPTURE_PREFIX + request_id + " -->"
+    return ""
+
+
 def repair_origin_receipt(pr, kind):
     """Capture the existing dispatch's actual trusted job context before contact.
 
@@ -104,6 +132,12 @@ def collect_operation_attribution(pr, read, event):
         observed_actor = (run.get("triggering_actor") or {}).get("login")
         if observed_actor != origin.get("triggering_actor"):
             continue
+        # An accepted request UUID is correlation evidence only, not provider completion.
+        origin.pop("provider_capture_request_id", None)
+        captures = re.findall(re.escape(PROVIDER_CAPTURE_PREFIX) + r"([0-9a-f-]+) -->", body)
+        if ("dispatch-state: accepted" in body.replace("\\n", "\n").splitlines()
+                and len(captures) == 1 and PROVIDER_CAPTURE_ID.fullmatch(captures[0])):
+            origin["provider_capture_request_id"] = captures[0]
         origin["verified"] = True
         origin["evidence_url"] = run.get("html_url")
         origin["reservation_url"] = comment.get("html_url")
