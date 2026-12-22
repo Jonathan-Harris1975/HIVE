@@ -39,6 +39,10 @@ Koyeb-backed repositories also require `KOYEB_TOKEN` and `KOYEB_SERVICE` for the
 
 For HIVE's automatic `main` watcher these values are mandatory. If either is absent, the workflow lists only the missing variable name and exits non-zero; exact-SHA verification, retained attestation and downstream smoke cannot be presented as green. Run `PYTHONPATH=backend python -m pytest backend/tests/test_release_workflow_contracts.py -q` for deterministic checks without live provider credentials.
 
+## RAMS central alert fallback
+
+When ingestion is enabled in production, HIVE polls the fixed RAMS CI, Koyeb verification and informational probe workflow identities via GitHub's read-only Actions API every five minutes, using the existing HIVE GitHub credential. It accepts only completed same-repository `main` runs from the allowed trigger types and retains the latest seven-day created-run window. A bounded incomplete inventory is reported as incomplete, not healthy. The D1 `ops_workflow_reconciliation` lane holds the scan status and atomic observation receipts independently of the inbox. Existing push events win; clearing an observed inbox event does not recreate it on the next sweep. CI uses the sender's stable ID; a watcher observation suppresses itself if matching provider evidence is already present. This fallback records observed workflow failures only; it neither claims Koyeb failure nor dispatches an agent. The existing protected repair workflows remain authoritative. The RAMS push token still needs configuration if direct sender acknowledgement is required.
+
 ## Failure behaviour
 
 Notification jobs are `continue-on-error`: alert delivery can never turn a successful build red or hide the original failing job. Watchers use provider APIs/CLIs, bounded polling and stable event IDs so retries do not create a confetti storm of duplicates.

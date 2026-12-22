@@ -49,6 +49,7 @@ from app.core.config import Settings, get_settings
 from app.core.middleware import ProductionMiddleware
 from app.core.production import enforce_production_readiness
 from app.services.paid_authority_runtime import start_paid_authority, stop_paid_authority
+from app.services.ops_workflow_reconciliation import start_ops_reconciliation, stop_ops_reconciliation
 from app.services import model_registry
 from app.services.repository_manager import rehydrate_registry_from_r2
 from app.storage.d1 import D1MetadataStore
@@ -112,9 +113,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not schema_result.get("ok") and active_settings.production_require_database:
                 raise RuntimeError(f"HIVE SQL schema auto-init failed: {schema_result.get('error')}")
         paid_authority = await start_paid_authority(active_settings.app_env)
+        ops_reconciliation = start_ops_reconciliation(active_settings)
         try:
             yield
         finally:
+            await stop_ops_reconciliation(ops_reconciliation)
             await stop_paid_authority(paid_authority)
         logger.info("HIVE shutdown complete")
 
