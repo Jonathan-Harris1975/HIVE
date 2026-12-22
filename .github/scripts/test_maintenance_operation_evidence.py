@@ -5,7 +5,10 @@ import unittest
 import urllib.error
 from datetime import datetime, timezone
 
-from maintenance_operation_evidence import collect_maintenance_operations, collect_operation_attribution, operation_event, digest, collect_check_history, capture_provider_request_id, provider_capture_marker
+from maintenance_operation_evidence import (
+    collect_maintenance_operations, collect_operation_attribution, operation_event,
+    digest, collect_check_history, capture_provider_request_id, provider_capture_marker,
+)
 
 
 class MaintenanceEvidenceTests(unittest.TestCase):
