@@ -2,9 +2,10 @@ import base64
 import copy
 import json
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 
-from maintenance_operation_evidence import collect_maintenance_operations, collect_operation_attribution, operation_event
+from maintenance_operation_evidence import collect_maintenance_operations, collect_operation_attribution, operation_event, digest
 
 
 class MaintenanceEvidenceTests(unittest.TestCase):
@@ -123,6 +124,45 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         self.assertTrue(value["attribution"]["origin_verified"])
         self.assertEqual(value["attribution"]["mode"], "unknown")
 
+
+    def test_attribution_http_failure_keeps_valid_unattributed_observation(self):
+        now, pr, checks, record = self.fixture()
+        pr["head"]["ref"] = "repair/current"
+        origin = {"operation_id": f"github:{record['repository_slug']}:pr:42", "repository_slug": record["repository_slug"],
+                  "pr_number": 42, "source_head_sha": "a" * 40, "target_branch": "repair/current",
+                  "run_id": 12, "run_attempt": 1, "event": "schedule", "triggering_actor": "owner"}
+        marker = base64.b64encode(json.dumps(origin).encode()).decode()
+        comments = [{"user": {"login": "Jonathan-Harris1975"}, "body": "/risk-approve " + "a" * 40,
+                     "created_at": now, "id": 1},
+                    {"user": {"login": "github-actions[bot]"}, "body": f"<!-- maintenance-origin-v1:{marker} -->"}]
+        def read(path):
+            if path.startswith("/pulls?"):
+                return [pr]
+            if path == "/pulls/42":
+                return pr
+            if "/check-runs?" in path:
+                return {"total_count": len(checks), "check_runs": checks}
+            if "/comments?" in path:
+                return comments
+            raise urllib.error.HTTPError("https://example.invalid/private", 403, "secret-sentinel", {}, None)
+        collect_maintenance_operations(record, read=read)
+        self.assertFalse(record["maintenance_collection"]["complete"])
+        self.assertEqual(record["maintenance_collection"]["reason"], "maintenance_github_http_403_attribution")
+        self.assertEqual(len(record["maintenance_events"]), 1)
+        event = record["maintenance_events"][0]
+        self.assertEqual(event["event_id"], digest({k: v for k, v in event.items() if k != "event_id"}))
+        self.assertEqual(event["attribution"]["mode"], "unknown")
+        self.assertEqual(event["interventions"], [])
+        self.assertNotIn("secret-sentinel", json.dumps(record))
+
+    def test_inventory_http_error_is_bounded_and_not_marked_complete(self):
+        _, _, _, record = self.fixture()
+        def read(_):
+            raise urllib.error.HTTPError("https://example.invalid/private", 429, "private-body", {}, None)
+        collect_maintenance_operations(record, read=read)
+        self.assertFalse(record["maintenance_collection"]["complete"])
+        self.assertEqual(record["maintenance_collection"]["reason"], "maintenance_github_http_429_inventory")
+        self.assertNotIn("private-body", json.dumps(record))
 
 if __name__ == "__main__":
     unittest.main()
