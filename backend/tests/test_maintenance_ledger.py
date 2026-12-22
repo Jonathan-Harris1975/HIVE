@@ -134,3 +134,24 @@ def test_durable_owner_receipt_joins_existing_operation_and_survives_refresh():
     assert result["human_assisted_operations"] == 1
     assert len(result["operations"][0]["interventions"]) == 1
     assert approval_intervention_events([], [approval]) == []
+
+
+def test_provider_capture_survives_refresh_without_counting_as_completion():
+    request_id = "09bac91c-9b3e-4be2-809d-23ba63716e87"
+    origin = {"verified": True, "operation_id": "github:Jonathan-Harris1975/HIVE:pr:1",
+              "repository_slug": "Jonathan-Harris1975/HIVE", "pr_number": 1,
+              "source_head_sha": "a" * 40, "run_id": 123, "run_attempt": 1,
+              "provider_capture_request_id": request_id, "private_payload": "secret-sentinel"}
+    first = event(operation_type="repair", attribution={"mode": "unknown"}, origins=[origin, origin,
+        {**origin, "verified": False, "run_id": 456},
+        {**origin, "operation_id": "wrong", "run_id": 789},
+        {**origin, "provider_capture_request_id": "invalid"}])
+    later = event(operation_type="repair", attribution={"mode": "unknown"},
+                  observed_at="2026-12-13T11:00:00Z")
+    result = measure([first, later])
+    assert result["autonomous_operations"] == 0
+    assert result["unknown_operations"] == 1
+    assert result["operations"][0]["provider_captures"] == [
+        {"request_id": request_id, "source_head_sha": "a" * 40, "run_id": 123,
+         "run_attempt": 1, "status": "accepted_only"}]
+    assert "secret-sentinel" not in str(result)
