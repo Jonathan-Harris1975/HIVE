@@ -14,6 +14,7 @@ from typing import Any, Iterable
 
 POLICY = "eligible-created-cohort-v1"
 SHA = re.compile(r"^[0-9a-f]{40}$")
+PROVIDER_CAPTURE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 REPOSITORIES = ("AIMS", "AIMS-UI", "HIVE", "HIVE-UI", "IRS", "RAMS", "MAST", "jonathan-harris-website")
 
 
@@ -123,6 +124,32 @@ def _terminal_success(event: dict[str, Any]) -> bool:
         and verified_at is not None and observed_at is not None
         and merged_at <= verified_at <= observed_at
     )
+
+
+def _provider_captures(history: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Preserve dispatch correlation only; never infer provider completion."""
+    captures: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+    for record in history:
+        origins = record.get("origins")
+        if not isinstance(origins, list):
+            continue
+        for origin in origins:
+            if not isinstance(origin, dict) or origin.get("verified") is not True:
+                continue
+            request_id = origin.get("provider_capture_request_id")
+            head = origin.get("source_head_sha")
+            run, attempt = origin.get("run_id"), origin.get("run_attempt")
+            if (not isinstance(request_id, str) or not PROVIDER_CAPTURE_ID.fullmatch(request_id)
+                    or not isinstance(head, str) or not SHA.fullmatch(head)
+                    or origin.get("operation_id") != record["operation_id"]
+                    or origin.get("repository_slug") != record["repository_slug"]
+                    or origin.get("pr_number") != record["pr_number"]
+                    or type(run) is not int or run < 1 or type(attempt) is not int or attempt < 1):
+                continue
+            captures[(request_id, head, run, attempt)] = {
+                "request_id": request_id, "source_head_sha": head,
+                "run_id": run, "run_attempt": attempt, "status": "accepted_only"}
+    return [captures[key] for key in sorted(captures)]
 
 
 def measure_operations(events: Iterable[dict[str, Any]], *, start: str, end: str,
@@ -236,6 +263,7 @@ def measure_operations(events: Iterable[dict[str, Any]], *, start: str, end: str
             "retained_release_event_id": retained_receipt["event_id"] if retained_receipt else None,
             "merge": current.get("merge"), "deployment": current.get("deployment"),
             "classification_history": [item["classification"] for item in history],
+            "provider_captures": _provider_captures(history),
             "interventions": intervention_history, "reason": current.get("reason")})
     denominator = counts["eligible_operations"]
     percent = counts["autonomous_operations"] / denominator * 100 if denominator else None
