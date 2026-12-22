@@ -5,7 +5,10 @@ import unittest
 import urllib.error
 from datetime import datetime, timezone
 
-from maintenance_operation_evidence import collect_maintenance_operations, collect_operation_attribution, operation_event, digest, collect_check_history
+from maintenance_operation_evidence import (
+    collect_maintenance_operations, collect_operation_attribution, operation_event,
+    digest, collect_check_history, capture_provider_request_id, provider_capture_marker,
+)
 
 
 class MaintenanceEvidenceTests(unittest.TestCase):
@@ -27,6 +30,26 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         record = {"repository": "HIVE", "repository_slug": slug, "head_sha": "c" * 40,
                   "deployed_sha": "c" * 40, "deployment_status": "pass", "deployment_verified": True, "completed_at": now}
         return now, pr, checks, record
+
+    def test_provider_capture_acknowledgement_is_bounded_and_not_terminal(self):
+        from io import BytesIO
+
+        request_id = "09bac91c-9b3e-4be2-809d-23ba63716e87"
+        payload = {"success": True, "data": {"requestId": request_id, "message": "secret-sentinel"}}
+        observed = capture_provider_request_id(BytesIO(json.dumps(payload).encode()))
+        self.assertEqual(observed, request_id)
+        marker = provider_capture_marker(observed)
+        self.assertIn(request_id, marker)
+        self.assertNotIn("secret-sentinel", marker)
+        for bad in (b"x" * 16385, b"not-json", b'{"success":true,"data":{"skipped":true}}',
+                    b'{"success":false,"data":{"requestId":"09bac91c-9b3e-4be2-809d-23ba63716e87"}}',
+                    b'{"success":true,"data":{"requestId":"not-a-uuid"}}'):
+            self.assertIsNone(capture_provider_request_id(BytesIO(bad)))
+        self.assertEqual(provider_capture_marker("invalid"), "")
+        class BrokenResponse:
+            def read(self, _limit):
+                raise OSError("secret-sentinel")
+        self.assertIsNone(capture_provider_request_id(BrokenResponse()))
 
     def test_bot_and_dispatch_do_not_invent_autonomy(self):
         now, pr, checks, record = self.fixture()
@@ -116,13 +139,15 @@ class MaintenanceEvidenceTests(unittest.TestCase):
             self.assertEqual(value["origins"], [])
         scheduled_origin = {**origin, "event": "schedule", "interactive_actor": None}
         scheduled_marker = base64.b64encode(json.dumps(scheduled_origin).encode()).decode()
-        scheduled_comment = {**comment, "body": f"<!-- maintenance-origin-v1:{scheduled_marker} -->"}
+        scheduled_comment = {**comment, "body": f"dispatch-state: accepted\n<!-- maintenance-origin-v1:{scheduled_marker} -->"
+            + provider_capture_marker("09bac91c-9b3e-4be2-809d-23ba63716e87")}
         scheduled_run = {**run, "event": "schedule"}
         value = operation_event(pr, checks, record, observed_at=now, source={})
         collect_operation_attribution(pr, lambda path: [scheduled_comment] if "/comments?" in path else scheduled_run, value)
         self.assertEqual(value["attribution"]["origin"], "unattended_automation")
         self.assertTrue(value["attribution"]["origin_verified"])
         self.assertEqual(value["attribution"]["mode"], "unknown")
+        self.assertEqual(value["origins"][0]["provider_capture_request_id"], "09bac91c-9b3e-4be2-809d-23ba63716e87")
 
 
     def test_attribution_http_failure_keeps_valid_unattributed_observation(self):
