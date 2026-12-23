@@ -16,7 +16,7 @@ const ACCOUNT = /^[a-f0-9]{32}$/;
 const SHA = /^[a-f0-9]{40}$/;
 const TOKEN = /^[A-Za-z0-9_-]{32,256}$/;
 const BASE = /^[A-Za-z0-9_-]+$/;
-const APPROVAL = "hive-paid-authority-permit/v1";
+const APPROVAL = "hive-paid-authority-permit/v2";
 const ATTESTATION = "hive-paid-online-attestation/v1";
 const MAX_PERMIT_MS = 3_600_000;
 const invalid = () => new Error("lease unavailable");
@@ -50,12 +50,13 @@ function verifyPermit({ payload, signature, ownerKey }) {
   const sig = decode(signature, 64);
   if (publicKey.asymmetricKeyType !== "ed25519" || sig.length !== 64 || !verify(null, raw, publicKey, sig)) throw invalid();
   const value = canonical(raw);
-  const { binding, grant, admission, approvedAtMs, expiresAtMs, providerKeyHash, guardrailId } = value ?? {};
-  if (!own(value, ["schema", "binding", "grant", "admission", "approvedAtMs", "expiresAtMs", "providerKeyHash", "guardrailId"])
+  const { binding, grant, admission, approvedAtMs, expiresAtMs, providerKeyHash, guardrailId, budgetGuardrailId } = value ?? {};
+  if (!own(value, ["schema", "binding", "grant", "admission", "approvedAtMs", "expiresAtMs", "providerKeyHash", "guardrailId", "budgetGuardrailId"])
     || value.schema !== APPROVAL || !own(binding, ["aimsRelease", "hiveRelease", "aimsDeployment", "hiveDeployment",
       "workspaceId", "r2AccessKeyId", "inferenceKeySha256"])
     || ![binding.aimsRelease, binding.hiveRelease].every((x) => typeof x === "string" && SHA.test(x))
-    || ![binding.aimsDeployment, binding.hiveDeployment, binding.workspaceId, grant?.epoch, guardrailId].every((x) => typeof x === "string" && UUID.test(x))
+    || ![binding.aimsDeployment, binding.hiveDeployment, binding.workspaceId, grant?.epoch, guardrailId, budgetGuardrailId].every((x) => typeof x === "string" && UUID.test(x))
+    || guardrailId === budgetGuardrailId || providerKeyHash !== binding.inferenceKeySha256
     || ![binding.inferenceKeySha256, providerKeyHash, admission?.reviewDigest].every((x) => typeof x === "string" && HEX.test(x))
     || ![binding.r2AccessKeyId, grant?.account].every((x) => typeof x === "string" && ACCOUNT.test(x))
     || !own(grant, ["account", "bucket", "epoch", "slotCount", "opensAtMs", "closesAtMs"])
@@ -96,43 +97,64 @@ async function readRemote(fetchOnce, url, secret, signal) {
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await boundedJson(response.body, 131072, signal)));
 }
 
-async function verifyLive(config, fetchOnce, signal) {
-  const { grant, binding, providerKeyHash, guardrailId } = config.permit;
+function exactAssignment(policy, id, type, keyHash) {
+  return policy?.id === id && policy.policy_type === type && policy.is_workspace_default === false
+    && JSON.stringify(policy.api_key_hashes) === JSON.stringify([keyHash])
+    && ["member_ids", "opted_out_api_key_hashes", "overridden_api_key_hashes", "opted_out_member_ids", "overridden_member_ids"]
+      .every((key) => Array.isArray(policy[key]) && policy[key].length === 0);
+}
+
+/** Independently check exact named policy assignments using only read-only GETs.
+ * Never call an assignment endpoint that can create a missing assignment.
+ * This diagnostic result does not issue a release/custody lease.
+ */
+export async function verifyOpenRouterPolicy({ workspaceId, providerKeyHash, guardrailId, budgetGuardrailId, openRouterRead },
+  fetchOnce = fetch, signal) {
+  if (![workspaceId, guardrailId, budgetGuardrailId].every((x) => typeof x === "string" && UUID.test(x))
+    || guardrailId === budgetGuardrailId || !HEX.test(providerKeyHash || "") || !TOKEN.test(openRouterRead || "") || signal?.aborted) return false;
   const router = "https://openrouter.ai/api/v1/";
-  const r2 = `https://api.cloudflare.com/client/v4/accounts/${grant.account}/r2/buckets/${BUCKET}`;
-  const callOR = (path) => readRemote(fetchOnce, router + path, config.openRouterRead, signal).then((x) => x.data);
-  const listOR = (path) => readRemote(fetchOnce, router + path, config.openRouterRead, signal).then((x) => {
-    if (!x || typeof x !== "object") throw invalid();
-    return x;
-  });
-  const callCF = (path) => readRemote(fetchOnce, r2 + path, config.cloudflareRead, signal).then((x) => {
-    if (x.success !== true) throw invalid();
-    return x.result;
-  });
-  const [workspace, keysPage, guard, assignmentsPage, bucket, lock, managed, custom] = await Promise.all([
-    callOR("workspaces/" + binding.workspaceId), listOR("keys?workspace_id=" + binding.workspaceId),
-    callOR("guardrails/" + guardrailId), listOR("guardrails/" + guardrailId + "/assignments/keys?limit=2"),
-    callCF(""), callCF("/lock"), callCF("/domains/managed"), callCF("/domains/custom"),
+  const scope = "?workspace_id=" + workspaceId;
+  const call = (path) => readRemote(fetchOnce, router + path, openRouterRead, signal);
+  const [workspacePage, keysPage, modelPage, budgetPage] = await Promise.all([
+    call("workspaces/" + workspaceId), call("keys" + scope),
+    call("guardrails/policies/model-availability/" + guardrailId + scope),
+    call("guardrails/policies/budget/" + budgetGuardrailId + scope),
   ]);
+  const workspace = workspacePage?.data, guard = modelPage?.data, budget = budgetPage?.data;
   const key = Array.isArray(keysPage?.data) && keysPage.total_count === 1 && keysPage.data.length === 1 ? keysPage.data[0] : null;
-  const rule = Array.isArray(lock?.rules) && lock.rules.length === 1 ? lock.rules[0] : null;
-  const prefix = `hive-paid-zdr/v1/${grant.epoch}/`;
-  return workspace?.id === binding.workspaceId && workspace.slug === WORKSPACE
+  const model = guard?.config, spending = budget?.config;
+  return !signal?.aborted && workspace?.id === workspaceId && workspace.slug === WORKSPACE
     && workspace.is_observability_io_logging_enabled === false && workspace.is_data_discount_logging_enabled === false
     && workspace.is_observability_broadcast_enabled === false
     && key?.hash === providerKeyHash && key.disabled === false && typeof key.limit === "number" && key.limit > 0 && key.limit <= 1
     && key.limit_reset === "monthly"
-    && guard?.id === guardrailId && guard.workspace_id === binding.workspaceId
-    // Require both groups for the OpenAI-branded open-weight model, rather than
-    // inferring a group from the slug or trusting the deprecated aggregate flag.
-    && guard.enforce_zdr_openai === true && guard.enforce_zdr_other === true
-    && guard.allow_safety_retention_other === false
-    && (guard.allow_safety_retention_openai === undefined || guard.allow_safety_retention_openai === false)
-    && JSON.stringify(guard.allowed_models) === '["openai/gpt-oss-120b"]'
-    && JSON.stringify(guard.allowed_providers) === '["amazon-bedrock"]'
-    && Array.isArray(assignmentsPage?.data) && assignmentsPage.total_count === 1 && assignmentsPage.data.length === 1
-    && assignmentsPage.data[0].key_hash === providerKeyHash && assignmentsPage.data[0].guardrail_id === guardrailId
-    && bucket?.name === BUCKET && bucket.storage_class === "Standard" && managed?.enabled === false
+    && exactAssignment(guard, guardrailId, "model_availability", providerKeyHash)
+    && exactAssignment(budget, budgetGuardrailId, "budget", providerKeyHash)
+    && ["anthropic", "google", "openai", "other", "xai"].every((group) => model?.["enforce_zdr_" + group] === true)
+    && ["google", "openai", "other"].every((group) => model?.["allow_safety_retention_" + group] === false)
+    && model.enable_free_model_training === false && model.enable_paid_model_training === false
+    && model.enable_free_model_publication === false && model.allow_provisional_providers === false
+    && JSON.stringify(model.allowed_models) === '["openai/gpt-oss-120b"]'
+    && JSON.stringify(model.allowed_providers) === '["amazon-bedrock"]'
+    && typeof spending?.limit_usd === "number" && spending.limit_usd > 0 && spending.limit_usd <= 1
+    && spending.reset_interval === "monthly" && spending.include_byok_in_budgets === false;
+}
+
+async function verifyLive(config, fetchOnce, signal) {
+  const { grant, binding, providerKeyHash, guardrailId, budgetGuardrailId } = config.permit;
+  const r2 = `https://api.cloudflare.com/client/v4/accounts/${grant.account}/r2/buckets/${BUCKET}`;
+  const callCF = (path) => readRemote(fetchOnce, r2 + path, config.cloudflareRead, signal).then((x) => {
+    if (x.success !== true) throw invalid();
+    return x.result;
+  });
+  const [provider, bucket, lock, managed, custom] = await Promise.all([
+    verifyOpenRouterPolicy({ workspaceId: binding.workspaceId, providerKeyHash, guardrailId, budgetGuardrailId,
+      openRouterRead: config.openRouterRead }, fetchOnce, signal),
+    callCF(""), callCF("/lock"), callCF("/domains/managed"), callCF("/domains/custom"),
+  ]);
+  const rule = Array.isArray(lock?.rules) && lock.rules.length === 1 ? lock.rules[0] : null;
+  const prefix = `hive-paid-zdr/v1/${grant.epoch}/`;
+  return provider && bucket?.name === BUCKET && bucket.storage_class === "Standard" && managed?.enabled === false
     && Array.isArray(custom?.domains) && custom.domains.length === 0
     && rule?.enabled === true && rule.prefix === prefix && rule.condition?.type === "Indefinite";
 }

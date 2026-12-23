@@ -60,7 +60,7 @@ AIMS runtime calls only its private lease path with a scoped relay secret and a
 fresh nonce. Neither startup nor a lease request invokes a model.
 
 Production requires a separate operator-signed compact JSON
-`hive-paid-authority-permit/v1` and detached Ed25519 signature. Its validity is
+`hive-paid-authority-permit/v2` and detached Ed25519 signature. Its validity is
 at most one hour and it is tied to the exact release pair, dedicated
 workspace/inference key identity, R2 account/writer, one UTC monthly grant and
 an audited operation allowance. Record the real evidence for the attested
@@ -70,9 +70,28 @@ An in-process counter is defence in depth, not evidence of an external cap
 across restarts or instances. Do not issue a permit when a control cannot be
 independently proved or reuse a permit after a change to the deployed scope.
 
-The issuer checks the current workspace logging controls, sole active key and
-monthly limit, exact ZDR allow-list and assignment, and the dedicated private
-R2 bucket and indefinite lock directly using read-only credentials. Absent,
+The issuer checks current workspace logging controls, the sole active key and
+monthly limit, both exact named model-availability and budget policies, and the
+dedicated private R2 bucket and indefinite lock directly using read-only credentials.
+The v2 permit binds both the model policy ID (`guardrailId`) and budget policy ID
+(`budgetGuardrailId`) and the provider key hash must match the inference-key SHA-256
+in its binding. Legacy v1 permits are refused. Use the exact scoped policy detail GETs
+documented by OpenRouter:
+`/api/v1/guardrails/policies/model-availability/{id}?workspace_id={workspaceId}`
+and `/api/v1/guardrails/policies/budget/{id}?workspace_id={workspaceId}`.
+Neither the potentially mutating assignment-lookup GET nor policy writes are used.
+The Personal Custom management credential must have Read Only for API keys, Guardrails,
+and Workspaces, and None for every other resource. Personal credentials are not workspace-scoped;
+only the exact approved workspace and named policies are requested by this authority.
+In particular, do not repurpose the shared account-wide read/write cost-monitor key.
+
+An explicit `node scripts/paid_policy_preflight.mjs` diagnostic in the secured HIVE
+runtime can independently check the provider policies without a permit, only with
+`HIVE_PAID_AUTHORITY_OPENROUTER_READ_KEY`, `HIVE_PAID_AUTHORITY_WORKSPACE_ID`,
+`HIVE_PAID_AUTHORITY_PROVIDER_KEY_HASH`, `HIVE_PAID_AUTHORITY_MODEL_POLICY_ID`,
+and `HIVE_PAID_AUTHORITY_BUDGET_POLICY_ID` from independently approved inventory.
+Its output is a fixed boolean and never an authorization or lease. The runtime
+must still verify the actual v2 signed permit, private mesh and custody at every lease. Absent,
 unrecognized, unreachable and changed states refuse the lease. The issuer
 signs a challenge-bound compact response using a key distinct from the
 operator approval key. Install only the signer public key on AIMS and keep
