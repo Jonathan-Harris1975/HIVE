@@ -137,3 +137,32 @@ counter: no prompts, answers, inference credentials or raw receipts.
    Exercise missing and exhausted claims, concurrency, runtime replacement,
    enrollment disabled and the rollback off switch without any model requests.
    Launch requires separate provider policy and private HIVE–AIMS acceptance.
+
+## Dedicated Cloudflare Workers Free alternative
+
+An explicitly selected, independent Workers Free account can serve the same
+operator-only reviewed-text contract directly from HIVE. With
+`HIVE_SECURE_CF_ENABLED=true`, neither the old free relay nor the paid relay
+is available. Normal HIVE chat and every production route remain unchanged.
+
+Before release, independently verify Workers Free is active, no payment method
+is on file, the account is distinct from every existing Cloudflare production
+account, and the key has only Workers AI Read and Edit on that one account.
+Store the token solely as a Koyeb secret; bind only the HIVE runtime. Configure
+`HIVE_SECURE_CF_ACCOUNT_ID`, `HIVE_SECURE_CF_API_TOKEN` and
+`HIVE_SECURE_CF_FREE_VERIFIED=true` only after these checks. The latter is a
+deployment assertion, not a live billing proof; do not upgrade the account or add
+a payment method. A scoped model-catalog read is required on readiness and
+before inference. There is no provider fallback, gateway, cache, persistent
+prompt or tool access. Cloudflare's Free account enforces the daily allowance;
+a local counter cannot replace this guarantee. The one reviewed excerpt is
+preserved exactly rather than compressed, since no safe older chat history is
+in this request. Unredacted files and credentials remain prohibited.
+
+Verify actual owner-authenticated HIVE-UI readiness and one harmless synthetic
+reviewed excerpt, unauthenticated and secret-like rejection, exact provider
+identity, and no billable usage before declaring it live. Roll back by setting
+`HIVE_SECURE_CF_ENABLED=false` while keeping both OpenRouter bridge flags off.
+References: https://developers.cloudflare.com/workers-ai/platform/pricing/,
+https://developers.cloudflare.com/workers-ai/platform/data-usage/,
+https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/.

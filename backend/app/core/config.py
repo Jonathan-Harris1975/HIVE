@@ -153,6 +153,13 @@ class Settings(BaseSettings):
     hive_chat_tavily_release_expires_at: str = Field(
         "", validation_alias="HIVE_CHAT_TAVILY_RELEASE_EXPIRES_AT"
     )
+    # Separate, opt-in owner-only Cloudflare Workers Free inference account.
+    secure_cf_enabled: bool = Field(False, validation_alias="HIVE_SECURE_CF_ENABLED")
+    secure_cf_free_verified: bool = Field(False, validation_alias="HIVE_SECURE_CF_FREE_VERIFIED")
+    secure_cf_account_id: str = Field("", validation_alias="HIVE_SECURE_CF_ACCOUNT_ID")
+    secure_cf_api_token: SecretStr = Field(
+        default_factory=lambda: SecretStr(""), validation_alias="HIVE_SECURE_CF_API_TOKEN"
+    )
     # Separately scoped, default-off operator bridge; not a provider/service route.
     redacted_analysis_enabled: bool = Field(
         False, validation_alias=AliasChoices("HIVE_REDACTED_ANALYSIS_ENABLED")

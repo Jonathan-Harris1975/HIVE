@@ -14,6 +14,7 @@ from starlette.requests import ClientDisconnect
 
 from app.core.config import Settings, get_settings
 from app.core.security import require_admin
+from app.services import secure_cloudflare
 from app.services.chat_input_boundary import require_credential_free
 
 router = APIRouter(
@@ -46,6 +47,8 @@ _ERROR_CODES = {
 
 def _config(settings: Settings, *, paid: bool = False) -> tuple[str, str]:
     """Enable only after deployment separately verifies encrypted private ingress."""
+    if paid and settings.secure_cf_enabled:
+        return "disabled", ""
     if settings.app_env.lower() != "production" or not (
         settings.redacted_analysis_paid_enabled if paid else settings.redacted_analysis_enabled
     ):
@@ -174,6 +177,11 @@ async def readiness(request: Request, settings: Settings = Depends(get_settings)
         await _body(request, 0)
     except (ValueError, TimeoutError, ClientDisconnect):
         return _error("invalid")
+    if settings.secure_cf_enabled:
+        reason = secure_cloudflare.configuration(settings)
+        if reason == "ready":
+            reason = "ready" if await secure_cloudflare.ready(settings) else "unverified"
+        return JSONResponse(_readiness(reason), headers=_HEADERS)
     reason, token = _config(settings)
     if token:
         reason = "unverified"
@@ -199,9 +207,16 @@ async def paid_analyse(request: Request, settings: Annotated[Settings, Depends(g
 
 
 async def _analyse(request: Request, settings: Settings, *, paid: bool) -> JSONResponse:
-    reason, token = _config(settings, paid=paid)
-    if not token:
-        return _error(reason)
+    cloudflare = settings.secure_cf_enabled and not paid
+    if cloudflare:
+        reason = secure_cloudflare.configuration(settings)
+        if reason != "ready":
+            return _error(reason)
+        token = ""
+    else:
+        reason, token = _config(settings, paid=paid)
+        if not token:
+            return _error(reason)
     if (
         request.scope["query_string"] or len(request.headers.getlist("content-type")) != 1
         or not _JSON_TYPE.fullmatch(request.headers.get("content-type", ""))
@@ -222,6 +237,13 @@ async def _analyse(request: Request, settings: Settings, *, paid: bool) -> JSONR
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     except (ValueError, RecursionError, TimeoutError, ClientDisconnect):
         return _error("invalid")
+    if cloudflare:
+        outcome, result = await secure_cloudflare.analyse(settings, str(payload["text"]))
+        if outcome != "ready":
+            return _error(outcome)
+        if _screen(result) is not None:
+            return _error("processor_unavailable")
+        return JSONResponse({"schema": _SCHEMA, "ok": True, "result": result}, headers=_HEADERS)
     try:
         status, reply = await _relay(token, body, paid=paid)
         if reply.get("schema") != _SCHEMA:
