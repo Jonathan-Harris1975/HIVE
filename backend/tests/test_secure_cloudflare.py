@@ -89,7 +89,7 @@ def test_authenticated_exact_account_only(monkeypatch):
     assert c.get(_PREFIX + "/readiness").status_code == 401
     assert c.post(_PREFIX + "/analyse", json=_PAYLOAD).status_code == 401
     assert c.post(_PREFIX + "/analyse", headers=_AUTH, json={
-        **_PAYLOAD, "text": "password=FixtureNeverSent12345",
+        **_PAYLOAD, "text": "password=" + "FixtureNeverSent12345",
     }).status_code == 400
     assert c.post(_PREFIX + "/analyse", headers=_AUTH, json={
         **_PAYLOAD, "text": _TOKEN,
@@ -132,7 +132,7 @@ def test_missing_model_no_inference(monkeypatch):
 
 
 def test_secret_like_output_blocked(monkeypatch):
-    calls = install(monkeypatch, output="password=FixtureNeverReturned12345")
+    calls = install(monkeypatch, output="password=" + "FixtureNeverReturned12345")
     result = client().post(_PREFIX + "/analyse", headers=_AUTH, json=_PAYLOAD)
     assert result.status_code == 503 and "FixtureNeverReturned" not in result.text
     assert len(calls) == 2

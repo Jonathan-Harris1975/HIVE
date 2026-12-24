@@ -36,3 +36,7 @@ d2f9a52992a4df3336da27a3cea549bc68810540:README.md:curl-auth-header:267
 # Historical public repository-owner username in an authenticated_actor test fixture.
 # Exact source verified on 2026-12-13; current fixture derives the same public identity.
 1403249930665a51a5bee515ce5086c0e45de8b2:backend/tests/test_maintenance_ledger.py:generic-api-key:127
+# Exact findings verified 2026-12-24: generated test-only password markers for
+# secure input/output refusal, not credentials. The real token is not in Git.
+f0f5b67040a5808b5015da5582d7debe7746c5bd:backend/tests/test_secure_cloudflare.py:generic-api-key:92
+f0f5b67040a5808b5015da5582d7debe7746c5bd:backend/tests/test_secure_cloudflare.py:generic-api-key:135
