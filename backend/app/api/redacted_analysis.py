@@ -178,10 +178,10 @@ async def readiness(request: Request, settings: Settings = Depends(get_settings)
     except (ValueError, TimeoutError, ClientDisconnect):
         return _error("invalid")
     if settings.secure_cf_enabled:
-        reason = secure_cloudflare.configuration(settings)
-        if reason == "ready":
-            reason = "ready" if await secure_cloudflare.ready(settings) else "unverified"
-        return JSONResponse(_readiness(reason), headers=_HEADERS)
+        cf_reason = secure_cloudflare.configuration(settings)
+        if cf_reason == "ready":
+            cf_reason = "ready" if await secure_cloudflare.ready(settings) else "unverified"
+        return JSONResponse(_readiness(cf_reason), headers=_HEADERS)
     reason, token = _config(settings)
     if token:
         reason = "unverified"
@@ -209,9 +209,9 @@ async def paid_analyse(request: Request, settings: Annotated[Settings, Depends(g
 async def _analyse(request: Request, settings: Settings, *, paid: bool) -> JSONResponse:
     cloudflare = settings.secure_cf_enabled and not paid
     if cloudflare:
-        reason = secure_cloudflare.configuration(settings)
-        if reason != "ready":
-            return _error(reason)
+        cf_reason = secure_cloudflare.configuration(settings)
+        if cf_reason != "ready":
+            return _error(cf_reason)
         token = ""
     else:
         reason, token = _config(settings, paid=paid)
