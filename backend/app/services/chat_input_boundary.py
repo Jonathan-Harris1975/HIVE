@@ -10,6 +10,7 @@ from fastapi import HTTPException
 _CREDENTIAL_PATTERNS = (
     re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"),
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{26,}|sk-[A-Za-z0-9_-]{24,})\b"),
+    re.compile(r"\bcfut_[A-Za-z0-9_-]{40,}\b"),
     re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{18,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{12,}\b"),
