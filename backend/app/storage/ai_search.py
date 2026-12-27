@@ -166,6 +166,40 @@ class AiSearchClient:
             "missing": self.missing_configuration,
         }
 
+    def _primary_source_policy(self, instance: dict[str, Any] | None) -> dict[str, Any]:
+        """Verify the provider's effective scope without requiring write access."""
+        desired_prefix = str(self.settings.ai_search_r2_prefix or "").strip()
+        if not self.settings.ai_search_manage_source_filter:
+            return {"status": "not_managed"}
+        expected_bucket = _normalise_policy_name(self.settings.r2_bucket_repositories)
+        if not instance or not desired_prefix or not expected_bucket:
+            return {"status": "unverified", "expected_prefix": desired_prefix}
+        params = instance.get("source_params")
+        if not isinstance(params, dict):
+            return {"status": "unverified", "expected_prefix": desired_prefix}
+        # The manifests policy limits indexing to actual root-level JSON manifests.
+        # Original evidence and snapshots remain in R2 and are accessed by their
+        # existing exact-key paths, not by incidental semantic indexing.
+        expected_include = ["manifests/*.json"] if desired_prefix == "manifests/" else None
+        prefix = params.get("prefix")
+        includes = params.get("include_items")
+        excludes = params.get("exclude_items")
+        matched = (
+            _normalise_policy_name(instance.get("type")) == "r2"
+            and expected_bucket in _source_tokens(instance.get("source") or instance.get("data_source"))
+            and prefix == desired_prefix
+            and (expected_include is None or includes == expected_include)
+            and (expected_include is None or not excludes)
+        )
+        return {
+            "status": "matched" if matched else "drift",
+            "expected_prefix": desired_prefix,
+            "effective_prefix": prefix,
+            "expected_include_items": expected_include,
+            "effective_include_items": includes,
+            "effective_exclude_items": excludes,
+        }
+
     async def ensure_primary_source_filter(self) -> dict[str, Any]:
         """Ensure the primary R2-backed AI Search instance indexes manifests only.
 
@@ -226,7 +260,7 @@ class AiSearchClient:
             }
 
         instance_type = _normalise_policy_name(instance.get("type"))
-        if instance_type and instance_type != "r2":
+        if instance_type != "r2":
             return {
                 "ok": False,
                 "enabled": True,
@@ -239,7 +273,7 @@ class AiSearchClient:
 
         expected_source = _normalise_policy_name(self.settings.r2_bucket_repositories)
         source_tokens = _source_tokens(instance.get("source") or instance.get("data_source"))
-        if source_tokens and expected_source and expected_source not in source_tokens:
+        if not expected_source or expected_source not in source_tokens:
             return {
                 "ok": False,
                 "enabled": True,
@@ -253,7 +287,20 @@ class AiSearchClient:
         source_params_raw = instance.get("source_params")
         source_params = dict(source_params_raw) if isinstance(source_params_raw, dict) else {}
         current_prefix = str(source_params.get("prefix") or "").strip().lstrip("/")
-        if current_prefix == desired_prefix:
+        expected_include = ["manifests/*.json"] if desired_prefix == "manifests/" else None
+        if expected_include is not None and (
+            source_params.get("exclude_items")
+            or source_params.get("include_items") not in (None, [], expected_include)
+        ):
+            return {
+                "ok": False,
+                "enabled": True,
+                "managed": True,
+                "changed": False,
+                "reason": "Conflicting explicit path filters require operator review.",
+                "error_code": "ai_search_source_filter_conflict",
+            }
+        if self._primary_source_policy(instance)["status"] == "matched":
             return {
                 "ok": True,
                 "enabled": True,
@@ -264,11 +311,28 @@ class AiSearchClient:
             }
 
         source_params["prefix"] = desired_prefix
+        if expected_include is not None:
+            source_params["include_items"] = expected_include
         updated = await self._request(
             "PUT",
             self.base_url,
             json_payload={"source_params": source_params},
         )
+        if updated.get("ok"):
+            readback = await self._request("GET", self.base_url)
+            raw_readback = readback.get("raw")
+            effective = raw_readback.get("result") if isinstance(raw_readback, dict) else None
+            if not readback.get("ok") or self._primary_source_policy(
+                effective if isinstance(effective, dict) else None
+            )["status"] != "matched":
+                return {
+                    "ok": False,
+                    "enabled": True,
+                    "managed": True,
+                    "changed": None,
+                    "reason": "AI Search accepted the update but effective scope was not verified.",
+                    "error_code": "ai_search_source_filter_unverified",
+                }
         return {
             **updated,
             "managed": True,
@@ -424,17 +488,27 @@ class AiSearchClient:
             paused = [item for item in normalised if item["paused"]]
             primary = str(self.settings.ai_search_instance or "")
             primary_present = any(item["id"] == primary or item["name"] == primary for item in normalised)
+            primary_raw = next(
+                (item for item in raw_instances if _instance_id(item) == primary and not self._instance_excluded(item)),
+                None,
+            )
+            source_policy = self._primary_source_policy(primary_raw)
+            scope_unhealthy = source_policy["status"] in {"drift", "unverified"}
             # Availability is deliberately independent from indexing completeness.
             # A failed/unindexed file is an indexing-health signal, not a reason to
             # take semantic search offline while at least one instance can serve.
             ok = bool(active)
-            indexing_healthy = not indexing_error_count and not degraded_stats_count and not stats_failures
+            indexing_healthy = (
+                not indexing_error_count and not degraded_stats_count and not stats_failures and not scope_unhealthy
+            )
             degraded = ok and (bool(paused) or not indexing_healthy or (bool(primary) and not primary_present))
             reason = None
             if not normalised:
                 reason = "Cloudflare returned no allowed AI Search instances."
             elif not active:
                 reason = "All AI Search instances are paused or disabled."
+            elif scope_unhealthy:
+                reason = "AI Search remains available; managed repository indexing scope is not verified."
             elif indexing_error_count:
                 reason = f"AI Search remains available; {indexing_error_count} indexing error(s) need attention."
             elif degraded_stats_count:
@@ -462,6 +536,7 @@ class AiSearchClient:
                 "degraded_stats_count": degraded_stats_count,
                 "stats_failure_count": stats_failures,
                 "primary_present": primary_present,
+                "primary_source_policy": source_policy,
                 "instances": normalised,
                 "status_code": listing.get("status_code"),
                 "reason": reason,
