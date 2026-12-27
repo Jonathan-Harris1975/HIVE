@@ -609,6 +609,7 @@ async def get_repository_refresh_configuration(
 @router.post("/repositories/refresh-all", status_code=status.HTTP_202_ACCEPTED)
 async def post_repository_refresh_all(
     missing_only: bool = Query(False),
+    recover_overdue: bool = Query(False),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Start a full monthly refresh, or bootstrap only missing governed snapshots."""
@@ -619,7 +620,7 @@ async def post_repository_refresh_all(
         )
 
     try:
-        return start_refresh_job(settings, ingest, missing_only=missing_only)
+        return start_refresh_job(settings, ingest, missing_only=missing_only, recover_overdue=recover_overdue)
     except ValueError as error:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)) from error
     except RuntimeError as error:
