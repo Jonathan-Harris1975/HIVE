@@ -92,7 +92,9 @@ The read-only diagnostics response reports `primary_source_policy` as
 `matched`, `drift`, `unverified` or `not_managed`. A scope mismatch degrades
 indexing health without shutting down otherwise available search. The explicit
 source-filter maintenance helper verifies the provider's readback before
-reporting success and refuses conflicting operator filters. Do not grant extra
-runtime privileges merely to repair diagnostics. On a scope change, check the
+reporting success and refuses conflicting operator filters. Repository search
+also restricts the provider query to the manifest folder and rejects stale
+out-of-scope results while the provider removes old vectors. Direct R2
+evidence lookup stays unchanged. Do not grant extra runtime privileges merely to repair diagnostics. On a scope change, check the
 next ordinary sync for all eight manifests and verify original source evidence
 remains accessible. Index item counts are not a billed-token savings estimate.
