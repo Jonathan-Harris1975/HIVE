@@ -71,3 +71,28 @@ If a repository shows `stale`, `not_ready`, or `repair_required=true`, first com
 The HIVE-UI repository workspace may present repository metadata, diagnostics, dependency information, diff controls, improvement execution settings, QA evidence, Council evidence, learning data, and history through collapsed disclosure sections. This is a presentation-only hierarchy: collapsing a section must not suppress, defer, or alter repository registration, Memory, Intelligence, QA, Council, refresh, diff, reindex, setup, or improvement API behaviour.
 
 Primary repository health and readiness state should remain visible without expansion. Detailed diagnostics and destructive or infrequent actions may be placed behind explicit "More information & actions" or equivalent disclosure controls. The existing `/v1/repositories` API contracts remain authoritative; no backend API change is required for this UI organisation.
+
+### AI Search cost and source-scope policy
+
+The production repository AI Search instance is a manifest index, not an archive
+of CI output. Its R2 source is `hive-repositories`, prefix `manifests/`, with
+the include rule `manifests/*.json` and no additional exclusions. Retain the
+original CI reports, council evidence and repository snapshots in R2; use the
+existing exact-key evidence and Repository Memory paths for detailed history.
+Excluding an object from the AI Search index does not delete the source object.
+
+Keep the ordinary 24-hour indexing interval; do not manually trigger broad
+re-indexing for diagnostics. Included Cloudflare embedding/reranking should stay
+native. HIVE's AI Search calls retrieve evidence, not generate an LLM answer.
+Avoid paid rewrites, file summaries and unneeded generation requests. An external
+free generation model is a separate public-content-only decision; private
+repository or audit context must not be routed to an external free model.
+
+The read-only diagnostics response reports `primary_source_policy` as
+`matched`, `drift`, `unverified` or `not_managed`. A scope mismatch degrades
+indexing health without shutting down otherwise available search. The explicit
+source-filter maintenance helper verifies the provider's readback before
+reporting success and refuses conflicting operator filters. Do not grant extra
+runtime privileges merely to repair diagnostics. On a scope change, check the
+next ordinary sync for all eight manifests and verify original source evidence
+remains accessible. Index item counts are not a billed-token savings estimate.

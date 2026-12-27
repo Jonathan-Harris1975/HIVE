@@ -37,7 +37,11 @@ async def test_primary_source_filter_updates_r2_prefix_and_preserves_source_para
                     "id": "hive-repositories",
                     "type": "r2",
                     "source": "hive-repositories",
-                    "source_params": {"r2_jurisdiction": "eu"},
+                    "source_params": (
+                        {"r2_jurisdiction": "eu", "prefix": "manifests/", "include_items": ["manifests/*.json"]}
+                        if any(method == "PUT" for method, _, _ in calls)
+                        else {"r2_jurisdiction": "eu"}
+                    ),
                 },
             })
         if request.method == "PUT" and path.endswith('/ai-search/instances/hive-repositories'):
@@ -45,6 +49,7 @@ async def test_primary_source_filter_updates_r2_prefix_and_preserves_source_para
                 "source_params": {
                     "r2_jurisdiction": "eu",
                     "prefix": "manifests/",
+                    "include_items": ["manifests/*.json"],
                 }
             }
             return httpx.Response(200, json={"success": True, "result": {"id": "hive-repositories"}})
@@ -63,7 +68,7 @@ async def test_primary_source_filter_updates_r2_prefix_and_preserves_source_para
     assert result["managed"] is True
     assert result["changed"] is True
     assert result["prefix"] == "manifests/"
-    assert [method for method, _, _ in calls] == ["GET", "PUT"]
+    assert [method for method, _, _ in calls] == ["GET", "PUT", "GET"]
 
 
 @pytest.mark.asyncio
@@ -76,7 +81,7 @@ async def test_primary_source_filter_is_noop_when_prefix_is_already_correct(monk
                 "id": "hive-repositories",
                 "type": "r2",
                 "source": "hive-repositories",
-                "source_params": {"prefix": "manifests/"},
+                "source_params": {"prefix": "manifests/", "include_items": ["manifests/*.json"]},
             },
         })
 
@@ -250,3 +255,74 @@ async def test_list_instances_paginates_until_total_count(monkeypatch):
     assert result["ok"] is True
     assert result["count"] == 101
     assert result["instances"][-1]["id"] == "index-100"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params,expected",
+    [
+        ({"prefix": "manifests/", "include_items": ["manifests/*.json"]}, "matched"),
+        ({"prefix": "manifests/"}, "drift"),
+        ({"prefix": "", "include_items": ["**"]}, "drift"),
+        ({"prefix": "manifests/", "include_items": ["manifests/*.json"], "exclude_items": ["manifests/HIVE.json"]}, "drift"),
+        (None, "unverified"),
+    ],
+)
+async def test_diagnostics_verifies_effective_scope_without_writes(monkeypatch, params, expected):
+    client = AiSearchClient(_settings())
+
+    async def request(method, url, **kwargs):
+        assert method == "GET"
+        if url.endswith("/instances?page=1&per_page=100"):
+            return {"ok": True, "raw": {"result": [
+                {"id": "hive-repositories", "type": "r2", "source": "hive-repositories", "source_params": params}
+            ]}}
+        if url.endswith("/stats"):
+            return {"ok": True, "raw": {"result": {"completed": 8, "error": 0}}}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(client, "_request", request)
+    result = await client.diagnostics()
+    assert result["ok"] is True
+    assert result["primary_source_policy"]["status"] == expected
+    assert result["indexing_healthy"] is (expected == "matched")
+    assert result["status"] == ("ok" if expected == "matched" else "degraded")
+
+
+@pytest.mark.asyncio
+async def test_filter_update_requires_effective_readback(monkeypatch):
+    client = AiSearchClient(_settings())
+    calls = []
+
+    async def request(method, url, **kwargs):
+        calls.append(method)
+        if method == "PUT":
+            return {"ok": True}
+        return {"ok": True, "raw": {"result": {
+            "id": "hive-repositories", "type": "r2",
+            "source": "hive-repositories", "source_params": {}
+        }}}
+
+    monkeypatch.setattr(client, "_request", request)
+    result = await client.ensure_primary_source_filter()
+    assert result["ok"] is False
+    assert result["changed"] is None
+    assert result["error_code"] == "ai_search_source_filter_unverified"
+    assert calls == ["GET", "PUT", "GET"]
+
+
+@pytest.mark.asyncio
+async def test_filter_conflict_does_not_overwrite_operator_exclusions(monkeypatch):
+    client = AiSearchClient(_settings())
+
+    async def request(method, url, **kwargs):
+        assert method == "GET"
+        return {"ok": True, "raw": {"result": {
+            "id": "hive-repositories", "type": "r2", "source": "hive-repositories",
+            "source_params": {"exclude_items": ["manifests/HIVE.json"]}
+        }}}
+
+    monkeypatch.setattr(client, "_request", request)
+    result = await client.ensure_primary_source_filter()
+    assert result["ok"] is False
+    assert result["error_code"] == "ai_search_source_filter_conflict"
