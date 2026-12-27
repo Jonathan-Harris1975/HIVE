@@ -582,16 +582,49 @@ class AiSearchClient:
         # Current Cloudflare AI Search places retrieval controls under
         # ai_search_options.retrieval. Keep the simple text `query` form so the
         # call stays compact while matching the current REST schema.
-        payload = {
-            "query": query,
-            "ai_search_options": {
-                "retrieval": {
-                    "max_num_results": max(1, min(50, int(top_k or self.settings.ai_search_top_k))),
-                }
-            },
+        managed_manifests = (
+            self.settings.ai_search_manage_source_filter
+            and target == self.settings.ai_search_instance
+            and self.settings.ai_search_r2_prefix == "manifests/"
+        )
+        retrieval: dict[str, Any] = {
+            "max_num_results": max(1, min(50, int(top_k or self.settings.ai_search_top_k))),
         }
+        options: dict[str, Any] = {"retrieval": retrieval}
+        if managed_manifests:
+            # A source-plan resync can mark objects skipped before old
+            # vectors are removed. Restrict the provider query as well and
+            # avoid reusing cached responses from the previous whole-bucket scope.
+            retrieval["filters"] = {"folder": "manifests/"}
+            options["cache"] = {"enabled": False}
+            options["query_rewrite"] = {"enabled": False}
+        payload = {"query": query, "ai_search_options": options}
         result = await self._request("POST", f"{self.instance_url(target)}/search", json_payload=payload)
         matches = self._extract_matches(result.get("raw"))
+        if managed_manifests:
+            def in_scope(match: Any) -> bool:
+                if not isinstance(match, dict):
+                    return False
+                item = match.get("item")
+                key = item.get("key") if isinstance(item, dict) else None
+                key = key or match.get("filename") or match.get("source")
+                if not isinstance(key, str) or not key.startswith("manifests/"):
+                    return False
+                name = key.removeprefix("manifests/")
+                return bool(name) and "/" not in name and name.endswith(".json")
+
+            eligible = [match for match in matches if in_scope(match)]
+            rejected = len(matches) - len(eligible)
+            if rejected:
+                # Even a stale/malformed provider response cannot leak through
+                # the raw payload or be counted as a valid empty search.
+                result.pop("raw", None)
+                result["scope_rejected_count"] = rejected
+                if not eligible:
+                    result["ok"] = False
+                    result["error_code"] = "ai_search_source_scope_mismatch"
+                    result["reason"] = "Repository search returned no verifiable in-scope manifests."
+            matches = eligible
         result["instance"] = target
         result["matches"] = matches
         result["count"] = len(matches)

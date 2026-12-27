@@ -188,8 +188,11 @@ async def test_search_all_fans_out_and_tags_source_instance(monkeypatch):
             body = __import__('json').loads(request.content)
             assert body["query"] == "headroom"
             assert body["ai_search_options"]["retrieval"]["max_num_results"] == 2
+            assert body["ai_search_options"]["retrieval"]["filters"] == {"folder": "manifests/"}
             assert "max_num_results" not in body
-            return httpx.Response(200, json={"success": True, "result": {"data": [{"id": "a", "score": 0.8}]}})
+            return httpx.Response(200, json={"success": True, "result": {"data": [
+                {"id": "a", "score": 0.8, "item": {"key": "manifests/HIVE.json"}}
+            ]}})
         if path.endswith('/hive-audits/search'):
             return httpx.Response(200, json={"success": True, "result": {"data": [{"id": "b", "score": 0.9}]}})
         raise AssertionError(path)
@@ -326,3 +329,32 @@ async def test_filter_conflict_does_not_overwrite_operator_exclusions(monkeypatc
     result = await client.ensure_primary_source_filter()
     assert result["ok"] is False
     assert result["error_code"] == "ai_search_source_filter_conflict"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_manifest", [True, False])
+async def test_managed_repository_search_rejects_stale_vectors(monkeypatch, with_manifest):
+    client = AiSearchClient(_settings())
+
+    async def request(method, url, **kwargs):
+        assert method == "POST"
+        opts = kwargs["json_payload"]["ai_search_options"]
+        assert opts["retrieval"]["filters"] == {"folder": "manifests/"}
+        assert opts["cache"] == {"enabled": False}
+        assert opts["query_rewrite"] == {"enabled": False}
+        rows = [
+            {"item": {"key": "ci-reports/HIVE/old.json"}, "text": "excluded"},
+            {"item": {"key": "manifests/nested/old.json"}, "text": "excluded"},
+            {"id": "unverified", "text": "excluded"},
+        ]
+        if with_manifest:
+            rows.append({"item": {"key": "manifests/HIVE.json"}, "text": "allowed"})
+        return {"ok": True, "raw": {"result": {"data": rows}}}
+
+    monkeypatch.setattr(client, "_request", request)
+    result = await client.search("HIVE")
+    assert result["ok"] is with_manifest
+    assert result["scope_rejected_count"] == 3
+    assert "raw" not in result
+    assert result["count"] == int(with_manifest)
+    assert all(row["item"]["key"] == "manifests/HIVE.json" for row in result["matches"])
