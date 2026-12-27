@@ -223,3 +223,55 @@ def test_refresh_job_persistence_failure_is_observable(monkeypatch, caplog) -> N
         and "observability-job" in record.message
         for record in caplog.records
     )
+
+
+def test_latest_monthly_due_uses_london_dst_and_previous_month():
+    from datetime import datetime, UTC
+    due = repository_refresh._latest_monthly_due
+    assert due(datetime(2026, 12, 12, 18, 59, tzinfo=UTC)).isoformat() == "2026-11-14T19:00:00+00:00"
+    assert due(datetime(2026, 12, 12, 19, tzinfo=UTC)).isoformat() == "2026-12-12T19:00:00+00:00"
+    assert due(datetime(2026, 7, 12, 12, tzinfo=UTC)).isoformat() == "2026-07-11T18:00:00+00:00"
+
+
+def test_overdue_recovery_selects_only_uncovered_repositories(monkeypatch):
+    import json
+    from datetime import datetime, UTC
+
+    class Store:
+        def query(self, sql, params):
+            assert params[-1] == "2026-12-12T19:00:00+00:00"
+            receipt = {"created_at": "2026-12-13T00:00:00+00:00", "status": "completed-with-failures",
+                       "results": [{"repository_id": "AIMS", "ok": True}, {"repository_id": "HIVE", "ok": False}]}
+            return {"ok": True, "result": [{"results": [{"metadata_json": json.dumps(receipt)}]}]}
+
+    monkeypatch.setattr(repository_refresh, "D1MetadataStore", lambda _: Store())
+    sources = {"AIMS": "owner/AIMS", "HIVE": "owner/HIVE", "RAMS": "owner/RAMS"}
+    selected, period = repository_refresh._overdue_sources(_settings(), sources, datetime(2026, 12, 27, tzinfo=UTC))
+    assert selected == {"HIVE": "owner/HIVE", "RAMS": "owner/RAMS"}
+    assert period == "2026-12"
+
+
+@pytest.mark.parametrize("receipt", [None, {"created_at": "2026-12-13T00:00:00+00:00", "status": "running", "results": []}])
+def test_overdue_recovery_fails_closed_on_missing_or_inflight_evidence(monkeypatch, receipt):
+    import json
+    from datetime import datetime, UTC
+
+    class Store:
+        def query(self, sql, params):
+            return {"ok": False} if receipt is None else {"ok": True, "result": [{"results": [{"metadata_json": json.dumps(receipt)}]}]}
+
+    monkeypatch.setattr(repository_refresh, "D1MetadataStore", lambda _: Store())
+    with pytest.raises(RuntimeError):
+        repository_refresh._overdue_sources(_settings(), {"HIVE": "owner/HIVE"}, datetime(2026, 12, 27, tzinfo=UTC))
+
+
+@pytest.mark.parametrize("changes", [0, None])
+def test_overdue_claim_does_not_replay_duplicate_or_uncertain_write(monkeypatch, changes):
+    class Store:
+        def insert_metadata_if_absent(self, **kwargs):
+            assert kwargs["item_id"] == "repository-refresh:overdue-2026-12"
+            return {"ok": True, "result": [{"meta": {"changes": changes}}]}
+
+    monkeypatch.setattr(repository_refresh, "D1MetadataStore", lambda _: Store())
+    with pytest.raises(RuntimeError, match="not newly acquired"):
+        repository_refresh._claim_overdue_job(_settings(), "overdue-2026-12", {"status": "accepted"})
