@@ -6,7 +6,8 @@ import logging
 import re
 import threading
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 from typing import Any, Awaitable, Callable, cast
 
 import httpx
@@ -90,6 +91,7 @@ def refresh_configuration(settings: Settings) -> dict[str, object]:
         "github_token_configured": token_configured,
         "trigger": "MAST hive-repositories-monthly-refresh: second Saturday at 19:00 Europe/London",
         "bootstrap_trigger": "MAST hive-repository-snapshot-bootstrap: daily at 08:05 Europe/London (missing snapshots only)",
+        "overdue_recovery": "Optional daily bootstrap catch-up after 24 hours: one durable claim per missed monthly period",
         "source_error": source_error,
     }
 
@@ -374,7 +376,79 @@ async def _run_refresh_job(
             _TASKS.pop(job_id, None)
 
 
-def start_refresh_job(settings: Settings, ingest: IngestCallback, *, missing_only: bool = False) -> dict[str, Any]:
+def _latest_monthly_due(now: datetime) -> datetime:
+    """Last scheduled second Saturday 19:00 in the scheduler's local zone."""
+    local = now.astimezone(ZoneInfo("Europe/London"))
+    first = local.replace(day=1, hour=19, minute=0, second=0, microsecond=0)
+    due = first + timedelta(days=(5 - first.weekday()) % 7 + 7)
+    if local < due:
+        first = (first - timedelta(days=1)).replace(day=1)
+        due = first + timedelta(days=(5 - first.weekday()) % 7 + 7)
+    return due.astimezone(UTC)
+
+
+def _overdue_sources(settings: Settings, sources: dict[str, str], now: datetime) -> tuple[dict[str, str], str]:
+    """Read complete bounded durable receipts; never infer failure from missing data."""
+    due = _latest_monthly_due(now)
+    period = due.astimezone(ZoneInfo("Europe/London")).strftime("%Y-%m")
+    if now < due + timedelta(hours=24):
+        return {}, period
+    store = D1MetadataStore(settings)
+    result = store.query(
+        """SELECT metadata_json FROM hive_ecosystem_metadata
+           WHERE lane = ? AND source_type = ?
+           AND (created_at >= ? OR json_extract(metadata_json, '$.status') IN ('accepted', 'running'))
+           LIMIT 501""",
+        [_REFRESH_LANE, _REFRESH_SOURCE_TYPE, due.isoformat()],
+    )
+    raw = result.get("result")
+    items = raw[0].get("results") if isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], dict) else None
+    if result.get("ok") is not True or not isinstance(items, list) or len(items) > 500:
+        raise RuntimeError("Monthly recovery requires a complete durable refresh receipt inventory")
+    covered: set[str] = set()
+    for row in items:
+        try:
+            metadata = json.loads(row["metadata_json"])
+            if not isinstance(metadata, dict):
+                raise ValueError("invalid receipt")
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError("Monthly recovery encountered a malformed durable refresh receipt") from error
+        try:
+            created = datetime.fromisoformat(metadata["created_at"])
+            if created.tzinfo is None:
+                raise ValueError("missing timezone")
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError("Monthly recovery encountered an invalid receipt timestamp") from error
+        if metadata.get("status") in {"accepted", "running"}:
+            raise RuntimeError("A durable governed repository refresh is already running or requires reconciliation")
+        if created < due:
+            continue
+        results = metadata.get("results")
+        if metadata.get("status") not in {"completed", "completed-with-failures"} or not isinstance(results, list):
+            raise RuntimeError("Monthly recovery encountered an uncertain refresh outcome")
+        for entry in results:
+            if not isinstance(entry, dict):
+                raise RuntimeError("Monthly recovery encountered a malformed repository result")
+            if entry.get("ok") is True and entry.get("repository_id") in sources:
+                covered.add(entry["repository_id"])
+    return {repo: slug for repo, slug in sources.items() if repo not in covered}, period
+
+
+def _claim_overdue_job(settings: Settings, job_id: str, payload: dict[str, Any]) -> None:
+    """Claim an admission identity before execution; unknown means no replay."""
+    store = D1MetadataStore(settings)
+    result = store.insert_metadata_if_absent(
+        item_id=f"repository-refresh:{job_id}", lane=_REFRESH_LANE,
+        source_type=_REFRESH_SOURCE_TYPE, source_id=job_id,
+        title="Governed repository refresh admission", url=None, metadata=payload,
+    )
+    raw = result.get("result")
+    meta = raw[0].get("meta") if isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], dict) else None
+    if result.get("ok") is not True or not isinstance(meta, dict) or meta.get("changes") != 1:
+        raise RuntimeError("Monthly recovery claim was not newly acquired; reconcile existing receipt before retry")
+
+
+def start_refresh_job(settings: Settings, ingest: IngestCallback, *, missing_only: bool = False, recover_overdue: bool = False) -> dict[str, Any]:
     configuration = refresh_configuration(settings)
     if not settings.repository_github_refresh_enabled:
         raise RuntimeError("Monthly repository refresh is disabled")
@@ -395,21 +469,25 @@ def start_refresh_job(settings: Settings, ingest: IngestCallback, *, missing_onl
     # An independent daily bootstrap fills only missing durable registrations.
     # Registered repositories are never reprocessed merely because a probe ran;
     # the existing monthly refresh remains responsible for full Intelligence QA.
+    if recover_overdue and not missing_only:
+        raise ValueError("Overdue recovery requires bootstrap mode")
+    period = None
     if missing_only:
-        sources = {repo_id: slug for repo_id, slug in sources.items() if get_repository(repo_id) is None}
+        missing = {repo_id: slug for repo_id, slug in sources.items() if get_repository(repo_id) is None}
+        if recover_overdue and not missing:
+            sources, period = _overdue_sources(settings, sources, datetime.now(UTC))
+        else:
+            sources = missing
 
-    job_id = uuid.uuid4().hex
-    payload = _set_job(
-        settings,
-        job_id,
-        created_at=_now_iso(),
-        status="accepted",
-        repository_count=len(sources),
-        completed_count=0,
-        failed_count=0,
-        results=[],
-        ok=None,
+    job_id = f"overdue-{period}" if period and sources else uuid.uuid4().hex
+    changes = dict(
+        created_at=_now_iso(), status="accepted", repository_count=len(sources),
+        completed_count=0, failed_count=0, results=[], ok=None,
+        recovery_period=period if sources else None,
     )
+    if sources and (period or D1MetadataStore(settings).enabled):
+        _claim_overdue_job(settings, job_id, {"job_id": job_id, **changes})
+    payload = _set_job(settings, job_id, **changes)
     if not sources:
         return _set_job(
             settings, job_id, status="completed", finished_at=_now_iso(),
