@@ -1,3 +1,4 @@
+import re
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, unquote
@@ -117,6 +118,7 @@ class Settings(BaseSettings):
         "https://zeroth-kara-jonathanharris-3296ed37.koyeb.app/readyz",
         validation_alias=AliasChoices("AIMS_OPERATIONAL_HEALTH_URL"),
     )
+    rams_private_mesh: bool = Field(False, validation_alias=AliasChoices("RAMS_PRIVATE_MESH"))
     rams_health_url: str = Field(
         "https://static-helaina-jonathanharris-6df5d241.koyeb.app/livez", validation_alias=AliasChoices("RAMS_HEALTH_URL")
     )
@@ -290,6 +292,22 @@ class Settings(BaseSettings):
     audit_model_test_override: str = ""
     openrouter_scheduled_flex_enabled: bool = True
     openrouter_flex_timeout_seconds: float = Field(default=240, ge=30, le=600)
+
+    @model_validator(mode="after")
+    def configure_rams_private_mesh(self) -> "Settings":
+        """Explicitly select one native Koyeb RAMS origin without public fallback."""
+        if not self.rams_private_mesh:
+            return self
+        base = self.rams_base_url.strip().rstrip("/")
+        if not re.fullmatch(r"http://rams\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.internal:8000", base):
+            raise ValueError("RAMS_PRIVATE_MESH requires provisioned RAMS internal origin on port 8000")
+        for field, path in (("rams_health_url", "/livez"), ("rams_readiness_url", "/readiness")):
+            expected = base + path
+            if field in self.model_fields_set and getattr(self, field).strip() != expected:
+                raise ValueError(f"RAMS_PRIVATE_MESH conflicts with explicit {field.upper()}")
+            setattr(self, field, expected)
+        self.rams_base_url = base
+        return self
 
     @model_validator(mode="after")
     def apply_model_migration(self) -> "Settings":

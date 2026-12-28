@@ -184,6 +184,7 @@ async def _probe(
     *,
     url: str,
     token: str = "",
+    follow_redirects: bool = True,
 ) -> dict[str, Any]:
     if not url:
         return {
@@ -207,15 +208,15 @@ async def _probe(
         # reporting degradation so a single edge blip does not poison the whole
         # ecosystem snapshot. Persistent failures still surface unchanged.
         transient_statuses = {408, 409, 425, 429, 500, 502, 503, 504}
-        response = await client.get(url, headers=headers, follow_redirects=True)
+        response = await client.get(url, headers=headers, follow_redirects=follow_redirects)
         if response.status_code in transient_statuses:
             await asyncio.sleep(0.15)
-            response = await client.get(url, headers=headers, follow_redirects=True)
+            response = await client.get(url, headers=headers, follow_redirects=follow_redirects)
 
         latency_ms = round((time.perf_counter() - started) * 1000)
         payload = _safe_payload(response)
         payload_status = _payload_status(payload)
-        if 200 <= response.status_code < 400:
+        if 200 <= response.status_code < (400 if follow_redirects else 300):
             # A successful HTTP response is useful liveness evidence for
             # static endpoints, but an unrecognised JSON health document is
             # not proof of readiness. Preserve that distinction so malformed
@@ -360,9 +361,10 @@ async def _probe_target(
             "operational": probe,
         })
 
-    liveness_task = _probe(client, url=target.health_url)
+    follow_redirects = target.repo != "RAMS"
+    liveness_task = _probe(client, url=target.health_url, follow_redirects=follow_redirects)
     operational_task = (
-        _probe(client, url=target.operational_url, token=target.operational_token)
+        _probe(client, url=target.operational_url, token=target.operational_token, follow_redirects=follow_redirects)
         if target.operational_url
         else None
     )

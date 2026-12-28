@@ -73,14 +73,15 @@ def _service_id_for(settings: Settings, repo: str) -> str:
     raise UnknownServiceError(f"Unknown service: {repo}")
 
 
-async def _probe_healthy(client: httpx.AsyncClient, url: str) -> tuple[bool, dict[str, Any]]:
+async def _probe_healthy(client: httpx.AsyncClient, url: str, *, follow_redirects: bool = True) -> tuple[bool, dict[str, Any]]:
     if not url:
         return False, {"ok": False, "reason": "health-url-not-configured"}
     started = time.perf_counter()
     try:
-        response = await client.get(url, headers={"Accept": "application/json"}, follow_redirects=True)
+        response = await client.get(url, headers={"Accept": "application/json"}, follow_redirects=follow_redirects)
         latency_ms = round((time.perf_counter() - started) * 1000)
-        return response.status_code < 400, {"ok": response.status_code < 400, "http_status": response.status_code, "latency_ms": latency_ms}
+        ok = 200 <= response.status_code < (400 if follow_redirects else 300)
+        return ok, {"ok": ok, "http_status": response.status_code, "latency_ms": latency_ms}
     except httpx.HTTPError as exc:
         latency_ms = round((time.perf_counter() - started) * 1000)
         return False, {"ok": False, "reason": exc.__class__.__name__, "latency_ms": latency_ms}
@@ -142,7 +143,7 @@ async def ensure_service_ready(
             await on_progress(event)
 
     try:
-        healthy, probe = await _probe_healthy(active_client, health_url)
+        healthy, probe = await _probe_healthy(active_client, health_url, follow_redirects=repo_upper != "RAMS")
         attempts.append({"attempt": 0, "phase": "initial-check", **probe})
         if healthy:
             await emit({"phase": "already-online", "repo": repo_upper})
@@ -166,7 +167,7 @@ async def ensure_service_ready(
 
             await asyncio.sleep(interval)
             attempt += 1
-            healthy, probe = await _probe_healthy(active_client, health_url)
+            healthy, probe = await _probe_healthy(active_client, health_url, follow_redirects=repo_upper != "RAMS")
             attempts.append({"attempt": attempt, "phase": "poll", **probe})
             await emit({
                 "phase": "polling",
