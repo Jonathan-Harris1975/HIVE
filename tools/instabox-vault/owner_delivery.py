@@ -12,7 +12,7 @@ from types import MappingProxyType
 
 from browser_approval import BrowserPolicy, KID, ORIGIN, TOKEN_TEXT
 from claim_client import ClaimDenied, build as check_claim_config, claim_verified
-from custody_client import Custody, CustodyUnavailable, HOST as CUSTODY_HOST, fields
+from custody_client import Custody, CustodyUnavailable, fields
 from ingestion_claims import json_bytes
 from owner_delivery_evidence import DeliveryEvidence, EvidenceDenied, ID, MetadataClient, OWNER, TOKEN, VerifiedProvenance, valid
 from owner_release import ExportDenied, ReleaseConfig, release_browser_window
@@ -105,7 +105,8 @@ def settings(env, mode="inbound"):
         return ServiceConfig(caller, ReleaseConfig(instance, actor, "", None, None),
                              BrowserPolicy(issuer, audience, origin, kid, bytes.fromhex(public_key)),
                              DeliveryEvidence(evidence, instance), VerifiedProvenance(provenance, instance),
-                             Custody(CUSTODY_HOST, transport_token), partial(claim_verified, env=claim_env))
+                             Custody.from_env(env, transport_token, distinct=provisioned_tokens),
+                             partial(claim_verified, env=claim_env))
     except (EvidenceDenied, CustodyUnavailable, ClaimDenied, OSError, ValueError, KeyError):
         return None
 

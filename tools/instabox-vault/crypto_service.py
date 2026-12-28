@@ -11,7 +11,7 @@ import resource
 import subprocess
 import time
 
-from custody_client import Custody, CustodyUnavailable, HOST as CUSTODY_HOST, check_bytes
+from custody_client import Custody, CustodyUnavailable, check_bytes
 from ingestion_claims import IngestionClaims, ClaimUnavailable, ID, TOKEN, TTL, MAX_CIPHERTEXT, json_bytes
 from vault import Denied, FINGERPRINT, descriptor, gpg, private_directory
 from provenance_attestation import AttestationUnavailable, enrolled_attestor
@@ -99,7 +99,8 @@ def settings(env):
                                  access_id=env["HIVE_VAULT_INGESTION_CF_ACCESS_ID"],
                                  access_secret=env["HIVE_VAULT_INGESTION_CF_ACCESS_SECRET"])
         return (Gate(instance, producer, bearer, bytes.fromhex(req), bytes.fromhex(res)),
-                VaultEngine(pub, sec, primary), Custody(CUSTODY_HOST, custody_token), claims)
+                VaultEngine(pub, sec, primary),
+                Custody.from_env(env, custody_token, distinct=(req, res, bearer, claims_token)), claims)
     except (OSError, ValueError, KeyError, Denied, CustodyUnavailable, ClaimUnavailable):
         return None
 
