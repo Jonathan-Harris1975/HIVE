@@ -11,6 +11,8 @@ from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel
 
 from app.core.config import Settings, get_settings
+from app.core.work_custody import exact_terminal_metadata, require_request_scope, spawn_custodied_task
+from app.storage.d1 import D1MetadataStore
 from app.core.security import require_admin
 from app.services.repo_health import clear_repo_health_cache
 from app.services.service_lifecycle import (
@@ -92,6 +94,7 @@ async def start_ensure_ready(
     if repo not in MANAGED_SERVICES:
         raise HTTPException(status_code=404, detail=f"Unknown service: {repo}")
 
+    require_request_scope(settings)
     _sweep_tickets()
     ticket_id = uuid.uuid4().hex
     _WAKE_TICKETS[ticket_id] = {
@@ -107,7 +110,26 @@ async def start_ensure_ready(
         "_created_monotonic": time.monotonic(),
     }
 
-    asyncio.create_task(_run_wake_ticket(ticket_id, repo, settings))
+    async def terminal_receipt() -> bool:
+        ticket = _WAKE_TICKETS.get(ticket_id)
+        # Only the confirmed ready case has exact completion evidence.
+        # Provider uncertainty must keep the existing durable work lease.
+        if not ticket or ticket.get("status") != "ready":
+            return False
+        store = D1MetadataStore(settings)
+        metadata = {"ticket_id": ticket_id, "status": "ready", "repo": repo, "finished_at": str(ticket["finished_at"])}
+        result = await asyncio.to_thread(
+            store.upsert_metadata, item_id=f"hive-wake:{ticket_id}", lane="hive_work_custody",
+            source_type="service_wake", source_id=ticket_id, title="HIVE service wake custody",
+            url=None, metadata=metadata,
+        )
+        if result.get("ok") is not True:
+            return False
+        return await asyncio.to_thread(
+            exact_terminal_metadata, settings, f"hive-wake:{ticket_id}", "hive_work_custody",
+            "service_wake", ticket_id, frozenset({"ready"}), identity_key="ticket_id",
+        )
+    spawn_custodied_task(settings, _run_wake_ticket(ticket_id, repo, settings), terminal_receipt)
 
     return {
         "ok": True,

@@ -40,6 +40,18 @@ async def _run_monthly_review_job(settings: Settings, period: str, owner: str) -
     )
     if not finished.get("ok") or not finished.get("completed"):
         logger.error("Monthly governance terminal status was not persisted period=%s", period)
+        if settings.hive_work_custody_enabled:
+            raise RuntimeError("Monthly governance terminal custody is unverified")
+    if settings.hive_work_custody_enabled:
+        receipt = await asyncio.to_thread(get_job, D1MetadataStore(settings), period=period)
+        state = receipt.get("state")
+        if (
+            receipt.get("ok") is not True or receipt.get("found") is not True
+            or receipt.get("period") != period or not isinstance(state, dict)
+            or state.get("owner") != owner or state.get("status") not in {"completed", "failed"}
+            or not isinstance(state.get("finished_at"), str) or not state["finished_at"]
+        ):
+            raise RuntimeError("Monthly governance terminal readback is unverified")
 
 
 

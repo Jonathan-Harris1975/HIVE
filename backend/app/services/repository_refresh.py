@@ -13,6 +13,7 @@ from typing import Any, Awaitable, Callable, cast
 import httpx
 
 from app.core.config import Settings
+from app.core.work_custody import exact_terminal_metadata, require_request_scope, spawn_custodied_task
 from app.core.governed_repositories import GOVERNED_REPOSITORY_ID_SET
 from app.services.repository_manager import get_repository
 from app.storage.d1 import D1MetadataStore
@@ -449,6 +450,7 @@ def _claim_overdue_job(settings: Settings, job_id: str, payload: dict[str, Any])
 
 
 def start_refresh_job(settings: Settings, ingest: IngestCallback, *, missing_only: bool = False, recover_overdue: bool = False) -> dict[str, Any]:
+    require_request_scope(settings)
     configuration = refresh_configuration(settings)
     if not settings.repository_github_refresh_enabled:
         raise RuntimeError("Monthly repository refresh is disabled")
@@ -489,11 +491,23 @@ def start_refresh_job(settings: Settings, ingest: IngestCallback, *, missing_onl
         _claim_overdue_job(settings, job_id, {"job_id": job_id, **changes})
     payload = _set_job(settings, job_id, **changes)
     if not sources:
-        return _set_job(
+        completed = _set_job(
             settings, job_id, status="completed", finished_at=_now_iso(),
             completed_count=0, failed_count=0, ok=True,
         )
-    task = asyncio.create_task(_run_refresh_job(settings, job_id, sources, ingest))
+        if settings.hive_work_custody_enabled and not exact_terminal_metadata(
+            settings, f"repository-refresh:{job_id}", _REFRESH_LANE, _REFRESH_SOURCE_TYPE,
+            job_id, frozenset({"completed"}),
+        ):
+            raise RuntimeError("Repository refresh terminal custody is unverified")
+        return completed
+
+    async def terminal_receipt() -> bool:
+        return await asyncio.to_thread(
+            exact_terminal_metadata, settings, f"repository-refresh:{job_id}", _REFRESH_LANE,
+            _REFRESH_SOURCE_TYPE, job_id, frozenset({"completed", "completed-with-failures", "failed"}),
+        )
+    task = spawn_custodied_task(settings, _run_refresh_job(settings, job_id, sources, ingest), terminal_receipt)
     with _JOB_LOCK:
         _TASKS[job_id] = task
     return payload

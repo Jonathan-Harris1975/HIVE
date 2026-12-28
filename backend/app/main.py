@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -47,6 +48,7 @@ from app.api.workflow_graphs import router as workflow_graphs_router
 from app.api.workflows import router as workflows_router
 from app.core.config import Settings, get_settings
 from app.core.middleware import ProductionMiddleware
+from app.core.work_custody import WorkCustodyMiddleware
 from app.core.production import enforce_production_readiness
 from app.services.paid_authority_runtime import start_paid_authority, stop_paid_authority
 from app.services.ops_workflow_reconciliation import start_ops_reconciliation, stop_ops_reconciliation
@@ -63,6 +65,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        if active_settings.hive_work_custody_enabled and os.environ.get("HIVE_PAID_AUTHORITY_ENABLED") == "true":
+            raise RuntimeError("HIVE work custody requires the uninstrumented paid authority to remain inactive")
         report = enforce_production_readiness(active_settings)
         logger.info(
             "HIVE startup ready=%s environment=%s app_version=%s warnings=%s",
@@ -160,6 +164,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers=headers,
         )
 
+    application.add_middleware(WorkCustodyMiddleware, settings=active_settings)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=active_settings.cors_origins,

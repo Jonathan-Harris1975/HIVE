@@ -119,6 +119,9 @@ class Settings(BaseSettings):
         "https://zeroth-kara-jonathanharris-3296ed37.koyeb.app/readyz",
         validation_alias=AliasChoices("AIMS_OPERATIONAL_HEALTH_URL"),
     )
+    hive_sage_ops_correlation_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_SAGE_OPS_CORRELATION_ENABLED"))
+    hive_work_custody_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_WORK_CUSTODY_ENABLED"))
+    hive_work_custody_token: str = Field("", validation_alias=AliasChoices("HIVE_WORK_CUSTODY_TOKEN"))
     rams_private_mesh: bool = Field(False, validation_alias=AliasChoices("RAMS_PRIVATE_MESH"))
     rams_guarded_wake_enabled: bool = Field(False, validation_alias=AliasChoices("RAMS_GUARDED_WAKE_ENABLED"))
     rams_health_url: str = Field(

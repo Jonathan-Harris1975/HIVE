@@ -270,7 +270,7 @@ async def test_service_start_and_status_contract(monkeypatch) -> None:
         return None
 
     monkeypatch.setattr(service_actions.asyncio, "create_task", capture_task)
-    result = await service_actions.start_ensure_ready(repo="AIMS", settings=SimpleNamespace())
+    result = await service_actions.start_ensure_ready(repo="AIMS", settings=SimpleNamespace(hive_work_custody_enabled=False))
     assert result["ok"] is True and result["status"] == "running"
     wake_id = result["wake_id"]
     status_payload = await service_actions.get_ensure_ready_status(repo="AIMS", wake_id=wake_id)
