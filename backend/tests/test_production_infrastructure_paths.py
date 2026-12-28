@@ -529,3 +529,57 @@ async def test_private_rams_rejected_auth_never_triggers_provider_resume():
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(service_lifecycle.ServiceResumeError, match="authentication"):
             await service_lifecycle.ensure_service_ready(settings, "RAMS", client=client)
+
+
+@pytest.mark.asyncio
+async def test_guarded_rams_wake_uses_private_r2_even_when_liveness_unreachable(monkeypatch):
+    import json
+    settings = Settings(_env_file=None, rams_private_mesh=True, rams_guarded_wake_enabled=True,
+                        rams_base_url="http://rams.static-helaina.internal:8000",
+                        rams_health_bearer_token="test-readiness-token", r2_bucket_meta_system="metasystem")
+    calls = []
+    class FakeStorage:
+        def __init__(self, _settings):
+            pass
+        def client(self):
+            return self
+        def put_object(self, **kwargs):
+            calls.append(kwargs)
+            return {"ETag": '"test"'}
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("Guarded HIVE must never call Koyeb provider resume")
+    monkeypatch.setattr(service_lifecycle, "R2Storage", FakeStorage)
+    monkeypatch.setattr(service_lifecycle, "service_action", forbidden)
+    responses = iter([httpx.Response(503, json={"status":"degraded"}), httpx.Response(200, json={"status":"ready"})])
+    async def handler(request):
+        assert request.url.path == "/readiness"
+        return next(responses)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await service_lifecycle.ensure_service_ready(settings, "RAMS", client=client,
+                                                               timeout_seconds=2, poll_interval_seconds=0)
+    assert result.ready
+    assert result.mast_resume_response["transport"] == "mast-guarded-wake-request"
+    assert len(calls) == 1
+    assert calls[0]["Bucket"] == "metasystem"
+    assert calls[0]["Key"] == "state/mast/scheduler-state.json/rams-wake-request-v1.json"
+    payload = json.loads(calls[0]["Body"])
+    assert payload["version"] == 1 and payload["service"] == "rams" and len(payload["requestId"]) == 32
+
+
+@pytest.mark.asyncio
+async def test_guarded_rams_wake_failure_never_falls_back_to_koyeb(monkeypatch):
+    settings = Settings(_env_file=None, rams_private_mesh=True, rams_guarded_wake_enabled=True,
+                        rams_base_url="http://rams.static-helaina.internal:8000",
+                        rams_health_bearer_token="test-readiness-token", r2_bucket_meta_system="metasystem")
+    class BrokenStorage:
+        def __init__(self, _settings):
+            pass
+        def client(self):
+            raise RuntimeError("unavailable")
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("Guarded HIVE must never call Koyeb provider resume")
+    monkeypatch.setattr(service_lifecycle, "R2Storage", BrokenStorage)
+    monkeypatch.setattr(service_lifecycle, "service_action", forbidden)
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(service_lifecycle.ServiceResumeError, match="direct resume is disabled"):
+            await service_lifecycle.request_service_resume(client, settings, "RAMS")

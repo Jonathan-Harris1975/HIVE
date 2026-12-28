@@ -119,6 +119,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("AIMS_OPERATIONAL_HEALTH_URL"),
     )
     rams_private_mesh: bool = Field(False, validation_alias=AliasChoices("RAMS_PRIVATE_MESH"))
+    rams_guarded_wake_enabled: bool = Field(False, validation_alias=AliasChoices("RAMS_GUARDED_WAKE_ENABLED"))
     rams_health_url: str = Field(
         "https://static-helaina-jonathanharris-6df5d241.koyeb.app/livez", validation_alias=AliasChoices("RAMS_HEALTH_URL")
     )
@@ -297,6 +298,8 @@ class Settings(BaseSettings):
     def configure_rams_private_mesh(self) -> "Settings":
         """Explicitly select one native Koyeb RAMS origin without public fallback."""
         if not self.rams_private_mesh:
+            if self.rams_guarded_wake_enabled:
+                raise ValueError("RAMS_GUARDED_WAKE_ENABLED requires RAMS_PRIVATE_MESH")
             return self
         base = self.rams_base_url.strip().rstrip("/")
         if not re.fullmatch(r"http://rams\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.internal:8000", base):

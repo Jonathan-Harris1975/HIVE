@@ -1,14 +1,17 @@
 """Transparent Koyeb wake-up orchestration for lifecycle-aware services.
 
-HIVE controls AIMS and RAMS directly through Koyeb's service API, then polls each
-service's own health endpoint until it is ready. MAST remains the independent
-scheduler Worker and is not used as an HTTP/R2 command relay.
+HIVE polls each service's own readiness. Guarded RAMS wake requests go to
+MAST through a bounded private R2 request; only the independent MAST scheduler
+may mutate RAMS provider power. Existing AIMS/legacy RAMS paths are unchanged.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from datetime import datetime, timezone
+from uuid import uuid4
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
@@ -16,6 +19,7 @@ import httpx
 
 from app.core.config import Settings
 from app.services.koyeb_control import KoyebControlError, service_action
+from app.storage.r2 import R2Storage
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]] | None
 
@@ -107,10 +111,32 @@ async def _probe_private_rams(client: httpx.AsyncClient, settings: Settings) -> 
     return ready, {"ok": ready, "http_status": response.status_code}
 
 
+async def _request_guarded_rams_wake(settings: Settings) -> dict[str, Any]:
+    """Publish a short-lived wake request; never give HIVE RAMS power custody."""
+    bucket = settings.r2_bucket_meta_system.strip()
+    prefix = settings.mast_state_object_key.strip().rstrip("/")
+    if not bucket or not prefix or any(part in {"", ".", ".."} for part in prefix.split("/")):
+        raise ServiceResumeError("RAMS guarded wake storage is not configured.")
+    request = {"version": 1, "service": "rams", "requestId": uuid4().hex,
+               "requestedAt": datetime.now(timezone.utc).isoformat()}
+    try:
+        storage = R2Storage(settings)
+        receipt = await asyncio.to_thread(storage.client().put_object, Bucket=bucket,
+                                Key=f"{prefix}/rams-wake-request-v1.json", Body=json.dumps(request).encode(),
+                                ContentType="application/json", CacheControl="no-store")
+        if not isinstance(receipt, dict) or not receipt.get("ETag"):
+            raise RuntimeError("guarded wake write receipt missing")
+    except Exception as exc:
+        raise ServiceResumeError("RAMS guarded wake request was not confirmed; direct resume is disabled.") from exc
+    return {"ok": True, "service": "rams", "transport": "mast-guarded-wake-request"}
+
+
 async def request_service_resume(
     client: httpx.AsyncClient, settings: Settings, repo: str
 ) -> dict[str, Any]:
-    """Resume AIMS/RAMS directly through Koyeb's control plane."""
+    """Request a guarded or legacy service wake; never bypass guarded RAMS."""
+    if repo.upper() == "RAMS" and settings.rams_guarded_wake_enabled:
+        return await _request_guarded_rams_wake(settings)
     service_key = MANAGED_SERVICES.get(repo.upper())
     if not service_key:
         raise UnknownServiceError(f"Unknown service: {repo}")
@@ -177,7 +203,7 @@ async def ensure_service_ready(
         # An already responding private RAMS can still be drained. Wait for
         # the MAST-owned fence release; do not issue another Koyeb resume.
         already_running = False
-        if repo_upper == "RAMS" and settings.rams_private_mesh:
+        if repo_upper == "RAMS" and settings.rams_private_mesh and not settings.rams_guarded_wake_enabled:
             already_running, _ = await _probe_healthy(active_client, health_url, follow_redirects=False)
         if already_running:
             mast_response = {"ok": True, "transport": "private-readiness-observation"}
