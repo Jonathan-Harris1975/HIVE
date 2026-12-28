@@ -94,6 +94,17 @@ class KeyBootstrapTest(unittest.TestCase):
                       "PYTHONPATH", "HIVE_VAULT_BROWSER_APPROVAL_PUBLIC_KEY"):
             self.assertNotIn(field, environ)
 
+    def test_sage_identity_is_projected_only_with_explicit_opt_in(self):
+        from custody_client import SAGE_ENABLE, SAGE_TOKEN
+        pub, sec = self.root / "public", self.root / "decrypt"
+        env = {**self.env, SAGE_TOKEN: "s" * 43}
+        self.assertNotIn(SAGE_TOKEN, clean_env(env, pub, sec))
+        clean = clean_env({**env, SAGE_ENABLE: "1"}, pub, sec)
+        self.assertEqual(clean[SAGE_ENABLE], "1")
+        self.assertEqual(clean[SAGE_TOKEN], "s" * 43)
+        with self.assertRaises(BootstrapDenied):
+            clean_env({**env, SAGE_ENABLE: "yes"}, pub, sec)
+
     def test_key_mismatch_no_serve(self):
         self.master = "3" * 40
         with self.assertRaises(BootstrapDenied):
