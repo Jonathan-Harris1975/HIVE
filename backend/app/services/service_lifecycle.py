@@ -89,7 +89,7 @@ async def _probe_healthy(client: httpx.AsyncClient, url: str, *, follow_redirect
 
 async def _probe_private_rams(client: httpx.AsyncClient, settings: Settings) -> tuple[bool, dict[str, Any]]:
     """Never label a drained RAMS boot ready from its unauthenticated liveness."""
-    token = (settings.rams_health_bearer_token or settings.rams_api_key).strip()
+    token = (settings.rams_readiness_bearer_token or settings.rams_health_bearer_token or settings.rams_api_key).strip()
     if not token:
         raise ServiceResumeError("RAMS private readiness credential is not configured.")
     try:
