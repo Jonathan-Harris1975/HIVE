@@ -163,7 +163,7 @@ async def ensure_ready_and_proxy(
     origin = base_url.split("://", 1)
     scheme_host = f"{origin[0]}://{origin[1].split('/', 1)[0]}" if len(origin) == 2 else base_url
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0), trust_env=not (repo == "AIMS" and settings.aims_private_mesh)) as client:
         try:
             await ensure_service_ready(
                 settings, repo, client=client, timeout_seconds=body.timeout_seconds

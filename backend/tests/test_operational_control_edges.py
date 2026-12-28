@@ -337,7 +337,7 @@ async def test_service_proxy_validates_configuration_and_forwards(monkeypatch) -
     monkeypatch.setattr(service_actions.httpx, "AsyncClient", FakeClient)
     monkeypatch.setattr(service_actions, "ensure_service_ready", ready)
     monkeypatch.setattr(service_actions, "clear_repo_health_cache", lambda: None)
-    settings = SimpleNamespace(aims_health_url="https://app.example.test/health", rams_health_url="https://rams.example.test/health")
+    settings = SimpleNamespace(aims_health_url="https://app.example.test/health", rams_health_url="https://rams.example.test/health", aims_private_mesh=False)
     result = await service_actions.ensure_ready_and_proxy(body=body, repo="AIMS", settings=settings)
     assert result == {"ok": True, "http_status": 200, "body": {"ok": True, "source": "AIMS"}}
     assert requested == {"method": "POST", "url": "https://app.example.test/health/check", "json": {"probe": True}}

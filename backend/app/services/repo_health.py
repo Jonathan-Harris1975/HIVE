@@ -28,6 +28,7 @@ class ProbeTarget:
     health_url: str
     operational_url: str = ""
     operational_token: str = ""
+    private_origin: bool = False
 
 
 _CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": None}
@@ -66,6 +67,8 @@ def _targets(settings: Settings) -> list[ProbeTarget]:
             description="AI Management Suite background API",
             health_url=_clean_url(settings.aims_health_url),
             operational_url=_clean_url(settings.aims_operational_health_url),
+            operational_token=settings.aims_api_key.strip() if settings.aims_private_mesh else "",
+            private_origin=settings.aims_private_mesh,
         ),
         ProbeTarget(
             repo="RAMS",
@@ -361,7 +364,7 @@ async def _probe_target(
             "operational": probe,
         })
 
-    follow_redirects = target.repo != "RAMS"
+    follow_redirects = target.repo != "RAMS" and not target.private_origin
     liveness_task = _probe(client, url=target.health_url, follow_redirects=follow_redirects)
     operational_task = (
         _probe(client, url=target.operational_url, token=target.operational_token, follow_redirects=follow_redirects)
@@ -865,6 +868,7 @@ async def build_repo_health_report(
         owns_client = client is None
         active_client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(settings.repo_health_timeout_seconds),
+            trust_env=not settings.aims_private_mesh,
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
             headers={"User-Agent": f"HIVE/{settings.app_version} ecosystem-health"},
         )
