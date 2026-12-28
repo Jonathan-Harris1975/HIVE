@@ -14,6 +14,7 @@ from app.core.config import Settings
 from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES, canonical_governed_repository_id
 from app.services.autonomous_recovery_coordinator import RecoveryCoordinator
 from app.services.autonomous_recovery_signals import correlate_failure
+from app.services.maintenance_ledger import event_digest
 from app.storage.d1 import D1MetadataStore, RecoveryD1Store
 from app.storage.r2 import R2Storage
 
@@ -81,6 +82,7 @@ def drain_pending_correlations(settings: Settings, *, limit: int = 50) -> dict[s
             if (marker.get("version") != 1 or marker.get("state") != "pending"
                     or not isinstance(event_id, str) or not _EVENT_ID.fullmatch(event_id)
                     or not isinstance(digest, str) or not _HASH.fullmatch(digest)
+                    or digest != event_digest(event)
                     or producer not in {"aims", "mast", "github"}
                     or row["id"] != f"ops-event-correlation:{event_id}"
                     or row["event_row_id"] != f"ops-event:{event_id}"

@@ -2,6 +2,7 @@ import json
 
 from app.core.config import Settings
 from app.services import sage_ops_correlation as correlation
+from app.services.maintenance_ledger import event_digest
 
 EVENT_ID = "aims:newsletter:2026-12-28:failed"
 MARKER_ID = "ops-event-correlation:" + EVENT_ID
@@ -9,7 +10,7 @@ EVENT_ROW = "ops-event:" + EVENT_ID
 
 
 def fixture(monkeypatch, *, superseded=False, invalid_role=False):
-    marker = {"version": 1, "event_id": EVENT_ID, "event_digest": "a"*64,
+    marker = {"version": 1, "event_id": EVENT_ID, "event_digest": event_digest({"event_id": EVENT_ID, "source": "aims_runtime", "service": "AIMS"}),
               "producer": "mast" if invalid_role else "aims", "state": "pending"}
     event = {"event_id": EVENT_ID, "source": "aims_runtime", "service": "AIMS"}
     row = {"id": MARKER_ID, "source_id": "AIMS", "event_row_id": EVENT_ROW,
@@ -57,6 +58,23 @@ def test_superseded_or_mismatched_event_cannot_be_acknowledged(monkeypatch):
     calls, observations = fixture(monkeypatch, invalid_role=True)
     assert correlation.drain_pending_correlations(enabled())["held"] == 1
     assert len(calls) == 1 and not observations
+
+
+def test_mismatched_digest_is_held(monkeypatch):
+    calls, observations = fixture(monkeypatch)
+    # corrupt digest in custody marker
+    import json
+    row = None
+    # rebuild fixture with bad digest by monkeypatching event_digest? Instead patch marker via calls? Use direct
+    # Re-run with a bad digest by overriding fixture's marker through a custom row is complex; instead assert
+    # that a held result occurs when digest mismatches by tampering the module's event_digest.
+    original = correlation.event_digest if hasattr(correlation, "event_digest") else None
+    monkeypatch.setattr(correlation, "event_digest", lambda e: "b" * 64, raising=False)
+    # ensure import path used is module-level; correlation imports name? It calls event_digest imported into module namespace
+    monkeypatch.setattr("app.services.sage_ops_correlation.event_digest", lambda e: "b" * 64)
+    result = correlation.drain_pending_correlations(enabled())
+    assert result["held"] == 1
+    assert not observations or len(observations) == 0
 
 
 def test_disabled_correlation_does_not_read_or_dispatch(monkeypatch):
