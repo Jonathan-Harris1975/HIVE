@@ -100,6 +100,12 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         }
         with patch("owner_delivery.os.geteuid", return_value=1000):
             self.assertIsInstance(settings(env), ServiceConfig)
+            from custody_client import SAGE_ENABLE, SAGE_HOST, SAGE_TOKEN
+            sage = settings({**env, SAGE_ENABLE: "1", SAGE_TOKEN: "S" * 43})
+            self.assertIsInstance(sage, ServiceConfig)
+            self.assertEqual(sage.custody._host, SAGE_HOST)
+            self.assertIsNone(settings({**env, SAGE_ENABLE: "1"}))
+            self.assertIsNone(settings({**env, SAGE_ENABLE: "1", SAGE_TOKEN: "D" * 43}))
             self.assertIsNone(settings(dict(env, HIVE_VAULT_EXPORT_CLAIMS_ENABLED="0")))
             self.assertIsNone(settings(dict(env, HIVE_VAULT_PRIVATE_OWNER_DELIVERY_ENABLED="0")))
             self.assertIsNone(settings(dict(env, HIVE_VAULT_CRYPTO_CALLER_TOKEN="D" * 43)))

@@ -52,6 +52,9 @@ CRYPTO_ENV = {
     "HIVE_VAULT_INGESTION_CF_ACCESS_ID", "HIVE_VAULT_INGESTION_CF_ACCESS_SECRET",
     ATTEST_ENABLE, SIGNER_KID, SIGNER_PIN, BOOT_SIGNER_ENABLE,
 }
+# This separate token must never be inherited by the legacy native client.
+SAGE_ENABLE = "HIVE_VAULT_CUSTODY_SAGE_ENABLED"
+SAGE_TOKEN = "HIVE_VAULT_SAGE_CUSTODY_TOKEN"
 OWNER_INBOUND = "HIVE_VAULT_PRIVATE_OWNER_DELIVERY_ENABLED"
 OWNER_OUTBOUND = "HIVE_VAULT_OUTBOUND_OWNER_DELIVERY_ENABLED"
 OWNER_COMMON_ENV = {
@@ -221,6 +224,11 @@ def clean_env(env, pub, sec):
     inbound, outbound = env.get(OWNER_INBOUND, "0"), env.get(OWNER_OUTBOUND, "0")
     if inbound not in {"0", "1"} or outbound not in {"0", "1"} or inbound == outbound == "1":
         fail()
+    sage = env.get(SAGE_ENABLE, "0")
+    if sage not in {"0", "1"}:
+        fail()
+    if sage == "1":
+        eligible |= {SAGE_ENABLE, SAGE_TOKEN}
     if inbound == "1":
         eligible |= OWNER_COMMON_ENV | OWNER_INBOUND_ENV
     elif outbound == "1":
