@@ -87,6 +87,26 @@ async def _probe_healthy(client: httpx.AsyncClient, url: str, *, follow_redirect
         return False, {"ok": False, "reason": exc.__class__.__name__, "latency_ms": latency_ms}
 
 
+async def _probe_private_rams(client: httpx.AsyncClient, settings: Settings) -> tuple[bool, dict[str, Any]]:
+    """Never label a drained RAMS boot ready from its unauthenticated liveness."""
+    token = (settings.rams_health_bearer_token or settings.rams_api_key).strip()
+    if not token:
+        raise ServiceResumeError("RAMS private readiness credential is not configured.")
+    try:
+        response = await client.get(settings.rams_readiness_url, headers={"Authorization": f"Bearer {token}"},
+                                    follow_redirects=False)
+    except httpx.HTTPError as exc:
+        return False, {"ok": False, "reason": exc.__class__.__name__}
+    if response.status_code in {401, 403}:
+        raise ServiceResumeError("RAMS readiness authentication was rejected.")
+    try:
+        payload = response.json()
+    except (ValueError, TypeError):
+        payload = {}
+    ready = response.status_code == 200 and isinstance(payload, dict) and payload.get("status") == "ready"
+    return ready, {"ok": ready, "http_status": response.status_code}
+
+
 async def request_service_resume(
     client: httpx.AsyncClient, settings: Settings, repo: str
 ) -> dict[str, Any]:
@@ -142,19 +162,32 @@ async def ensure_service_ready(
         if on_progress is not None:
             await on_progress(event)
 
+    async def probe_ready() -> tuple[bool, dict[str, Any]]:
+        if repo_upper == "RAMS" and settings.rams_private_mesh:
+            return await _probe_private_rams(active_client, settings)
+        return await _probe_healthy(active_client, health_url, follow_redirects=repo_upper != "RAMS")
+
     try:
-        healthy, probe = await _probe_healthy(active_client, health_url, follow_redirects=repo_upper != "RAMS")
+        healthy, probe = await probe_ready()
         attempts.append({"attempt": 0, "phase": "initial-check", **probe})
         if healthy:
             await emit({"phase": "already-online", "repo": repo_upper})
             return WakeResult(repo=repo_upper, ready=True, already_online=True, attempts=attempts, elapsed_seconds=0.0)
 
-        await emit({"phase": "requesting-resume", "repo": repo_upper})
-        try:
-            mast_response = await request_service_resume(active_client, settings, repo_upper)
-        except ServiceResumeError as exc:
-            await emit({"phase": "resume-request-failed", "repo": repo_upper, "error": str(exc)})
-            raise
+        # An already responding private RAMS can still be drained. Wait for
+        # the MAST-owned fence release; do not issue another Koyeb resume.
+        already_running = False
+        if repo_upper == "RAMS" and settings.rams_private_mesh:
+            already_running, _ = await _probe_healthy(active_client, health_url, follow_redirects=False)
+        if already_running:
+            mast_response = {"ok": True, "transport": "private-readiness-observation"}
+        else:
+            await emit({"phase": "requesting-resume", "repo": repo_upper})
+            try:
+                mast_response = await request_service_resume(active_client, settings, repo_upper)
+            except ServiceResumeError as exc:
+                await emit({"phase": "resume-request-failed", "repo": repo_upper, "error": str(exc)})
+                raise
 
         await emit({"phase": "starting", "repo": repo_upper, "mast_response": mast_response})
 
@@ -167,7 +200,7 @@ async def ensure_service_ready(
 
             await asyncio.sleep(interval)
             attempt += 1
-            healthy, probe = await _probe_healthy(active_client, health_url, follow_redirects=repo_upper != "RAMS")
+            healthy, probe = await probe_ready()
             attempts.append({"attempt": attempt, "phase": "poll", **probe})
             await emit({
                 "phase": "polling",
