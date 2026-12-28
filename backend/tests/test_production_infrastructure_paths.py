@@ -489,3 +489,43 @@ async def test_repository_pipeline_ai_search_stage_reports_diagnostics(monkeypat
     result = await repository_pipeline._index_in_ai_search(_settings(), _manifest())
     assert result == {"ok": True, "diagnostics": {"ok": True, "provider": "cloudflare"}}
 
+
+
+@pytest.mark.asyncio
+async def test_private_rams_waits_on_fenced_authenticated_readiness_without_second_resume(monkeypatch):
+    settings = Settings(_env_file=None, rams_private_mesh=True,
+                        rams_base_url="http://rams.static-helaina.internal:8000",
+                        rams_health_bearer_token="test-readiness-token")
+    responses = iter([httpx.Response(503, json={"status":"degraded"}), httpx.Response(200, json={"status":"ready"})])
+    called = []
+
+    async def handler(request):
+        called.append(request.url.path)
+        if request.url.path == "/readiness":
+            assert request.headers["Authorization"] == "Bearer test-readiness-token"
+            return next(responses)
+        assert request.url.path == "/livez"
+        assert "Authorization" not in request.headers
+        return httpx.Response(200)
+
+    async def forbidden(*_args):
+        raise AssertionError("Already running RAMS must not be resumed again")
+
+    monkeypatch.setattr(service_lifecycle, "request_service_resume", forbidden)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await service_lifecycle.ensure_service_ready(settings, "RAMS", client=client,
+                                                               timeout_seconds=2, poll_interval_seconds=0)
+    assert result.ready and called == ["/readiness", "/livez", "/readiness"]
+
+
+@pytest.mark.asyncio
+async def test_private_rams_rejected_auth_never_triggers_provider_resume():
+    settings = Settings(_env_file=None, rams_private_mesh=True,
+                        rams_base_url="http://rams.static-helaina.internal:8000",
+                        rams_health_bearer_token="test-readiness-token")
+    async def handler(request):
+        assert request.url.path == "/readiness"
+        return httpx.Response(401)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(service_lifecycle.ServiceResumeError, match="authentication"):
+            await service_lifecycle.ensure_service_ready(settings, "RAMS", client=client)
