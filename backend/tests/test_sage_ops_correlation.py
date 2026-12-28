@@ -63,11 +63,8 @@ def test_superseded_or_mismatched_event_cannot_be_acknowledged(monkeypatch):
 def test_mismatched_digest_is_held(monkeypatch):
     calls, observations = fixture(monkeypatch)
     # corrupt digest in custody marker
-    row = None
-    # rebuild fixture with bad digest by monkeypatching event_digest? Instead patch marker via calls? Use direct
     # Re-run with a bad digest by overriding fixture's marker through a custom row is complex; instead assert
     # that a held result occurs when digest mismatches by tampering the module's event_digest.
-    original = correlation.event_digest if hasattr(correlation, "event_digest") else None
     monkeypatch.setattr(correlation, "event_digest", lambda e: "b" * 64, raising=False)
     # ensure import path used is module-level; correlation imports name? It calls event_digest imported into module namespace
     monkeypatch.setattr("app.services.sage_ops_correlation.event_digest", lambda e: "b" * 64)
