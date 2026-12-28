@@ -180,7 +180,7 @@ async def ensure_service_ready(
     health_url = _health_url_for(settings, repo_upper)
 
     owns_client = client is None
-    active_client = client or httpx.AsyncClient(timeout=httpx.Timeout(10.0))
+    active_client = client or httpx.AsyncClient(timeout=httpx.Timeout(10.0), trust_env=not (repo_upper == "AIMS" and settings.aims_private_mesh))
     started = time.monotonic()
     attempts: list[dict[str, Any]] = []
 
@@ -191,7 +191,7 @@ async def ensure_service_ready(
     async def probe_ready() -> tuple[bool, dict[str, Any]]:
         if repo_upper == "RAMS" and settings.rams_private_mesh:
             return await _probe_private_rams(active_client, settings)
-        return await _probe_healthy(active_client, health_url, follow_redirects=repo_upper != "RAMS")
+        return await _probe_healthy(active_client, health_url, follow_redirects=repo_upper != "RAMS" and not (repo_upper == "AIMS" and settings.aims_private_mesh))
 
     try:
         healthy, probe = await probe_ready()

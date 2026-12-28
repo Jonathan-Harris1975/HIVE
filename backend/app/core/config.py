@@ -111,6 +111,7 @@ class Settings(BaseSettings):
         "https://chat.jonathan-harris.online/readyz",
         validation_alias=AliasChoices("AIMS_UI_READINESS_URL"),
     )
+    aims_private_mesh: bool = Field(False, validation_alias=AliasChoices("AIMS_PRIVATE_MESH"))
     aims_health_url: str = Field(
         "https://zeroth-kara-jonathanharris-3296ed37.koyeb.app/livez", validation_alias=AliasChoices("AIMS_HEALTH_URL")
     )
@@ -293,6 +294,27 @@ class Settings(BaseSettings):
     audit_model_test_override: str = ""
     openrouter_scheduled_flex_enabled: bool = True
     openrouter_flex_timeout_seconds: float = Field(default=240, ge=30, le=600)
+
+    @model_validator(mode="after")
+    def configure_aims_private_mesh(self) -> "Settings":
+        """Explicit native private AIMS origin only; conflicting public overrides fail closed."""
+        if not self.aims_private_mesh:
+            return self
+        base = self.aims_base_url.strip().rstrip("/")
+        if not re.fullmatch(r"http://aims\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.internal:3000", base):
+            raise ValueError("AIMS_PRIVATE_MESH requires provisioned AIMS internal origin on port 3000")
+        if "aims_health_url" in self.model_fields_set and self.aims_health_url.strip() != base + "/livez":
+            raise ValueError("AIMS_PRIVATE_MESH conflicts with explicit AIMS_HEALTH_URL")
+        if "aims_operational_health_url" in self.model_fields_set:
+            operational = self.aims_operational_health_url.strip()
+            if operational not in (base + "/readyz", base + "/ops/health"):
+                raise ValueError("AIMS_PRIVATE_MESH conflicts with explicit AIMS_OPERATIONAL_HEALTH_URL")
+        else:
+            operational = base + "/readyz"
+        self.aims_base_url = base
+        self.aims_health_url = base + "/livez"
+        self.aims_operational_health_url = operational
+        return self
 
     @model_validator(mode="after")
     def configure_rams_private_mesh(self) -> "Settings":

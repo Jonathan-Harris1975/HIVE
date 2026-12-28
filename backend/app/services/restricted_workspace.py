@@ -63,7 +63,7 @@ async def read_restricted_workspace_status(settings: Settings) -> dict[str, str 
     try:
         origin = httpx.URL(settings.aims_base_url)
         if (
-            origin.scheme != "https"
+            origin.scheme != ("http" if settings.aims_private_mesh else "https")
             or not origin.host
             or origin.userinfo
             or origin.raw_path != b"/"
