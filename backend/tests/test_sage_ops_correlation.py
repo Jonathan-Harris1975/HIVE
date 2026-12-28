@@ -63,7 +63,6 @@ def test_superseded_or_mismatched_event_cannot_be_acknowledged(monkeypatch):
 def test_mismatched_digest_is_held(monkeypatch):
     calls, observations = fixture(monkeypatch)
     # corrupt digest in custody marker
-    import json
     row = None
     # rebuild fixture with bad digest by monkeypatching event_digest? Instead patch marker via calls? Use direct
     # Re-run with a bad digest by overriding fixture's marker through a custom row is complex; instead assert
