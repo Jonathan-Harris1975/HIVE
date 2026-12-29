@@ -259,6 +259,13 @@ class Settings(BaseSettings):
         le=600,
         validation_alias=AliasChoices("SERVICE_WAKE_TIMEOUT_SECONDS"),
     )
+    # Guarded RAMS observation is separate from MAST's 180s command admission.
+    rams_guarded_wake_timeout_seconds: int = Field(
+        360,
+        ge=180,
+        le=600,
+        validation_alias=AliasChoices("RAMS_GUARDED_WAKE_TIMEOUT_SECONDS"),
+    )
     service_wake_poll_interval_seconds: float = Field(
         3.0,
         ge=1.0,
