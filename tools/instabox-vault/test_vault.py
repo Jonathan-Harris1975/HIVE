@@ -188,6 +188,11 @@ class VaultCli(unittest.TestCase):
         obj = self.object_path.name
 
         def invoke(args, data=None):
+            if args[0] == "get":
+                self.assertEqual(args, ["get", machine, "--json"])
+                self.assertIsNone(data)
+                return json.dumps({"id": machine, "free": True, "state": "running",
+                                   "desiredState": "running"}).encode()
             if args[0] == "cp":
                 private_write(Path(args[2]), (remote / obj).read_bytes())
                 return b""

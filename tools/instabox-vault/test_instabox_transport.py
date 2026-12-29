@@ -29,9 +29,21 @@ class TestCustody(unittest.TestCase):
                          size_bytes=len(self.blob))
         self.machine = "m_abcdefghijklmnop"
         self.calls = []
+        self.machine_state = {"id": self.machine, "free": True, "state": "running", "desiredState": "running"}
+        self.wake_permitted = True
 
     def invoke(self, args, payload=None):
         self.calls.append(args)
+        if args[0] == "get":
+            self.assertEqual(args, ["get", self.machine, "--json"])
+            self.assertIsNone(payload)
+            return json.dumps(self.machine_state).encode()
+        if args[0] == "wake":
+            self.assertEqual(args, ["wake", self.machine])
+            self.assertIsNone(payload)
+            if self.wake_permitted:
+                self.machine_state.update(state="running", desiredState="running")
+            return b""
         if args[0] == "cp":
             self.assertEqual(args[1], f"{self.machine}:{ib.REMOTE}/{self.filename}")
             path = Path(args[2])
@@ -54,6 +66,67 @@ class TestCustody(unittest.TestCase):
         self.assertEqual(self.action()["status"], "stored")
         self.assertEqual(self.action("restore-internal", self.restored)["status"], "restored_internal")
         self.assertEqual((self.restored / self.filename).read_bytes(), self.blob)
+
+    def test_running_machine_needs_no_wake(self):
+        self.action()
+        self.assertEqual([x[0] for x in self.calls], ["get", "exec"])
+
+    def test_idle_pause_is_woken_once_before_mutation_and_verified(self):
+        self.machine_state.update(state="paused", desiredState="paused")
+        self.action()
+        self.assertEqual([x[0] for x in self.calls], ["get", "wake", "get", "exec"])
+
+    def test_idle_pause_is_woken_once_before_restore(self):
+        self.action()
+        self.calls.clear()
+        self.machine_state.update(state="paused", desiredState="paused")
+        self.assertEqual(self.action("restore-internal", self.restored)["status"], "restored_internal")
+        self.assertEqual([x[0] for x in self.calls], ["get", "wake", "get", "cp"])
+
+    def test_manual_pause_stays_paused_even_if_wake_returns_success(self):
+        self.machine_state.update(state="paused", desiredState="paused")
+        self.wake_permitted = False
+        with self.assertRaises(ValueError):
+            self.action()
+        self.assertEqual([x[0] for x in self.calls], ["get", "wake", "get"])
+        self.assertFalse(self.remote.exists())
+
+    def test_paid_wrong_identity_and_transitional_or_stopped_machine_are_denied(self):
+        for change in ({"free": False}, {"id": "m_wrongwrongwrongwrong"},
+                       {"state": "starting"}, {"state": "stopped"},
+                       {"desiredState": "paused"}):
+            with self.subTest(change=change):
+                self.calls.clear()
+                self.machine_state = {"id": self.machine, "free": True,
+                                      "state": "running", "desiredState": "running", **change}
+                with self.assertRaises(ValueError):
+                    self.action()
+                self.assertEqual([x[0] for x in self.calls], ["get"])
+
+    def test_failed_or_timed_out_wake_never_attempts_custody(self):
+        for exc in (subprocess.CalledProcessError(5, ["wake"]),
+                    subprocess.TimeoutExpired(["wake"], 50)):
+            self.calls.clear()
+            self.machine_state.update(state="paused", desiredState="paused")
+            def failed(args, payload=None):
+                if args[0] == "wake":
+                    self.calls.append(args)
+                    raise exc
+                return self.invoke(args, payload)
+            with self.assertRaises(subprocess.SubprocessError):
+                ib.run("store", self.incoming, self.machine, json.dumps(self.meta).encode(), failed)
+            self.assertEqual([x[0] for x in self.calls], ["get", "wake"])
+            self.assertFalse(self.remote.exists())
+
+    def test_malformed_or_duplicate_state_is_denied(self):
+        for raw in (b"not-json", b'{"id":"x","id":"y"}', b"x" * 4097):
+            calls = []
+            def malformed(args, payload=None):
+                calls.append(args)
+                return raw
+            with self.assertRaises(ValueError):
+                ib.run("store", self.incoming, self.machine, json.dumps(self.meta).encode(), malformed)
+            self.assertEqual([x[0] for x in calls], ["get"])
 
     def test_digest_failure_never_invokes_provider(self):
         with self.assertRaises(ValueError):
