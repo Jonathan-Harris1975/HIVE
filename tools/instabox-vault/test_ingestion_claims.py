@@ -53,10 +53,10 @@ class Fake:
 
 
 class ClientTest(unittest.TestCase):
-    def claim(self, answer):
+    def claim(self, answer, secret="e" * 64):
         self.fake = Fake(answer)
         client = IngestionClaims(host=HOST, token="X" * 43, access_id="c" * 32 + ".access",
-                                 access_secret="e" * 64, connect=self.fake.connect)
+                                 access_secret=secret, connect=self.fake.connect)
         return client.claim(INSTANCE, JOB, 101, DIGEST, SIZE)
 
     def test_matching_canonical_receipt_only(self):
@@ -69,6 +69,19 @@ class ClientTest(unittest.TestCase):
                                           "sha256": DIGEST, "size_bytes": SIZE}))
         self.assertIn("CF-Access-Client-Id", h)
         self.assertIn("Authorization", h)
+
+    def test_current_opaque_access_secret_is_preserved_exactly(self):
+        secret = "aB_9-z" * 9
+        self.assertTrue(self.claim(Answer(), secret))
+        self.assertEqual(self.fake.calls[0][3]["CF-Access-Client-Secret"], secret)
+
+    def test_malformed_access_secret_fails_before_connection(self):
+        for secret in ("A" * 53, "A" * 55, "G" * 64, "a" * 53 + " ",
+                       "a" * 53 + "\n", "a" * 53 + ":", "a" * 53 + "/"):
+            with self.subTest(length=len(secret)):
+                with self.assertRaises(ClaimUnavailable):
+                    self.claim(Answer(), secret)
+                self.assertEqual(self.fake.calls, [])
 
     def test_denial_redirect_or_malformed_receipt_never_retried(self):
         cases = [Answer(409), Answer(302), Answer(503),

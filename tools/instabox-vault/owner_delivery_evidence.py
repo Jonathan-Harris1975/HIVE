@@ -9,7 +9,7 @@ import time
 
 from browser_approval import BrowserOwnerContext, checked_segment, InvalidApproval, MAX_PROOF
 from custody_client import fields, CustodyUnavailable
-from ingestion_claims import json_bytes
+from ingestion_claims import ACCESS_SECRET, json_bytes
 from vault import strict_json, Denied
 
 ID = re.compile(r"[0-9a-f]{32}")
@@ -20,7 +20,6 @@ HOSTS = {"delivery": re.compile(r"hive-vault-delivery-evidence" + HOST_SUFFIX),
 PATHS = {"delivery": "/v1/owner-delivery-evidence/consume",
          "provenance": "/v1/verified-ciphertext-provenance"}
 ACCESS_ID = re.compile(r"[0-9a-f]{32}\.access")
-ACCESS_SECRET = re.compile(r"[0-9a-f]{64}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,86}")
 EXPECTED = {"delivery_id", "manifest_b64", "approval_proof", "context", "custody"}
 TIMEOUT = 8.0
