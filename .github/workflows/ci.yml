@@ -224,9 +224,12 @@ jobs:
       - name: Validate private API security contract (network-isolated)
         run: |
           set -euo pipefail
-          export ADMIN_BEARER_TOKEN="$(openssl rand -hex 32)"
-          export OPS_EVENT_INGEST_TOKEN="$(openssl rand -hex 32)"
-          export AIMS_API_KEY="$(openssl rand -hex 32)"
+          fixture_admin="$(openssl rand -hex 32)"
+          fixture_ops="$(openssl rand -hex 32)"
+          fixture_aims="$(openssl rand -hex 32)"
+          export ADMIN_BEARER_TOKEN="${fixture_admin}"
+          export OPS_EVENT_INGEST_TOKEN="${fixture_ops}"
+          export AIMS_API_KEY="${fixture_aims}"
           for value in "$ADMIN_BEARER_TOKEN" "$OPS_EVENT_INGEST_TOKEN" "$AIMS_API_KEY"; do
             echo "::add-mask::$value"
           done
