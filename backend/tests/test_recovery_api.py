@@ -80,3 +80,24 @@ def test_status_selects_repository_recovery_database(monkeypatch):
     assert captured["repository"] == "MAST"
     assert result["repository"] == "MAST"
     assert result["database_name"] == "mast-autonomous-recovery"
+
+
+def test_sage_recovery_status_is_observation_only(monkeypatch):
+    class ReadyStore:
+        enabled = True
+
+        def __init__(self, settings, repository=None):
+            assert repository == "SAGE"
+
+        def query(self, sql, parameters):
+            assert sql.startswith("SELECT")
+            if "sqlite_master" in sql:
+                table = "recovery_attempts" if "recovery_attempts" in sql else "recovery_incidents"
+                return {"ok": True, "result": [{"results": [{"name": table}]}]}
+            return {"ok": True, "result": [{"results": []}]}
+
+    monkeypatch.setattr("app.api.recovery.RecoveryD1Store", ReadyStore)
+    result = recovery_status(Response(), repository="Jonathan-Harris1975/SAGE", limit=10, settings=SimpleNamespace())
+    assert result["repository"] == "SAGE"
+    assert result["database_name"] == "sage-autonomous-recovery"
+    assert result["mode"] == "observation_only"
