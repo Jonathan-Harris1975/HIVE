@@ -63,3 +63,25 @@ def test_recovery_rejects_unconfigured_repository():
     settings = Settings(D1_ENABLED=True, D1_ACCOUNT_ID="account", D1_API_KEY="token")
     with pytest.raises(ValueError, match="no configured recovery D1"):
         RecoveryD1Store(settings, repository="outside-org/repo")
+
+
+def test_sage_recovery_isolated_and_disabled_until_deployment_configured():
+    settings = Settings(D1_ENABLED=True, D1_ACCOUNT_ID="account",
+                        D1_API_KEY="token", D1_DATABASE_ID="metadata-id")
+    assert RecoveryD1Store(settings, repository="SAGE").enabled is False
+    for reserved in ("metadata-id", settings.recovery_d1_database_id):
+        conflict = settings.model_copy(update={"sage_recovery_d1_database_id": reserved})
+        assert RecoveryD1Store(conflict, repository="SAGE").enabled is False
+    from app.core.governed_repositories import DEFAULT_RECOVERY_D1_DATABASES
+    for database in DEFAULT_RECOVERY_D1_DATABASES.values():
+        conflict = settings.model_copy(update={"sage_recovery_d1_database_id": database["id"]})
+        assert RecoveryD1Store(conflict, repository="SAGE").enabled is False
+    ready = settings.model_copy(update={"sage_recovery_d1_database_id": "sage-isolated-id"})
+    store = RecoveryD1Store(ready, repository="Jonathan-Harris1975/SAGE")
+    assert store.enabled is True
+    assert store.settings.d1_database_id == "sage-isolated-id"
+    assert store.settings.d1_database_name == "sage-autonomous-recovery"
+    assert D1MetadataStore(ready).settings.d1_database_id == "metadata-id"
+    # Staging custody does not admit SAGE to privileged GitHub review or signal handling.
+    from app.core.governed_repositories import GOVERNED_REPOSITORY_IDS
+    assert "SAGE" not in GOVERNED_REPOSITORY_IDS

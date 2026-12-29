@@ -165,10 +165,11 @@ async def reply(send, status, raw, proof=None, attestation=None):
 
 
 class CryptoService:
-    def __init__(self, config, clock=time.time, *, attestor=None):
+    def __init__(self, config, clock=time.time, *, attestor=None, fence=None):
         self.config = config
         self.clock = clock
         self.attestor = attestor
+        self.fence = fence
         self.busy = False
 
     @staticmethod
@@ -200,6 +201,8 @@ class CryptoService:
         if not task.cancelled():
             task.exception()  # consume exceptions after a parent request disconnects
         self.busy = False
+        if self.fence is not None:
+            self.fence.leave("seal")
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "lifespan":
@@ -224,39 +227,47 @@ class CryptoService:
             return await reply(send, exc.code, FAIL[exc.code])
         if self.busy:
             return await reply(send, 429, FAIL[429])
+        if self.fence is not None and not self.fence.enter("seal"):
+            return await reply(send, 503, FAIL[503])
         self.busy = True
         task = None
         signed = None
         attestation = None
+        deferred = False
         try:
-            clear = await collect(receive, length)
-            if (not int(issued) <= int(self.clock()) < int(issued) + TTL
-                    or not hmac.compare_digest(gate.request_proof(job, issued, clear), proof)):
-                raise Rejected(401)
-            task = asyncio.create_task(asyncio.to_thread(
-                self.run_ingestion, gate, engine, custody, claims, job, issued, clear))
-            result, attestation = await asyncio.shield(task)
-            raw = json_bytes(result)
-            if len(raw) > MAX_MESSAGE:
-                raise ValueError("Unavailable")
-            response = 201, raw
-            signed = gate.response_proof(job, proof, raw)
-        except Rejected as exc:
-            response = exc.code, FAIL[exc.code]
-        except TimeoutError:
-            code = 408 if task is None else 503
-            response = code, FAIL[code]
-        except (OSError, ValueError, TypeError, CustodyUnavailable, ClaimUnavailable, Denied,
-                AttestationUnavailable, subprocess.SubprocessError):
-            response = 503, FAIL[503]
+            try:
+                clear = await collect(receive, length)
+                if (not int(issued) <= int(self.clock()) < int(issued) + TTL
+                        or not hmac.compare_digest(gate.request_proof(job, issued, clear), proof)):
+                    raise Rejected(401)
+                task = asyncio.create_task(asyncio.to_thread(
+                    self.run_ingestion, gate, engine, custody, claims, job, issued, clear))
+                result, attestation = await asyncio.shield(task)
+                raw = json_bytes(result)
+                if len(raw) > MAX_MESSAGE:
+                    raise ValueError("Unavailable")
+                response = 201, raw
+                signed = gate.response_proof(job, proof, raw)
+            except Rejected as exc:
+                response = exc.code, FAIL[exc.code]
+            except TimeoutError:
+                code = 408 if task is None else 503
+                response = code, FAIL[code]
+            except (OSError, ValueError, TypeError, CustodyUnavailable, ClaimUnavailable, Denied,
+                    AttestationUnavailable, subprocess.SubprocessError):
+                response = 503, FAIL[503]
+            finally:
+                if task is not None and not task.done():
+                    # A cancelled request never frees the one worker slot while its
+                    # subprocess or provider operation can still have effects.
+                    task.add_done_callback(self.clear_inflight)
+                    deferred = True
+                else:
+                    self.busy = False
+            await reply(send, *response, proof=signed, attestation=attestation if signed else None)
         finally:
-            if task is not None and not task.done():
-                # A cancelled request never frees the one worker slot while its
-                # subprocess or provider operation can still have effects.
-                task.add_done_callback(self.clear_inflight)
-            else:
-                self.busy = False
-        await reply(send, *response, proof=signed, attestation=attestation if signed else None)
+            if self.fence is not None and not deferred:
+                self.fence.leave("seal")
 
 
 def make_app(env):

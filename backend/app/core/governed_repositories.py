@@ -72,6 +72,16 @@ DEFAULT_RECOVERY_D1_DATABASES: dict[str, dict[str, str]] = {
     }
 }
 
+# SAGE recovery custody is staged separately from active release/write governance.
+# The actual isolated database identifier is deployment configuration, not public source.
+SAGE_RECOVERY_DATABASE_NAME = "sage-autonomous-recovery"
+
+def canonical_recovery_repository_id(value: str) -> str | None:
+    if value.strip().casefold() in {"sage", "jonathan-harris1975/sage"}:
+        return "SAGE"
+    return canonical_governed_repository_id(value)
+
+
 DEFAULT_GITHUB_SOURCES_JSON = json.dumps(DEFAULT_GITHUB_SOURCES, separators=(",", ":"))
 
 
