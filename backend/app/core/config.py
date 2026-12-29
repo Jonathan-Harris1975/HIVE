@@ -121,6 +121,7 @@ class Settings(BaseSettings):
     )
     hive_sage_ops_correlation_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_SAGE_OPS_CORRELATION_ENABLED"))
     hive_work_custody_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_WORK_CUSTODY_ENABLED"))
+    hive_power_custody_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_POWER_CUSTODY_ENABLED"))
     hive_work_custody_token: str = Field("", validation_alias=AliasChoices("HIVE_WORK_CUSTODY_TOKEN"))
     rams_private_mesh: bool = Field(False, validation_alias=AliasChoices("RAMS_PRIVATE_MESH"))
     rams_guarded_wake_enabled: bool = Field(False, validation_alias=AliasChoices("RAMS_GUARDED_WAKE_ENABLED"))
@@ -258,6 +259,13 @@ class Settings(BaseSettings):
         ge=15,
         le=600,
         validation_alias=AliasChoices("SERVICE_WAKE_TIMEOUT_SECONDS"),
+    )
+    # Guarded RAMS observation is separate from MAST's 180s command admission.
+    rams_guarded_wake_timeout_seconds: int = Field(
+        360,
+        ge=180,
+        le=600,
+        validation_alias=AliasChoices("RAMS_GUARDED_WAKE_TIMEOUT_SECONDS"),
     )
     service_wake_poll_interval_seconds: float = Field(
         3.0,
@@ -642,6 +650,9 @@ class Settings(BaseSettings):
     recovery_d1_database_id: str = Field(
         "bf78bd7a-e224-465a-a04e-443822204980",
         validation_alias=AliasChoices("RECOVERY_D1_DATABASE_ID"),
+    )
+    sage_recovery_d1_database_id: str = Field(
+        "", validation_alias=AliasChoices("SAGE_RECOVERY_D1_DATABASE_ID"),
     )
     d1_database_name: str = Field(
         "database-hive", validation_alias=AliasChoices("D1_DATABASE_NAME", "D1_DATABASE")

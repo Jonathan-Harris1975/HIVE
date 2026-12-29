@@ -10,7 +10,8 @@ import httpx
 from app.core.config import Settings
 from app.core.governed_repositories import (
     DEFAULT_RECOVERY_D1_DATABASES,
-    canonical_governed_repository_id,
+    SAGE_RECOVERY_DATABASE_NAME,
+    canonical_recovery_repository_id,
 )
 from app.services.autonomous_recovery_sql import CREATE_COORDINATION_SCHEMA
 
@@ -675,12 +676,24 @@ class RecoveryD1Store(D1MetadataStore):
             recovery_id = settings.recovery_d1_database_id
             database_name = DEFAULT_RECOVERY_D1_DATABASES["HIVE"]["name"]
         else:
-            repository_id = canonical_governed_repository_id(repository)
-            database = DEFAULT_RECOVERY_D1_DATABASES.get(repository_id or "")
-            if database is None:
-                raise ValueError("repository has no configured recovery D1 database")
-            recovery_id = database["id"]
-            database_name = database["name"]
+            repository_id = canonical_recovery_repository_id(repository)
+            if repository_id == "SAGE":
+                database_name = SAGE_RECOVERY_DATABASE_NAME
+                recovery_id = settings.sage_recovery_d1_database_id.strip()
+                # Never fall back to metadata storage or reuse another repository's custody.
+                reserved = {
+                    settings.d1_database_id.strip().casefold(),
+                    settings.recovery_d1_database_id.strip().casefold(),
+                    *(database["id"].casefold() for database in DEFAULT_RECOVERY_D1_DATABASES.values()),
+                }
+                if recovery_id.casefold() in reserved:
+                    recovery_id = ""
+            else:
+                database = DEFAULT_RECOVERY_D1_DATABASES.get(repository_id or "")
+                if database is None:
+                    raise ValueError("repository has no configured recovery D1 database")
+                recovery_id = database["id"]
+                database_name = database["name"]
         super().__init__(settings.model_copy(update={
             "d1_database_id": recovery_id,
             "d1_database_name": database_name,

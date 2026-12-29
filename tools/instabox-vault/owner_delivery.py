@@ -175,9 +175,10 @@ async def response(send, status, blob=None):
 
 
 class PrivateOwnerDelivery:
-    def __init__(self, config, clock=time.time):
+    def __init__(self, config, clock=time.time, *, fence=None):
         self.config = config
         self.clock = clock
+        self.fence = fence
         self.busy = False
 
     def process(self, delivery_id):
@@ -205,6 +206,8 @@ class PrivateOwnerDelivery:
         if not task.cancelled():
             task.exception()
         self.busy = False
+        if self.fence is not None:
+            self.fence.leave("owner-inbound")
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
@@ -217,6 +220,8 @@ class PrivateOwnerDelivery:
             return await response(send, exc.status)
         if self.busy:
             return await response(send, 429)
+        if self.fence is not None and not self.fence.enter("owner-inbound"):
+            return await response(send, 503)
         self.busy = True
         task = None
         sending = False
@@ -242,4 +247,6 @@ class PrivateOwnerDelivery:
                 task.add_done_callback(self.finish_cancelled)
             else:
                 self.busy = False
+                if self.fence is not None:
+                    self.fence.leave("owner-inbound")
         await response(send, status)

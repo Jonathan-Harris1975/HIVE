@@ -91,6 +91,33 @@ class TestCustody(unittest.TestCase):
         self.assertEqual([x[0] for x in self.calls], ["get", "wake", "get"])
         self.assertFalse(self.remote.exists())
 
+    def test_current_provider_suspended_state_wakes_once_before_storage_and_restore(self):
+        # Exact documented-by-live-GET fields on a naturally idle-paused free machine.
+        self.machine_state.update(state="suspended", desiredState="suspended")
+        self.assertEqual(self.action()["status"], "stored")
+        self.assertEqual([x[0] for x in self.calls], ["get", "wake", "get", "exec"])
+        self.calls.clear()
+        self.machine_state.update(state="suspended", desiredState="suspended")
+        self.assertEqual(self.action("restore-internal", self.restored)["status"], "restored_internal")
+        self.assertEqual([x[0] for x in self.calls], ["get", "wake", "get", "cp"])
+        self.assertEqual((self.restored / self.filename).read_bytes(), self.blob)
+
+    def test_manual_suspension_or_ambiguous_desired_state_never_forces_resume(self):
+        self.machine_state.update(state="suspended", desiredState="suspended")
+        self.wake_permitted = False
+        with self.assertRaises(ValueError):
+            self.action()
+        self.assertEqual([x[0] for x in self.calls], ["get", "wake", "get"])
+        self.assertFalse(self.remote.exists())
+        for desired in ("running", "stopped", "paused", None):
+            with self.subTest(desired=desired):
+                self.calls.clear()
+                self.machine_state.update(state="suspended", desiredState=desired)
+                with self.assertRaises(ValueError):
+                    self.action()
+                self.assertEqual([x[0] for x in self.calls], ["get"])
+                self.assertFalse(self.remote.exists())
+
     def test_paid_wrong_identity_and_transitional_or_stopped_machine_are_denied(self):
         for change in ({"free": False}, {"id": "m_wrongwrongwrongwrong"},
                        {"state": "starting"}, {"state": "stopped"},
