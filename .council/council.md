@@ -1,7 +1,7 @@
 # HIVE Final QA and Repository Council Prompt
 
 ## Purpose
-Run the final evidence-led QA/Council pass for **HIVE** after its allocated weekend CI and DAST phases. Judge the exact default-branch SHA and do not infer green status from older evidence.
+Run the final evidence-led QA/Council pass for **HIVE** after its allocated weekend CI and private security phase. Judge the exact default-branch SHA and do not infer green status from older evidence.
 
 ## Required evidence
 - Deterministic repository CI and `ci-gate` for the target SHA.
@@ -11,7 +11,8 @@ Run the final evidence-led QA/Council pass for **HIVE** after its allocated week
 - autofix.ci only mutates code when the repository exposes a safe native fixer.
 - Kilo is invoked only for classified repository-repairable failures; lint/format/provider/deployment plumbing must not wake Kilo.
 - No stale `.autonomy/repair-requests/` directory, stale repair carrier, duplicate repair PR or obsolete `autonomy:human-hold`.
-- OWASP ZAP DAST result for the authorised target when DAST_ENABLED=true; if disabled, report DAST_DISABLED rather than inventing a pass.
+- Exact-main CI dispatch must independently prove the isolated production-mode HTTP security contract and pinned OWASP ZAP full scan. Both named steps and nonexpired exact-run artifacts must pass; a skipped scan is not evidence.
+- Retire direct public-origin DAST only after the separate live SAGE cutover record proves authenticated UI/caller traffic, former origin denial and preserved public edge/UI DAST. Report obsolete public-origin DAST as DAST_DISABLED when disabled; never describe the fixture as live network acceptance.
 - Exact deployment verification through Koyeb production deployment watch.
 
 ## Required report

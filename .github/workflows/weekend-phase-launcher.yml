@@ -4,8 +4,6 @@ on:
   schedule:
     - cron: "30 2 * * 6"
     - cron: "30 1 * * 6"
-    - cron: "21 2 1 * *"
-    - cron: "21 1 1 * *"
   workflow_dispatch:
     inputs:
       phase:
@@ -15,7 +13,6 @@ on:
         type: choice
         options:
           - ci
-          - dast
           - council
 
 permissions:
@@ -45,7 +42,6 @@ jobs:
             phase="$MANUAL_PHASE"
             case "$phase" in
               ci) workflow="ci.yml" ;;
-              dast) workflow="dast.yml" ;;
               council) workflow="council.yml" ;;
               *) echo "::error::Unsupported phase $phase"; exit 1 ;;
             esac
@@ -56,8 +52,6 @@ jobs:
             case "${SCHEDULE_EXPR}:${london_offset}" in
               "30 1 * * 6:+0100"|"30 2 * * 6:+0000")
                 phase="ci"; workflow="ci.yml" ;;
-              "21 1 1 * *:+0100"|"21 2 1 * *:+0000")
-                phase="dast"; workflow="dast.yml" ;;
             esac
           fi
           if [ -z "$phase" ]; then
@@ -83,6 +77,6 @@ jobs:
         if: always()
         run: |
           echo "CI: Sat 02:30–Sat 04:00"
-          echo "DAST: monthly on the 1st at 02:21 Europe/London"
+          echo "Private API/ZAP security: included in the weekly CI dispatch"
           echo "Repository Council: on demand (Run workflow → phase=council)"
           echo "Weekend operating envelope: Friday 20:00 to Monday 04:00 Europe/London"

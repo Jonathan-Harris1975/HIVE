@@ -89,6 +89,36 @@ jobs:
           echo "::error::Exact-SHA CI/security evidence did not become ready."
           exit 1
 
+      - name: Require exact-SHA isolated private security evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          runs="$(gh api --paginate "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${TARGET_SHA}&event=workflow_dispatch&per_page=100" | jq -s 'map(.workflow_runs) | add')"
+          run_id="$(jq -r --arg branch "$DEFAULT_BRANCH" --arg sha "$TARGET_SHA" '
+            [.[] | select(.head_branch == $branch and .head_sha == $sha and .event == "workflow_dispatch")]
+            | sort_by(.run_number, .run_attempt) | last
+            | if .status == "completed" and .conclusion == "success" then .id else empty end' <<< "$runs")"
+          test -n "$run_id" || { echo "::error::No successful current exact-SHA private security CI dispatch."; exit 1; }
+          jobs="$(gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100&filter=latest" | jq -s 'map(.jobs) | add')"
+          jq -e '
+            [.[] | select(.name == "Docker runtime and API smoke" and .conclusion == "success")]
+            | length == 1 and all(.[];
+                ([.steps[] | select(.name == "Validate private API security contract (network-isolated)" and .conclusion == "success")] | length == 1)
+                and ([.steps[] | select(.name == "Run isolated private OWASP ZAP full scan" and .conclusion == "success")] | length == 1)
+                and ([.steps[] | select(.name == "Retain exact-SHA private OWASP ZAP evidence" and .conclusion == "success")] | length == 1)
+              )' <<< "$jobs" >/dev/null
+          artifacts="$(gh api --paginate "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100" | jq -s 'map(.artifacts) | add')"
+          jq -e --arg sha "$TARGET_SHA" '
+            ([.[] | select(.name == ("hive-private-api-security-" + $sha) and .expired == false and .size_in_bytes > 0)] | length == 1)
+            and ([.[] | select(.name == ("hive-private-zap-" + $sha) and .expired == false and .size_in_bytes > 0)] | length == 1)' <<< "$artifacts" >/dev/null
+          echo "Exact-SHA isolated HTTP contract and OWASP ZAP security evidence: run $run_id."
+          echo "This is not an assertion of live SAGE route or public-origin denial."
+
       - name: Refuse Council while autonomous repair is unresolved
         env:
           GH_TOKEN: ${{ github.token }}

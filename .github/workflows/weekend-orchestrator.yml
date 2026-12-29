@@ -1,7 +1,7 @@
 name: Weekend orchestrator
 
 # Manual proving/recovery orchestrator only.
-# Scheduled CI and DAST are owned by weekend-phase-launcher.yml.
+# Scheduled CI (including private API/ZAP evidence) is owned by weekend-phase-launcher.yml.
 # Repository Council is on demand; this orchestrator has no schedule.
 on:
   workflow_dispatch:
