@@ -7,7 +7,9 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from app.core.config import Settings, get_settings
-from app.core.governed_repositories import DEFAULT_RECOVERY_D1_DATABASES, canonical_governed_repository_id
+from app.core.governed_repositories import (
+    DEFAULT_RECOVERY_D1_DATABASES, SAGE_RECOVERY_DATABASE_NAME, canonical_recovery_repository_id,
+)
 from app.services.autonomous_recovery_diagnosis import diagnose_signal
 from app.core.security import require_admin
 from app.storage.d1 import RecoveryD1Store
@@ -33,8 +35,8 @@ def recovery_status(
 ) -> dict[str, object]:
     """Operator-readable snapshot for one repository; no credentials or raw logs."""
     response.headers["Cache-Control"] = "no-store"
-    repository_id = canonical_governed_repository_id(repository)
-    if repository_id is None or repository_id not in DEFAULT_RECOVERY_D1_DATABASES:
+    repository_id = canonical_recovery_repository_id(repository)
+    if repository_id is None or (repository_id != "SAGE" and repository_id not in DEFAULT_RECOVERY_D1_DATABASES):
         raise HTTPException(status_code=400, detail="Repository has no recovery D1 database")
     store = RecoveryD1Store(settings, repository=repository_id)
     if not store.enabled:
@@ -86,6 +88,6 @@ def recovery_status(
         }
     return {
         "ok": True, "configured": True, "schema_ready": True,
-        "repository": repository_id, "database_name": DEFAULT_RECOVERY_D1_DATABASES[repository_id]["name"],
+        "repository": repository_id, "database_name": (SAGE_RECOVERY_DATABASE_NAME if repository_id == "SAGE"\n                                                           else DEFAULT_RECOVERY_D1_DATABASES[repository_id]["name"]),
         "mode": "observation_only", "count": len(incidents), "incidents": incidents,
     }
