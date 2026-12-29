@@ -175,7 +175,13 @@ async def ensure_service_ready(
     if repo_upper not in MANAGED_SERVICES:
         raise UnknownServiceError(f"Unknown service: {repo}")
 
-    timeout = timeout_seconds if timeout_seconds is not None else settings.service_wake_timeout_seconds
+    # A guarded RAMS wake may complete after the short mailbox admission
+    # window: MAST independently reconciles its durable provider/fence intent.
+    # Keep polling authenticated readiness; never publish another request.
+    default_timeout = (settings.rams_guarded_wake_timeout_seconds
+                       if repo_upper == "RAMS" and settings.rams_guarded_wake_enabled
+                       else settings.service_wake_timeout_seconds)
+    timeout = timeout_seconds if timeout_seconds is not None else default_timeout
     interval = poll_interval_seconds if poll_interval_seconds is not None else settings.service_wake_poll_interval_seconds
     health_url = _health_url_for(settings, repo_upper)
 
