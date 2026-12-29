@@ -1,4 +1,6 @@
 import json
+import sqlite3
+from datetime import UTC, datetime, timedelta
 
 from app.core.config import Settings
 from app.services import sage_ops_correlation as correlation
@@ -15,7 +17,8 @@ def fixture(monkeypatch, *, superseded=False, invalid_role=False, event_json=Non
               "producer": "mast" if invalid_role else "aims", "state": "pending"}
     event = {"event_id": EVENT_ID, "source": "aims_runtime", "service": "AIMS"}
     row = {"id": MARKER_ID, "source_id": "AIMS", "event_row_id": EVENT_ROW,
-           "custody_json": custody_json or json.dumps(marker), "event_json": event_json or json.dumps(event)}
+           "custody_json": custody_json or json.dumps(marker), "event_json": event_json or json.dumps(event),
+           "custody_updated_at": "2026-12-28T08:00:00Z"}
     calls = []
     observations = []
 
@@ -27,7 +30,12 @@ def fixture(monkeypatch, *, superseded=False, invalid_role=False, event_json=Non
 
         def query(self, sql, params):
             calls.append((sql, params))
-            result = [row] if "SELECT c.id" in sql else [] if superseded else [{"id": MARKER_ID}]
+            if "SELECT c.id" in sql:
+                result = [row]
+            elif "WITH custody" in sql:
+                result = [{"pending": 1, "processed_total": 0, "oldest_pending_age_seconds": 3600}]
+            else:
+                result = [] if superseded else [{"id": MARKER_ID}]
             return {"ok": True, "result": [{"success": True, "results": result}]}
 
     monkeypatch.setattr(correlation, "D1MetadataStore", Store)
@@ -46,7 +54,10 @@ def enabled():
 
 def test_correlation_only_acks_exact_matched_pending_event_revision(monkeypatch):
     calls, observations = fixture(monkeypatch)
-    assert correlation.drain_pending_correlations(enabled()) == {"inspected": 1, "processed": 1, "held": 0}
+    assert correlation.drain_pending_correlations(enabled()) == {
+        "inspected": 1, "processed": 1, "held": 0, "rotated": 0,
+        "pending": 1, "processed_total": 0, "oldest_pending_age_seconds": 3600,
+    }
     assert len(observations) == 1 and observations[0]["event_id"] == EVENT_ID
     assert "metadata_json=?" in calls[1][0] and "EXISTS" in calls[1][0]
     assert calls[1][1][3] == MARKER_ID and calls[1][1][6] == EVENT_ROW
@@ -58,7 +69,7 @@ def test_superseded_or_mismatched_event_cannot_be_acknowledged(monkeypatch):
     assert len(observations) == 1
     calls, observations = fixture(monkeypatch, invalid_role=True)
     assert correlation.drain_pending_correlations(enabled())["held"] == 1
-    assert len(calls) == 1 and not observations
+    assert len(calls) == 3 and not observations
 
 
 def test_mismatched_digest_is_held(monkeypatch):
@@ -89,8 +100,11 @@ def test_actual_sage_marker_cross_language_correlation(monkeypatch):
     ordinary = '{"event_id":"fixture","occurred_at":"2026-12-28T08:00:00Z"}'
     assert ledger_event_digest(json.loads(ordinary)) != sage_event_digest(ordinary)
     calls, observations = fixture(monkeypatch, event_json=SAGE_EVENT, custody_json=SAGE_MARKER)
-    assert correlation.drain_pending_correlations(enabled()) == {"inspected": 1, "processed": 1, "held": 0}
-    assert len(observations) == 1 and len(calls) == 2
+    assert correlation.drain_pending_correlations(enabled()) == {
+        "inspected": 1, "processed": 1, "held": 0, "rotated": 0,
+        "pending": 1, "processed_total": 0, "oldest_pending_age_seconds": 3600,
+    }
+    assert len(observations) == 1 and len(calls) == 3
 
 
 def test_sage_digest_identity_and_timestamp_semantics():
@@ -105,4 +119,60 @@ def test_duplicate_key_row_is_held(monkeypatch):
     changed = SAGE_EVENT.replace('"summary":"Fixture"', '"summary":"Changed","summary":"Fixture"')
     calls, observations = fixture(monkeypatch, event_json=changed, custody_json=SAGE_MARKER)
     assert correlation.drain_pending_correlations(enabled())["held"] == 1
-    assert len(calls) == 1 and not observations
+    assert len(calls) == 3 and not observations
+
+
+def test_fair_bounded_rotation_preserves_held_evidence_and_reaches_later_valid_event(monkeypatch):
+    sql = sqlite3.connect(":memory:")
+    sql.row_factory = sqlite3.Row
+    sql.execute("""CREATE TABLE hive_ecosystem_metadata
+                (id TEXT PRIMARY KEY,lane TEXT,source_type TEXT,source_id TEXT,metadata_json TEXT,
+                 created_at TEXT,updated_at TEXT)""")
+    old = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    newer = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    held = {}
+    for ix in range(50):
+        identity = f"held:{ix:02}"
+        marker_id = "ops-event-correlation:" + identity
+        # Include invalid JSON, missing event rows and wrong digests.
+        payload = "malformed{" if ix == 0 else json.dumps({
+            "version": 1, "state": "pending", "producer": "aims",
+            "event_id": identity, "event_digest": "b" * 64, "received_at": old,
+        })
+        held[marker_id] = payload
+        sql.execute("INSERT INTO hive_ecosystem_metadata VALUES (?,?,?,?,?,?,?)",
+                    (marker_id, "ops_event_correlation", "pending_correlation", "AIMS", payload, old, old))
+    sql.execute("INSERT INTO hive_ecosystem_metadata VALUES (?,?,?,?,?,?,?)",
+                (MARKER_ID, "ops_event_correlation", "pending_correlation", "AIMS", SAGE_MARKER, newer, newer))
+    sql.execute("INSERT INTO hive_ecosystem_metadata VALUES (?,?,?,?,?,?,?)",
+                (EVENT_ROW, "ops_events", "scheduled_job_failure", "AIMS", SAGE_EVENT, newer, newer))
+    observations = []
+
+    class Store:
+        enabled = True
+
+        def __init__(self, settings):
+            pass
+
+        def query(self, statement, params):
+            rows = [dict(row) for row in sql.execute(statement, params).fetchall()]
+            return {"ok": True, "result": [{"success": True, "results": rows}]}
+
+    monkeypatch.setattr(correlation, "D1MetadataStore", Store)
+    monkeypatch.setattr(correlation, "_observe", lambda settings, event: observations.append(event) or "recorded")
+    first = correlation.drain_pending_correlations(enabled())
+    assert first["inspected"] == first["held"] == first["rotated"] == 50
+    assert first["pending"] == 51 and first["processed_total"] == 0
+    assert first["oldest_pending_age_seconds"] >= 3 * 3600 - 1
+    assert not observations
+    second = correlation.drain_pending_correlations(enabled())
+    assert second["inspected"] == 50 and second["processed"] == 1 and second["held"] == 49
+    assert second["pending"] == 50 and second["processed_total"] == 1
+    assert second["oldest_pending_age_seconds"] >= 3 * 3600 - 1
+    assert [event["event_id"] for event in observations] == [EVENT_ID]
+    for marker_id, payload in held.items():
+        row = sql.execute("SELECT metadata_json,created_at FROM hive_ecosystem_metadata WHERE id=?", (marker_id,)).fetchone()
+        assert row["metadata_json"] == payload and row["created_at"] == old
+    assert sql.execute("SELECT COUNT(*) FROM hive_ecosystem_metadata").fetchone()[0] == 52
+    assert sql.execute("SELECT metadata_json FROM hive_ecosystem_metadata WHERE id=?", (EVENT_ROW,)).fetchone()[0] == SAGE_EVENT
+    sql.close()
