@@ -180,7 +180,8 @@ async def _loop(settings: Settings) -> None:
             if settings.ops_event_ingest_enabled:
                 await asyncio.to_thread(reconcile, settings)
             if settings.hive_sage_ops_correlation_enabled:
-                await asyncio.to_thread(drain_pending_correlations, settings)
+                counts = await asyncio.to_thread(drain_pending_correlations, settings)
+                log.info("SAGE operational correlation counts: %s", counts)
             # Never release on cancellation or an unknown thread outcome.
             await finish_work(settings, lease)
         except Exception as exc:
