@@ -5,6 +5,7 @@ correlation; this code never dispatches a repair or grants execution authority.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import UTC, datetime
@@ -14,13 +15,71 @@ from app.core.config import Settings
 from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES, canonical_governed_repository_id
 from app.services.autonomous_recovery_coordinator import RecoveryCoordinator
 from app.services.autonomous_recovery_signals import correlate_failure
-from app.services.maintenance_ledger import event_digest
 from app.storage.d1 import D1MetadataStore, RecoveryD1Store
 from app.storage.r2 import R2Storage
 
 _LANE = "ops_event_correlation"
 _HASH = re.compile(r"^[a-f0-9]{64}$")
 _EVENT_ID = re.compile(r"^[A-Za-z0-9._:/+=-]{1,160}$")
+
+
+class _JSONNumber(str):
+    """Retain the ECMAScript JSON.stringify number lexeme from SAGE's stored row."""
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate SAGE event key")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str) -> Any:
+    raise ValueError("Invalid SAGE event number")
+
+
+def _js_string(value: str) -> str:
+    # JSON.stringify emits Unicode directly but escapes an isolated UTF-16
+    # surrogate. Python combines valid pairs during JSON parsing.
+    return re.sub(r"[\ud800-\udfff]", lambda m: f"\\u{ord(m.group()):04x}",
+                  json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def _canonical(value: Any) -> str:
+    if isinstance(value, _JSONNumber):
+        # SAGE persists the output of JSON.stringify, not arbitrary input JSON.
+        # Its number spelling is already ECMAScript's shortest representation;
+        # retaining it avoids Python float rounding and exponent differences.
+        return str(value)
+    if isinstance(value, str):
+        return _js_string(value)
+    if isinstance(value, list):
+        return "[" + ",".join(_canonical(item) for item in value) + "]"
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
+        return "{" + ",".join(_js_string(key) + ":" + _canonical(value[key]) for key in keys) + "}"
+    if value is None or isinstance(value, bool):
+        return json.dumps(value)
+    raise ValueError("Invalid SAGE event value")
+
+
+def sage_event_digest(event_json: str) -> str:
+    """Hash SAGE's persisted normalized JSON, matching src/ops-events.js v1.
+
+    This is deliberately not the general maintenance ledger identity hash.
+    Only the two top-level timestamps are excluded; the event ID is included.
+    Noncanonical numeric spellings in a changed row fail closed.
+    """
+    if len(event_json.encode("utf-8")) > 16384:
+        raise ValueError("Oversized SAGE event")
+    event = json.loads(event_json, parse_int=_JSONNumber, parse_float=_JSONNumber,
+                       parse_constant=_reject_constant, object_pairs_hook=_unique_object)
+    if not isinstance(event, dict):
+        raise ValueError("Invalid SAGE event envelope")
+    identity = {key: value for key, value in event.items() if key not in {"received_at", "occurred_at"}}
+    return hashlib.sha256(_canonical(identity).encode("utf-8")).hexdigest()
 
 
 def _rows(result: dict[str, object]) -> list[dict[str, Any]]:
@@ -82,7 +141,7 @@ def drain_pending_correlations(settings: Settings, *, limit: int = 50) -> dict[s
             if (marker.get("version") != 1 or marker.get("state") != "pending"
                     or not isinstance(event_id, str) or not _EVENT_ID.fullmatch(event_id)
                     or not isinstance(digest, str) or not _HASH.fullmatch(digest)
-                    or digest != event_digest(event)
+                    or digest != sage_event_digest(row["event_json"])
                     or producer not in {"aims", "mast", "github"}
                     or row["id"] != f"ops-event-correlation:{event_id}"
                     or row["event_row_id"] != f"ops-event:{event_id}"
