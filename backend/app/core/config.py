@@ -121,6 +121,7 @@ class Settings(BaseSettings):
     )
     hive_sage_ops_correlation_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_SAGE_OPS_CORRELATION_ENABLED"))
     hive_work_custody_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_WORK_CUSTODY_ENABLED"))
+    hive_power_custody_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_POWER_CUSTODY_ENABLED"))
     hive_work_custody_token: str = Field("", validation_alias=AliasChoices("HIVE_WORK_CUSTODY_TOKEN"))
     rams_private_mesh: bool = Field(False, validation_alias=AliasChoices("RAMS_PRIVATE_MESH"))
     rams_guarded_wake_enabled: bool = Field(False, validation_alias=AliasChoices("RAMS_GUARDED_WAKE_ENABLED"))
