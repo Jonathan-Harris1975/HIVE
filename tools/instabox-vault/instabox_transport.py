@@ -120,7 +120,13 @@ def ensure_ready(machine, invoke):
     # auto-paused itself. It must not override an operator pause, restart,
     # create, upgrade, change limits, or keep an idle machine online.
     machine_state = free_machine(machine, invoke)
-    if machine_state.get("state") == "paused":
+    # The current provider API reports a naturally idle-paused free
+    # sandbox as state=suspended, desiredState=suspended. The CLI calls
+    # both dispositions "paused" in its user interface. Accept only a
+    # matching known idle/paused pair; wake itself enforces the provider's
+    # distinction between automatic suspension and a manual stop/pause.
+    state, desired = machine_state.get("state"), machine_state.get("desiredState")
+    if state == desired and state in ("paused", "suspended"):
         invoke(["wake", machine])
         machine_state = free_machine(machine, invoke)
     require(machine_state.get("state") == "running" and machine_state.get("desiredState") == "running")
