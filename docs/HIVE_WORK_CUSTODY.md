@@ -89,3 +89,21 @@ correlation (never repair/approval), then updates the pending marker only
 if both exact metadata rows still match. Superseded, deleted, invalid or
 unresolved events remain held. SAGE receipt independently preserves the
 event and marker while HIVE is stopped.
+
+
+## Authenticated local boot evidence (staged off)
+
+`HIVE_POWER_CUSTODY_ENABLED=false` by default. When selected with valid existing
+backend work custody and the separate paid-authority lane inactive, the exact
+authenticated private `GET /v1/runtime/boot-custody` returns only
+`{ok:true,version:1,bootId:<32 lower-hex>,workCustodyEnabled:true,paidAuthorityInactive:true}`
+with `Cache-Control: no-store`. It never performs dependency or provider requests,
+returns no credentials or operational data, and issues no power permission.
+The process-local boot ID is the same one used in its durable work admission
+leases. The single exact GET is exempt from work admission so MAST can inspect
+a frozen boot without creating new work. Every other normal request, including
+other methods, query or alias paths, is still subject to existing work admission.
+MAST must independently verify current sole provider identity and private
+application readiness and reconcile the authoritative SAGE gate before a
+pause or release. A local boot response alone is never sufficient. Do not
+enable this stage on its own or interpret it as completed cutover.

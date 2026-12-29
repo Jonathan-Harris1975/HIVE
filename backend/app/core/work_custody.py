@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import json
+import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
@@ -26,6 +27,7 @@ _TOKEN = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
 _BOOT = uuid.uuid4().hex
 _KINDS = {"request", "ops-reconciliation"}
 _HEALTH = {"/health", "/healthz", "/livez", "/readyz"}
+BOOT_CUSTODY_PATH = "/v1/runtime/boot-custody"
 
 
 class WorkCustodyUnavailable(RuntimeError):
@@ -46,6 +48,32 @@ def _credential(settings: Settings) -> str:
     }:
         raise WorkCustodyUnavailable("HIVE work custody is not configured")
     return token
+
+
+def boot_custody_proof(settings: Settings) -> dict[str, object] | None:
+    """Return only local custody capability evidence; never provider readiness or power authority."""
+    if (
+        not settings.hive_power_custody_enabled or not settings.hive_work_custody_enabled
+        or os.environ.get("HIVE_PAID_AUTHORITY_ENABLED") == "true"
+    ):
+        return None
+    try:
+        _credential(settings)
+    except WorkCustodyUnavailable:
+        return None
+    return {
+        "ok": True, "version": 1, "bootId": _BOOT,
+        "workCustodyEnabled": True, "paidAuthorityInactive": True,
+    }
+
+
+def _exact_boot_probe(scope: Scope) -> bool:
+    # No HEAD/POST, query, alias or broader runtime-path admission exemption.
+    return (
+        scope.get("method") == "GET" and scope.get("path") == BOOT_CUSTODY_PATH
+        and scope.get("raw_path", BOOT_CUSTODY_PATH.encode()) == BOOT_CUSTODY_PATH.encode()
+        and not scope.get("query_string", b"")
+    )
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -224,7 +252,8 @@ class WorkCustodyMiddleware:
             await send({"type": "websocket.close", "code": 1013})
             return
         if (not self.settings.hive_work_custody_enabled or scope["type"] != "http"
-                or (scope.get("method") in {"GET", "HEAD"} and scope.get("path") in _HEALTH)):
+                or (scope.get("method") in {"GET", "HEAD"} and scope.get("path") in _HEALTH)
+                or (self.settings.hive_power_custody_enabled and _exact_boot_probe(scope))):
             await self.app(scope, receive, send)
             return
         try:
