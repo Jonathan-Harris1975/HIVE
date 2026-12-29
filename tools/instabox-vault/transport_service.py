@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 import instabox_transport as transport
+from lifecycle_guard import AdmissionFence, lifecycle_path, respond
 
 ROUTE = re.compile(rb"/v1/objects/([0-9a-f]{32})(/restore)?\Z")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,86}\Z")
@@ -179,12 +180,17 @@ FAIL = {
 
 
 class Service:
-    def __init__(self, cfg, adapter=invoke_adapter):
+    def __init__(self, cfg, adapter=invoke_adapter, *, fence=None):
         self.config = cfg
         self.adapter = adapter
+        self.fence = fence
         self.busy = False
 
     async def __call__(self, scope, receive, send):
+        if lifecycle_path(scope):
+            if self.fence is None:
+                return await respond(send, 404, {"status": "not_found"})
+            return await self.fence.handle(scope, receive, send, self.config is not None)
         if scope.get("type") == "lifespan":
             while True:
                 event = await receive()
@@ -208,11 +214,15 @@ class Service:
             return await send_response(send, exc.status, FAIL[exc.status])
         if self.busy:
             return await send_response(send, 429, FAIL[429])
+        if self.fence is not None and not self.fence.enter("transport"):
+            return await send_response(send, 503, FAIL[503])
         self.busy = True
         try:
             await self.request(restore, obj, sha, size, receive, send)
         finally:
             self.busy = False
+            if self.fence is not None:
+                self.fence.leave("transport")
 
     async def request(self, restore, obj, sha, size, receive, send):
         exact = {"object_id": obj, "sha256": sha, "size_bytes": size}
@@ -259,4 +269,4 @@ class Service:
 if __name__ == "transport_service":
     # Core dumps must not capture the custody credential or ciphertext.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    app = Service(Config.from_env(os.environ))
+    app = Service(Config.from_env(os.environ), fence=AdmissionFence.from_env(os.environ, "vault-transport"))

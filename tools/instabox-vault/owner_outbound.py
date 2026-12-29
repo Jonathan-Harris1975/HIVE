@@ -281,9 +281,10 @@ def post_bytes(config, work, blob, guard, deadline):
 
 class Runtime:
     def __init__(self, config, release, *, control=control_link, upload=post_bytes,
-                 clock=time.time, monotonic=time.monotonic):
+                 clock=time.time, monotonic=time.monotonic, fence=None):
         self.config = config
         self.release = release
+        self.fence = fence
         self.control = control
         self.upload = upload
         self.clock = clock
@@ -310,39 +311,47 @@ class Runtime:
     def one(self):
         if self.stop_event.is_set():
             raise RelayDenied()
-        with self.control(self.config, cancel=self.control_stop) as channel:
-            end_control = self.monotonic() + SESSION_MAX
-            while not self.stop_event.is_set() and self.monotonic() < end_control and channel.live():
-                try:
-                    frame = channel.read(timeout=1)
-                    break
-                except TimeoutError:
-                    continue
-            else:
-                return
-            work = parse_frame(frame, self.config.instance, int(self.clock()))
-            deadline = self.monotonic() + (work.expires_at - self.clock())
+        # Count the whole bounded control session, not just the upload. A
+        # draining runtime cannot accept a frame/lease via a new connection.
+        if self.fence is not None and not self.fence.enter("owner-outbound"):
+            raise RelayDenied()
+        try:
+            with self.control(self.config, cancel=self.control_stop) as channel:
+                end_control = self.monotonic() + SESSION_MAX
+                while not self.stop_event.is_set() and self.monotonic() < end_control and channel.live():
+                    try:
+                        frame = channel.read(timeout=1)
+                        break
+                    except TimeoutError:
+                        continue
+                else:
+                    return
+                work = parse_frame(frame, self.config.instance, int(self.clock()))
+                deadline = self.monotonic() + (work.expires_at - self.clock())
 
-            def command_live():
-                return (not self.stop_event.is_set() and channel.live() and self.monotonic() < deadline
-                        and self.clock() < work.expires_at and self.monotonic() < end_control)
+                def command_live():
+                    return (not self.stop_event.is_set() and channel.live() and self.monotonic() < deadline
+                            and self.clock() < work.expires_at and self.monotonic() < end_control)
 
-            if not command_live():
-                raise RelayDenied()
-            self.reserve(work)
-            blob, window = self.release(work.delivery_id)
+                if not command_live():
+                    raise RelayDenied()
+                self.reserve(work)
+                blob, window = self.release(work.delivery_id)
 
-            def transfer_live():
-                return command_live() and window.live(int(self.clock()))
+                def transfer_live():
+                    return command_live() and window.live(int(self.clock()))
 
-            if not transfer_live() or type(blob) is not bytes or not 1 <= len(blob) <= MAX_CIPHERTEXT:
-                raise RelayDenied()
-            end_transfer = min(deadline, self.monotonic() + window.ends_at - self.clock(), end_control)
-            if not math.isfinite(end_transfer) or end_transfer <= self.monotonic():
-                raise RelayDenied()
-            self.upload(self.config, work, blob, transfer_live, end_transfer)
-            # End the connection after each attempt, never retaining bytes.
-            return True
+                if not transfer_live() or type(blob) is not bytes or not 1 <= len(blob) <= MAX_CIPHERTEXT:
+                    raise RelayDenied()
+                end_transfer = min(deadline, self.monotonic() + window.ends_at - self.clock(), end_control)
+                if not math.isfinite(end_transfer) or end_transfer <= self.monotonic():
+                    raise RelayDenied()
+                self.upload(self.config, work, blob, transfer_live, end_transfer)
+                # End the connection after each attempt, never retaining bytes.
+                return True
+        finally:
+            if self.fence is not None:
+                self.fence.leave("owner-outbound")
 
     def service_loop(self):
         delay = RECONNECT_START
