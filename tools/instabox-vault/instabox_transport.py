@@ -12,8 +12,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 MAX_BYTES = 33 * 1024 * 1024
+OPERATION_SECONDS = 175
+STATUS_SECONDS = 15
+WAKE_SECONDS = 50
 REMOTE = "/data/home/.hive-gpg-vault"
 CLI = "/opt/instabox/0.8.837/instabox"
 REMOTE_PUT = """
@@ -86,19 +90,40 @@ def checked_read(path, size, expected):
     return data
 
 
+def reject_duplicate(pairs):
+    result = {}
+    for name, value in pairs:
+        require(name not in result)
+        result[name] = value
+    return result
+
+
 def receipt(raw):
-    def reject_duplicate(pairs):
-        result = {}
-        for name, value in pairs:
-            require(name not in result)
-            result[name] = value
-        return result
     doc = json.loads(raw, object_pairs_hook=reject_duplicate)
     require(isinstance(doc, dict) and doc.keys() == {"object_id", "sha256", "size_bytes"})
     id_, sha, size = doc["object_id"], doc["sha256"], doc["size_bytes"]
     require(matches(r"[a-f0-9]{32}", id_) and matches(r"[a-f0-9]{64}", sha)
             and type(size) is int and 0 < size <= MAX_BYTES)
     return id_, sha, size
+
+
+def free_machine(machine, invoke):
+    raw = invoke(["get", machine, "--json"])
+    require(type(raw) is bytes and 0 < len(raw) <= 4096)
+    doc = json.loads(raw, object_pairs_hook=reject_duplicate)
+    require(type(doc) is dict and doc.get("id") == machine and doc.get("free") is True)
+    return doc
+
+
+def ensure_ready(machine, invoke):
+    # The pinned provider CLI's wake operation only resumes a sandbox that
+    # auto-paused itself. It must not override an operator pause, restart,
+    # create, upgrade, change limits, or keep an idle machine online.
+    machine_state = free_machine(machine, invoke)
+    if machine_state.get("state") == "paused":
+        invoke(["wake", machine])
+        machine_state = free_machine(machine, invoke)
+    require(machine_state.get("state") == "running" and machine_state.get("desiredState") == "running")
 
 
 def run(direction, root, machine, raw, invoke):
@@ -109,11 +134,13 @@ def run(direction, root, machine, raw, invoke):
     target = root / file
     if direction == "store":
         data = checked_read(target, size, sha)
+        ensure_ready(machine, invoke)
         ok = invoke(["exec", machine, "--timeout", "60", "--stdin", "--",
                      "python3", "-I", "-B", "-c", REMOTE_PUT, REMOTE, file, sha, str(size)], data)
         require(ok.strip() == b"stored")
     else:
         require(direction == "restore-internal")
+        ensure_ready(machine, invoke)
         with tempfile.TemporaryDirectory(prefix=".restore-", dir=root) as tmp:
             stage = Path(tmp) / file
             invoke(["cp", f"{machine}:{REMOTE}/{file}", str(stage)])
@@ -156,12 +183,17 @@ def main():
         cap = MAX_BYTES if file_limit == resource.RLIM_INFINITY else min(file_limit, MAX_BYTES)
         resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
 
+        deadline = time.monotonic() + OPERATION_SECONDS
+
         def invoke(args, data=None):
+            remaining = deadline - time.monotonic()
+            require(remaining > 0)
+            ceiling = {"get": STATUS_SECONDS, "wake": WAKE_SECONDS}.get(args[0], OPERATION_SECONDS)
             with tempfile.TemporaryFile(dir=state) as capture:
                 subprocess.run([CLI, *args], input=data,
                                stdin=subprocess.DEVNULL if data is None else None,
                                stdout=capture, stderr=subprocess.DEVNULL,
-                               timeout=180, env=env, check=True)
+                               timeout=min(remaining, ceiling), env=env, check=True)
                 capture.seek(0)
                 report = capture.read(4097)
                 require(len(report) <= 4096)
