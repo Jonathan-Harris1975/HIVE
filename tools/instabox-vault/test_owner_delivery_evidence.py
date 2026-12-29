@@ -63,6 +63,17 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(EvidenceDenied):
             VerifiedProvenance(self.setup_client("provenance", json_bytes(dict(record, status="planned"))), ID).read(OBJECT)
 
+    def test_current_access_secret_is_accepted_without_relaxing_header_validation(self):
+        for role in ("delivery", "provenance"):
+            host = ("hive-vault-delivery-evidence" if role == "delivery"
+                    else "hive-vault-provenance") + ".example.invalid"
+            for secret in ("aB_9-z" * 9, SECRET):
+                client = MetadataClient(role, host, TOKEN, ACCESS, secret)
+                self.assertEqual(client.access_secret, secret)
+            for secret in ("A" * 53, "A" * 55, "G" * 64, "a" * 53 + "\r"):
+                with self.assertRaises(EvidenceDenied):
+                    MetadataClient(role, host, TOKEN, ACCESS, secret)
+
     def test_cross_role_hosts_denied_without_any_request(self):
         with self.assertRaises(EvidenceDenied):
             MetadataClient("delivery", "hive-vault-provenance.example.invalid", TOKEN, ACCESS, SECRET)

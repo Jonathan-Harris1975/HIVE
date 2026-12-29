@@ -9,7 +9,10 @@ ID = re.compile(r"[0-9a-f]{32}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,86}")
 HOST = re.compile(r"hive-vault-ingestion-claims\.[a-z0-9][a-z0-9-]{0,62}\.[a-z]{2,24}")
 ACCESS_ID = re.compile(r"[0-9a-f]{32}\.access")
-ACCESS_SECRET = re.compile(r"[0-9a-f]{64}")
+# Cloudflare Access issues both legacy 64-character hex credentials and
+# current 54-character URL-safe opaque credentials. No whitespace or
+# header delimiters are permitted; the provider still authenticates them.
+ACCESS_SECRET = re.compile(r"(?:[0-9a-f]{64}|[A-Za-z0-9_-]{54})")
 PATH = "/v1/ingestion-claims"
 TTL = 90
 MAX_CIPHERTEXT = 9 * 1024 * 1024
