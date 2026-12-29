@@ -15,7 +15,9 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings
+from app.core.work_custody import begin_work, finish_work
 from app.services.ops_events import normalise_ops_event
+from app.services.sage_ops_correlation import drain_pending_correlations
 from app.storage.d1 import D1MetadataStore
 
 log = logging.getLogger(__name__)
@@ -174,7 +176,13 @@ def _state(store: D1MetadataStore, status: str, counts: dict[str, int]) -> None:
 async def _loop(settings: Settings) -> None:
     while True:
         try:
-            await asyncio.to_thread(reconcile, settings)
+            lease = await begin_work(settings, "ops-reconciliation")
+            if settings.ops_event_ingest_enabled:
+                await asyncio.to_thread(reconcile, settings)
+            if settings.hive_sage_ops_correlation_enabled:
+                await asyncio.to_thread(drain_pending_correlations, settings)
+            # Never release on cancellation or an unknown thread outcome.
+            await finish_work(settings, lease)
         except Exception as exc:
             # No API response body, credential, or repository payload in logs.
             log.warning("RAMS operational alert reconciliation held: %s", type(exc).__name__)
@@ -182,7 +190,7 @@ async def _loop(settings: Settings) -> None:
 
 
 def start_ops_reconciliation(settings: Settings) -> asyncio.Task[None] | None:
-    if settings.is_dev or not settings.ops_event_ingest_enabled:
+    if settings.is_dev or not (settings.ops_event_ingest_enabled or settings.hive_sage_ops_correlation_enabled):
         return None
     return asyncio.create_task(_loop(settings))
 

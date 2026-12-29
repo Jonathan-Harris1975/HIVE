@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from app.core.config import Settings
+from app.core.work_custody import exact_terminal_metadata, require_request_scope, spawn_custodied_task
 from app.services.model_router import ModelRouter, TaskType
 from app.services.openrouter import OpenRouterClient
 from app.services.repository_learning import record_patch_outcome, update_project_dna
@@ -1600,6 +1601,7 @@ def start_improvement_job(
     execution_mode: str = "single_pass",
     max_work_passes: int | None = None,
 ) -> dict[str, Any]:
+    require_request_scope(settings)
     if not settings.repository_manager_enabled:
         raise RepositoryImprovementError("Repository Manager is disabled")
     if not settings.openrouter_api_key.strip():
@@ -1647,7 +1649,13 @@ def start_improvement_job(
         progress={"completed_work_passes": 0, "max_work_passes": requested_passes},
         ok=None,
     )
-    task = asyncio.create_task(
+    async def terminal_receipt() -> bool:
+        return await asyncio.to_thread(
+            exact_terminal_metadata, settings, f"repository-improvement:{job_id}", _IMPROVEMENT_LANE,
+            _IMPROVEMENT_SOURCE_TYPE, job_id, frozenset({"completed", "failed", "cancelled"}),
+        )
+    task = spawn_custodied_task(
+        settings,
         _run_job(
             settings,
             job_id,
@@ -1655,6 +1663,7 @@ def start_improvement_job(
             execution_mode=normalised_mode,
             max_work_passes=requested_passes,
         ),
+        terminal_receipt,
         name=f"repository-improvement-{job_id}",
     )
     with _JOB_LOCK:
