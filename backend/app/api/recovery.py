@@ -88,6 +88,7 @@ def recovery_status(
         }
     return {
         "ok": True, "configured": True, "schema_ready": True,
-        "repository": repository_id, "database_name": (SAGE_RECOVERY_DATABASE_NAME if repository_id == "SAGE"\n                                                           else DEFAULT_RECOVERY_D1_DATABASES[repository_id]["name"]),
+        "repository": repository_id, "database_name": (SAGE_RECOVERY_DATABASE_NAME if repository_id == "SAGE"
+                                                           else DEFAULT_RECOVERY_D1_DATABASES[repository_id]["name"]),
         "mode": "observation_only", "count": len(incidents), "incidents": incidents,
     }
