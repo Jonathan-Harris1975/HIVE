@@ -16,6 +16,39 @@ STORE = b"/v1/objects/" + OBJ.encode()
 RESTORE = STORE + b"/restore"
 
 
+class PackagedTransportConfig(unittest.TestCase):
+    def test_private_packaged_defaults_keep_explicit_paths_and_fail_closed(self):
+        fake = {
+            "HIVE_INSTABOX_TRANSPORT_ENABLED": "1",
+            "HIVE_VAULT_TRANSPORT_CALLER_TOKEN": "a" * 64,
+            "INSTABOX_API_KEY": "ibk_" + "b" * 32,
+            "HIVE_INSTABOX_MACHINE": "m_fixturemachine12345",
+        }
+        with tempfile.TemporaryDirectory() as container:
+            root = Path(container)
+            spool, state, cli = root / "spool", root / "state", root / "cli"
+            spool.mkdir(mode=0o700)
+            state.mkdir(mode=0o700)
+            cli.write_text("fixture")
+            cli.chmod(0o700)
+            with patch.object(service, "PACKAGED_SPOOL", str(spool)), \
+                 patch.object(service, "PACKAGED_STATE", str(state)), \
+                 patch.object(service.transport, "CLI", str(cli)):
+                config = service.Config.from_env(fake)
+                self.assertIsNotNone(config)
+                self.assertEqual((config.root, config.state), (spool, state))
+                self.assertIsNone(service.Config.from_env({**fake, "INSTABOX_API_KEY": ""}))
+                self.assertIsNone(service.Config.from_env({
+                    **fake, "HIVE_INSTABOX_TRANSPORT_HOME": str(spool)
+                }))
+                state.chmod(0o755)
+                self.assertIsNone(service.Config.from_env(fake))
+                state.chmod(0o700)
+                self.assertIsNone(service.Config.from_env({
+                    **fake, "HIVE_VAULT_TRANSPORT_SERVICE_SPOOL": str(root / "absent")
+                }))
+
+
 class TransportApp(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()

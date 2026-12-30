@@ -22,6 +22,8 @@ MAX_RESULT = 4096
 BODY_TIMEOUT = 15
 ADAPTER_TIMEOUT = 185
 RESPONSE_TIMEOUT = 15
+PACKAGED_SPOOL = "/var/lib/vault-transport/spool"
+PACKAGED_STATE = "/var/lib/vault-transport/state"
 
 
 @dataclass(frozen=True, repr=False)
@@ -44,8 +46,8 @@ class Config:
                 return None
             if not re.fullmatch(r"m_[a-z0-9]{16,50}", machine):
                 return None
-            root = transport.private_directory(Path(env["HIVE_VAULT_TRANSPORT_SERVICE_SPOOL"]))
-            state = transport.private_directory(Path(env["HIVE_INSTABOX_TRANSPORT_HOME"]))
+            root = transport.private_directory(Path(env.get("HIVE_VAULT_TRANSPORT_SERVICE_SPOOL", PACKAGED_SPOOL)))
+            state = transport.private_directory(Path(env.get("HIVE_INSTABOX_TRANSPORT_HOME", PACKAGED_STATE)))
             if root == state or root in state.parents or state in root.parents:
                 return None
             if not Path(transport.CLI).is_file() or not os.access(transport.CLI, os.X_OK):
