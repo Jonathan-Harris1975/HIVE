@@ -11,6 +11,7 @@ import json
 import os
 import re
 import urllib.parse
+import urllib.error
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,9 +27,44 @@ REF = re.compile(
 STATES = ("ALLOCATING", "STARTING", "HEALTHY", "UNHEALTHY", "STOPPING", "SLEEPING")
 
 
-def require(value: bool) -> None:
+class ObservationHeld(SelectionHeld):
+    """Only constant local diagnostic reasons, never upstream error strings."""
+
+
+def require(value: bool, reason: str) -> None:
     if not value:
-        raise SelectionHeld("immutable release observation held")
+        raise ObservationHeld(reason)
+
+
+def read_provider(get: Callable[[str], Any], path: str, stage: str) -> Any:
+    try:
+        return get(path)
+    except urllib.error.HTTPError as exc:
+        code = exc.code if exc.code in (401, 403, 404, 408, 409, 422, 429, 500, 502, 503, 504) else "other"
+        raise ObservationHeld(f"{stage}-http-{code}") from None
+    except (SelectionHeld, OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise ObservationHeld(f"{stage}-transport-or-envelope") from None
+
+
+def provider_object(payload: Any, kind: str) -> dict[str, Any]:
+    try:
+        return _object(payload, kind)
+    except (SelectionHeld, TypeError, ValueError):
+        raise ObservationHeld(f"{kind}-object-invalid") from None
+
+
+def inventory(payload: Any, stage: str) -> list[dict[str, Any]]:
+    try:
+        return _complete_list(payload, "instances")
+    except SelectionHeld:
+        raise ObservationHeld(f"{stage}-inventory-invalid") from None
+
+
+def zoned(value: Any) -> bool:
+    try:
+        return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
 
 
 def epoch(service: dict[str, Any], service_id: str) -> tuple[Any, ...]:
@@ -36,62 +72,82 @@ def epoch(service: dict[str, Any], service_id: str) -> tuple[Any, ...]:
     status = service.get("status")
     active = service.get("active_deployment_id")
     app_id = service.get("app_id")
-    require(
-        service.get("id") == service_id
-        and isinstance(deployment_id, str) and bool(UUID.fullmatch(deployment_id))
-        and isinstance(app_id, str) and bool(UUID.fullmatch(app_id))
-        and status in ("HEALTHY", "PAUSED")
-        and (active == deployment_id if status == "HEALTHY" else active in (None, "", deployment_id))
-        and isinstance(service.get("version"), str) and bool(service["version"])
-        and isinstance(service.get("updated_at"), str)
-    )
-    require(datetime.fromisoformat(service["updated_at"]).tzinfo is not None)
+    require(service.get("id") == service_id, "service-identity-mismatch")
+    require(isinstance(deployment_id, str) and bool(UUID.fullmatch(deployment_id)), "service-deployment-pin-invalid")
+    require(isinstance(app_id, str) and bool(UUID.fullmatch(app_id)), "service-app-identity-invalid")
+    require(status in ("HEALTHY", "PAUSED"), "service-state-not-stable")
+    require(active == deployment_id if status == "HEALTHY" else active in (None, "", deployment_id), "service-active-deployment-mismatch")
+    require(isinstance(service.get("version"), str) and bool(service["version"]), "service-version-invalid")
+    require(zoned(service.get("updated_at")), "service-updated-at-invalid")
     paused_at = service.get("paused_at") if status == "PAUSED" else None
     if status == "PAUSED":
-        require(isinstance(paused_at, str))
-        require(datetime.fromisoformat(paused_at).tzinfo is not None)
+        require(zoned(paused_at), "service-pause-epoch-invalid")
     state = service.get("state") or {}
-    auto = (state.get("auto_release") or {}).get("groups")
-    require(auto is None or auto == [])
-    desired = (state.get("desired_deployment") or {}).get("groups")
+    require(isinstance(state, dict), "service-state-envelope-invalid")
+    auto_state, desired_state = state.get("auto_release") or {}, state.get("desired_deployment") or {}
+    require(isinstance(auto_state, dict) and isinstance(desired_state, dict), "service-rollout-envelope-invalid")
+    auto = auto_state.get("groups")
+    require(auto is None or auto == [], "service-auto-release-unverified")
+    desired = desired_state.get("groups")
     if desired is not None:
-        require(isinstance(desired, list) and len(desired) <= 1)
-        require(all(isinstance(g, dict) and g.get("deployment_ids") == [deployment_id] for g in desired))
+        require(isinstance(desired, list) and len(desired) <= 1, "service-desired-group-count-invalid")
+        # Koyeb clears the desired deployment list on a deliberately paused
+        # service. SAGE's fixed release proof allows the empty group. Permit
+        # exactly that observed shape only with the PAUSED epoch above and the
+        # zero nonterminal service-wide instances checked below.
+        allowed_ids = ([deployment_id], []) if status == "PAUSED" else ([deployment_id],)
+        require(all(isinstance(g, dict) and g.get("deployment_ids") in allowed_ids for g in desired),
+                "service-desired-deployment-mismatch")
     return (service_id, app_id, status, deployment_id, active, paused_at,
             service["version"], service["updated_at"], desired, auto)
 
 
 def projection(deployment: dict[str, Any], service_id: str, app_id: str,
                deployment_id: str, status: str, source_sha: str, ref: str) -> dict[str, Any]:
-    require(deployment["id"] == deployment_id and deployment.get("service_id") == service_id
-            and deployment.get("app_id") == app_id)
+    require(deployment.get("id") == deployment_id and deployment.get("service_id") == service_id,
+            "deployment-identity-mismatch")
+    require(deployment.get("app_id") == app_id, "deployment-app-identity-mismatch")
     require(deployment.get("status") in
-            (("HEALTHY",) if status == "HEALTHY" else ("HEALTHY", "STOPPED", "STASHED")))
-    d = deployment["definition"]
-    require(d.get("type") == "WEB" and all(d.get(k) is None for k in ("git", "archive", "model", "database")))
-    docker = d["docker"]
-    require(docker.get("image") == ref and docker.get("privileged") is False
-            and docker.get("command") == "" and docker.get("args") == [] and docker.get("entrypoint") == []
-            and isinstance(docker.get("image_registry_secret"), str) and bool(docker["image_registry_secret"]))
+            (("HEALTHY",) if status == "HEALTHY" else ("HEALTHY", "STOPPED", "STASHED")),
+            "deployment-state-unverified")
+    d = deployment.get("definition")
+    require(isinstance(d, dict) and d.get("type") == "WEB", "deployment-definition-invalid")
+    require(all(d.get(k) is None for k in ("git", "archive", "model", "database")), "deployment-source-conflict")
+    docker = d.get("docker")
+    require(isinstance(docker, dict) and docker.get("image") == ref, "deployment-docker-ref-mismatch")
+    require(docker.get("privileged") is False and docker.get("command") == ""
+            and docker.get("args") == [] and docker.get("entrypoint") == [],
+            "deployment-docker-settings-unverified")
+    require(isinstance(docker.get("image_registry_secret"), str) and bool(docker["image_registry_secret"]),
+            "deployment-registry-binding-unverified")
     digest = ref.split("@", 1)[1]
-    require(deployment["metadata"]["docker"].get("resolved_digest") == digest)
+    metadata = deployment.get("metadata")
+    meta_docker = metadata.get("docker") if isinstance(metadata, dict) else None
+    require(isinstance(meta_docker, dict) and meta_docker.get("resolved_digest") == digest,
+            "deployment-resolved-digest-unverified")
     provisioning = deployment.get("provisioning_info") or {}
-    require(provisioning.get("sha") in (None, "", source_sha))
+    require(isinstance(provisioning, dict) and provisioning.get("sha") in (None, "", source_sha),
+            "deployment-provisioning-sha-unverified")
     reported_image = provisioning.get("image")
     if reported_image not in (None, ""):
-        require(isinstance(reported_image, str))
+        require(isinstance(reported_image, str), "deployment-provisioning-image-invalid")
         match = re.search(r"(?:^|@)(sha256:[a-f0-9]{64})$", reported_image)
-        require(match is not None and match.group(1) == digest)
-    require(d["regions"] == ["fra"])
-    require(len(d["instance_types"]) == len(d["scalings"]) == 1)
-    instance, scale = d["instance_types"][0], d["scalings"][0]
-    require(instance.get("type") in ("eco-small", "eSmall"))
-    require(type(scale.get("min")) is int and type(scale.get("max")) is int
-            and scale["min"] == scale["max"] == 1)
+        require(match is not None and match.group(1) == digest, "deployment-provisioning-digest-unverified")
+    require(d.get("regions") == ["fra"], "deployment-region-unverified")
+    instances, scales = d.get("instance_types"), d.get("scalings")
+    require(isinstance(instances, list) and isinstance(scales, list)
+            and len(instances) == len(scales) == 1, "deployment-compute-count-unverified")
+    instance, scale = instances[0], scales[0]
+    require(isinstance(instance, dict) and instance.get("type") in ("eco-small", "eSmall"),
+            "deployment-compute-type-unverified")
+    require(isinstance(scale, dict) and type(scale.get("min")) is int and type(scale.get("max")) is int
+            and scale["min"] == scale["max"] == 1, "deployment-scaling-unverified")
     for obj in (instance, scale):
-        require(obj.get("scopes") in (None, [], ["region:fra"]))
-    require(len(d["ports"]) == 1 and d["ports"][0].get("port") == 8000
-            and d["ports"][0].get("protocol") == "tcp" and d.get("routes") in (None, []))
+        require(obj.get("scopes") in (None, [], ["region:fra"]), "deployment-compute-scope-unverified")
+    ports = d.get("ports")
+    require(isinstance(ports, list) and len(ports) == 1 and isinstance(ports[0], dict)
+            and ports[0].get("port") == 8000 and ports[0].get("protocol") == "tcp", "deployment-private-port-unverified")
+    require(d.get("routes") in (None, []), "deployment-private-routes-unverified")
     # This is the same fixed non-secret projection order as SAGE. Never hash raw
     # provider definition, env values, tokens, registry secret names or build logs.
     return {
@@ -109,10 +165,12 @@ def projection(deployment: dict[str, Any], service_id: str, app_id: str,
 
 def observe(service_id: str, source_sha: str, ref: str, expected_sha: str, *,
             get: Callable[[str], Any], observed_at: str) -> dict[str, Any]:
-    require(bool(UUID.fullmatch(service_id)) and bool(SHA.fullmatch(source_sha))
-            and bool(SHA.fullmatch(expected_sha)) and bool(REF.fullmatch(ref)))
+    require(bool(UUID.fullmatch(service_id)), "config-service-identity-invalid")
+    require(bool(SHA.fullmatch(source_sha)), "config-source-sha-invalid")
+    require(bool(SHA.fullmatch(expected_sha)), "config-expected-sha-invalid")
+    require(bool(REF.fullmatch(ref)), "config-docker-ref-invalid")
     path = f"/v1/services/{service_id}"
-    first = epoch(_object(get(path), "service"), service_id)
+    first = epoch(provider_object(read_provider(get, path, "service-read"), "service"), service_id)
     _, app_id, status, deployment_id, *_ = first
     dep_path = f"/v1/deployments/{deployment_id}"
     q = urllib.parse.urlencode([
@@ -128,25 +186,27 @@ def observe(service_id: str, source_sha: str, ref: str, expected_sha: str, *,
     })
 
     def read() -> tuple[dict[str, Any], list[str]]:
-        p = projection(_object(get(dep_path), "deployment"), service_id, app_id,
+        p = projection(provider_object(read_provider(get, dep_path, "deployment-read"), "deployment"), service_id, app_id,
                        deployment_id, status, source_sha, ref)
-        rows = _complete_list(get(all_path), "instances")
+        rows = inventory(read_provider(get, all_path, "service-instances-read"), "service")
         require(all(row.get("service_id") == service_id and row.get("app_id") == app_id
-                    and row.get("status") in STATES for row in rows))
+                    and row.get("status") in STATES for row in rows), "service-instance-identity-or-state-unverified")
         if status == "PAUSED":
-            require(not rows)
+            require(not rows, "paused-service-has-active-instances")
         else:
-            require(len(rows) == 1 and rows[0].get("status") == "HEALTHY")
+            require(len(rows) == 1 and rows[0].get("status") == "HEALTHY", "healthy-service-instance-count-unverified")
             # Documented deployment filter proves membership, not the provider's
             # disclaimed xyz_deployment_id field.
-            exact = _complete_list(get(exact_path), "instances")
+            exact = inventory(read_provider(get, exact_path, "deployment-instances-read"), "deployment")
             require(len(exact) == 1 and exact[0].get("id") == rows[0]["id"]
                     and exact[0].get("app_id") == app_id and exact[0].get("service_id") == service_id
-                    and exact[0].get("status") == "HEALTHY")
+                    and exact[0].get("status") == "HEALTHY", "deployment-instance-membership-unverified")
         return p, [row["id"] for row in rows]
 
     a, b = read(), read()
-    require(a == b and first == epoch(_object(get(path), "service"), service_id))
+    require(a == b, "deployment-or-instance-epoch-changed")
+    require(first == epoch(provider_object(read_provider(get, path, "service-reread"), "service"), service_id),
+            "service-epoch-changed")
     provider_hash = hashlib.sha256(
         json.dumps(a[0], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -167,19 +227,23 @@ def observe(service_id: str, source_sha: str, ref: str, expected_sha: str, *,
 
 def main() -> int:
     try:
-        require(os.getenv("HIVE_RUNTIME_RELEASE_MODE") == "immutable")
-        token = os.environ["KOYEB_TOKEN"].strip()
-        require(bool(token))
+        require(os.getenv("HIVE_RUNTIME_RELEASE_MODE") == "immutable", "config-mode-invalid")
+        token = os.getenv("KOYEB_TOKEN", "").strip()
+        require(bool(token), "config-provider-token-missing")
         result = observe(
-            os.environ["KOYEB_SERVICE"].strip(), os.environ["HIVE_RUNTIME_IMAGE_SOURCE_SHA"].strip(),
-            os.environ["HIVE_RUNTIME_IMAGE_REF"].strip(), os.environ["EXPECTED_DEPLOYMENT_SHA"].strip(),
+            os.getenv("KOYEB_SERVICE", "").strip(), os.getenv("HIVE_RUNTIME_IMAGE_SOURCE_SHA", "").strip(),
+            os.getenv("HIVE_RUNTIME_IMAGE_REF", "").strip(), os.getenv("EXPECTED_DEPLOYMENT_SHA", "").strip(),
             get=lambda path: provider_get(path, token), observed_at=datetime.now(UTC).isoformat(),
         )
         Path("immutable-runtime-observation.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, sort_keys=True))
         return 0
+    except ObservationHeld as exc:
+        # All ObservationHeld reasons are generated locally from constant labels
+        # and the bounded HTTP-status allowlist; never forward provider messages.
+        print(json.dumps({"event": "hive.immutable-provider-observation.held", "reason": str(exc)}))
+        return 1
     except (SelectionHeld, OSError, ValueError, TypeError, KeyError, AttributeError):
-        # Provider errors may contain private definitions or tokens.
         print('{"event":"hive.immutable-provider-observation.held","reason":"exact-provider-evidence-unverified"}')
         return 1
 

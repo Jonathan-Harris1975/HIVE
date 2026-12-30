@@ -1,7 +1,11 @@
 import copy
+import io
 import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
-from observe_koyeb_immutable_release import observe
+from observe_koyeb_immutable_release import observe, main, ObservationHeld
 from select_verified_koyeb_instance import SelectionHeld
 
 SID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -89,6 +93,27 @@ class ImmutableObservationTests(unittest.TestCase):
         self.assertEqual(paused["activeInstances"], 0)
         self.assertEqual(paused["providerReleaseHash"], ready["providerReleaseHash"])
 
+    def test_provider_paused_empty_desired_group_is_neutral(self):
+        p = FixedProvider("PAUSED")
+        p.service["state"]["desired_deployment"]["groups"] = [{"name": "default", "deployment_ids": []}]
+        result = self.verify(p, expected="c" * 40)
+        self.assertEqual(result["state"], "head-not-promoted")
+        self.assertEqual(result["providerState"], "PAUSED")
+        self.assertEqual(result["activeInstances"], 0)
+        self.assertFalse(result["sageGateVerified"])
+        # Empty groups cannot conceal live/foreign/duplicate deployments.
+        for status, ids in [("HEALTHY", []), ("PAUSED", ["55555555-5555-5555-5555-555555555555"]),
+                            ("PAUSED", [DEP, DEP]), ("PAUSED", None)]:
+            p = FixedProvider(status)
+            p.service["state"]["desired_deployment"]["groups"] = [{"deployment_ids": ids}]
+            with self.assertRaisesRegex(ObservationHeld, "^service-desired-deployment-mismatch$"):
+                self.verify(p)
+        p = FixedProvider("PAUSED")
+        p.service["state"]["desired_deployment"]["groups"] = [{"deployment_ids": []}]
+        p.instances = copy.deepcopy(FixedProvider().instances)
+        with self.assertRaisesRegex(ObservationHeld, "^paused-service-has-active-instances$"):
+            self.verify(p)
+
     def test_conflicting_digest(self):
         p = FixedProvider()
         p.deployment["metadata"]["docker"]["resolved_digest"] = "sha256:" + "d" * 64
@@ -143,6 +168,47 @@ class ImmutableObservationTests(unittest.TestCase):
             with self.assertRaises(SelectionHeld):
                 self.verify(p, **kwargs)
             self.assertFalse(p.calls)
+
+    def test_diagnostics_never_emit_provider_data(self):
+        def denied(path):
+            raise HTTPError("https://provider.example/private-fixture", 403, "fixture-private-message", {}, None)
+        with self.assertRaisesRegex(ObservationHeld, "^service-read-http-403$"):
+            observe(SID, SHA, REF, SHA, get=denied, observed_at=AT)
+        env = {"HIVE_RUNTIME_RELEASE_MODE": "immutable", "KOYEB_SERVICE": SID,
+               "KOYEB_TOKEN": "fixture-private-token", "HIVE_RUNTIME_IMAGE_SOURCE_SHA": SHA,
+               "HIVE_RUNTIME_IMAGE_REF": REF, "EXPECTED_DEPLOYMENT_SHA": SHA}
+        output = io.StringIO()
+        with patch.dict("os.environ", env, clear=True), patch("observe_koyeb_immutable_release.provider_get", side_effect=lambda path, token: denied(path)), redirect_stdout(output):
+            self.assertEqual(main(), 1)
+        printed = output.getvalue()
+        self.assertIn("service-read-http-403", printed)
+        for private in (SID, SHA, REF, "fixture-private-token", "fixture-private-message", "provider.example"):
+            self.assertNotIn(private, printed)
+
+    def test_diagnostic_stages_remain_fail_closed(self):
+        cases = [
+            ("service-version-invalid", lambda p: p.service.pop("version")),
+            ("service-app-identity-invalid", lambda p: p.service.pop("app_id")),
+            ("service-state-not-stable", lambda p: p.service.update(status="UPDATING")),
+            ("service-desired-deployment-mismatch", lambda p: p.service["state"]["desired_deployment"]["groups"][0].update(deployment_ids=[])),
+            ("deployment-app-identity-mismatch", lambda p: p.deployment.pop("app_id")),
+            ("deployment-resolved-digest-unverified", lambda p: p.deployment["metadata"]["docker"].update(resolved_digest="conflict")),
+            ("deployment-private-routes-unverified", lambda p: p.deployment["definition"].update(routes=[{"port": 8000, "path": "/"}])),
+            ("deployment-instance-membership-unverified", lambda p: setattr(p, "bad_membership", True)),
+            ("service-epoch-changed", lambda p: setattr(p, "drift", True)),
+        ]
+        for reason, mutate in cases:
+            with self.subTest(reason=reason):
+                p = FixedProvider()
+                mutate(p)
+                with self.assertRaisesRegex(ObservationHeld, "^" + reason + "$"):
+                    self.verify(p)
+
+    def test_config_diagnostic_does_not_contact_provider(self):
+        p = FixedProvider()
+        with self.assertRaisesRegex(ObservationHeld, "^config-service-identity-invalid$"):
+            self.verify(p, service_id="fixture-service-name")
+        self.assertFalse(p.calls)
 
 if __name__ == "__main__":
     unittest.main()
