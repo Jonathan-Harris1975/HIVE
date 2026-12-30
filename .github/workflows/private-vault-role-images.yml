@@ -47,9 +47,8 @@ jobs:
           test "$SOURCE_SHA" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(gh api --method GET "/repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$SOURCE_SHA"
-          gh api --method GET "/repos/$GITHUB_REPOSITORY/actions/runs" \
-            -f head_sha="$SOURCE_SHA" -f event=push -f per_page=100 > "$RUNNER_TEMP/vault-source-runs.json"
-          python3 -B tools/instabox-vault/deployment/verify_role_release.py gates "$SOURCE_SHA" < "$RUNNER_TEMP/vault-source-runs.json"
+          bash tools/instabox-vault/deployment/collect_role_release_evidence.sh \
+            "$SOURCE_SHA" "$RUNNER_TEMP/vault-source-evidence"
           python3 scripts/secret_scan.py "$GITHUB_WORKSPACE"
           python3 -B tools/instabox-vault/deployment/test_verify_role_release.py
           mkdir -m 0700 "$RUNNER_TEMP/vault-role-context" "$RUNNER_TEMP/vault-role-local-docker"
@@ -114,13 +113,15 @@ jobs:
           done
           test "$verified" = true
 
-      - name: Reconfirm the reviewed current main immediately before publication
+      - name: Reconfirm reviewed SHA and latest successful gate attempts before publication
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          test "$(gh api --method GET "/repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$SOURCE_SHA"
+          bash tools/instabox-vault/deployment/collect_role_release_evidence.sh \
+            "$SOURCE_SHA" "$RUNNER_TEMP/vault-source-evidence-recheck"
+          cmp "$RUNNER_TEMP/vault-source-evidence/selected.json" "$RUNNER_TEMP/vault-source-evidence-recheck/selected.json"
 
       - name: Publish private roles and independently verify both digest pulls
         env:
