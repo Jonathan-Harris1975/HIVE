@@ -1,0 +1,166 @@
+name: Build verified private HIVE image
+
+# Registry publication is deliberately separate from Koyeb deployment.
+# Only an explicit exact-source dispatch on protected main can publish.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact reviewed HIVE main commit with successful push CI and security checks
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: hive-private-image-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: hive-private-registry
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      REGISTRY_IMAGE: registry.gitlab.com/jh-vault-infrastructure/hive-runtime
+    steps:
+      - name: Checkout protected main without retained credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require actual successful exact main source CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git cat-file -e "$SOURCE_SHA^{commit}"
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          gh api --method GET "/repos/$GITHUB_REPOSITORY/actions/runs" \
+            -f head_sha="$SOURCE_SHA" -f event=push -f per_page=100 > "$RUNNER_TEMP/hive-source-runs.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          data = json.loads((Path(os.environ["RUNNER_TEMP"]) / "hive-source-runs.json").read_text())
+          assert 1 <= data["total_count"] <= 100
+          expected = {"CI", "CodeQL", "Security and repository quality", "Item 6 hardening"}
+          runs = {}
+          for run in data["workflow_runs"]:
+              if run["name"] not in expected:
+                  continue
+              assert run["head_sha"] == os.environ["SOURCE_SHA"]
+              assert run["event"] == "push" and run["head_branch"] == "main"
+              order = (run["run_number"], run["run_attempt"])
+              prior = runs.get(run["name"])
+              if prior is None or order > prior[0]:
+                  runs[run["name"]] = (order, run)
+          assert set(runs) == expected
+          assert all(r["status"] == "completed" and r["conclusion"] == "success" for _, r in runs.values())
+          print("Exact main source gates verified.")
+          PY
+          mkdir "$RUNNER_TEMP/hive-context"
+          git archive "$SOURCE_SHA" | tar -xf - -C "$RUNNER_TEMP/hive-context"
+
+      - name: Secret scan and exact production Docker build
+        shell: bash
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/hive-context"
+          python3 "$context/scripts/secret_scan.py" "$context"
+          docker build --platform linux/amd64 --target runtime \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t hive-immutable:verified "$context"
+          test "$(docker image inspect hive-immutable:verified --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$SOURCE_SHA"
+          docker run --rm --network none --entrypoint python hive-immutable:verified -c 'import os,sys; assert os.getuid()!=0; assert sys.version_info >= (3,14)'
+          docker run --rm --network none --entrypoint node hive-immutable:verified --version
+          docker run --rm --network none --entrypoint npm hive-immutable:verified --version
+
+      - name: Scan the exact built image before registry access
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/hive-context"
+          python3 scripts/install_ci_tools.py trivy
+          .ci-tools/bin/trivy image --scanners vuln --severity HIGH,CRITICAL \
+            --ignore-unfixed --exit-code 1 --no-progress hive-immutable:verified
+
+      - name: Probe the actual image in a network-isolated fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture_admin="$(openssl rand -hex 32)"
+          echo "::add-mask::$fixture_admin"
+          export ADMIN_BEARER_TOKEN="$fixture_admin"
+          docker run -d --name hive-immutable-fixture --network none \
+            -e APP_ENV=test -e HIVE_PRODUCTION_ENV_FILE=/dev/null \
+            -e ADMIN_BEARER_TOKEN -e DATABASE_ENABLED=false -e D1_ENABLED=false \
+            -e VECTORIZE_ENABLED=false -e EMBEDDINGS_ENABLED=false -e AI_SEARCH_ENABLED=false \
+            -e ALLOWED_HOSTS=127.0.0.1,localhost hive-immutable:verified >/dev/null
+          trap 'docker rm -f hive-immutable-fixture >/dev/null 2>&1 || true' EXIT
+          started=false
+          for _ in {1..45}; do
+            if docker exec hive-immutable-fixture python -c 'import urllib.request; assert urllib.request.urlopen("http://127.0.0.1:8080/livez",timeout=2).status==200' 2>/dev/null; then
+              started=true
+              break
+            fi
+            sleep 1
+          done
+          test "$started" = true
+          docker exec hive-immutable-fixture python -c 'import json,urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:8080/health",timeout=3));assert d["ok"] is True and d["app"]=="HIVE"'
+
+      - name: Push only the verified image and confirm immutable manifest
+        env:
+          PUSH_USER: ${{ secrets.HIVE_REGISTRY_PUSH_USER }}
+          PUSH_TOKEN: ${{ secrets.HIVE_REGISTRY_PUSH_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$PUSH_USER" && test -n "$PUSH_TOKEN"
+          export DOCKER_CONFIG="$RUNNER_TEMP/hive-registry-docker"
+          mkdir -m 0700 "$DOCKER_CONFIG"
+          trap 'docker logout registry.gitlab.com >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$PUSH_TOKEN" | docker login registry.gitlab.com -u "$PUSH_USER" --password-stdin >/dev/null
+          tag="sha-$SOURCE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          ref="$REGISTRY_IMAGE:$tag"
+          original_id="$(docker image inspect hive-immutable:verified --format '{{.Id}}')"
+          docker tag hive-immutable:verified "$ref"
+          docker push "$ref" > "$RUNNER_TEMP/hive-push-result.txt"
+          digest="$(sed -nE 's/.*digest: (sha256:[a-f0-9]{64}) size: .*/\1/p' "$RUNNER_TEMP/hive-push-result.txt")"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          pinned="$REGISTRY_IMAGE@$digest"
+          docker pull --platform linux/amd64 "$pinned" >/dev/null
+          test "$(docker image inspect "$pinned" --format '{{.Id}}')" = "$original_id"
+          test "$(docker image inspect "$pinned" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$SOURCE_SHA"
+          printf 'Source SHA: %s\n\nVerified manifest digest: %s\n' "$SOURCE_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          python3 - "$digest" "$original_id" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          data = {
+              "version": 1,
+              "sourceSha": os.environ["SOURCE_SHA"],
+              "manifestDigest": sys.argv[1],
+              "imageConfigDigest": sys.argv[2],
+              "runId": os.environ["GITHUB_RUN_ID"],
+              "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "platform": "linux/amd64",
+              "securityGatePassed": True,
+              "privatePullVerified": True,
+          }
+          (Path(os.environ["RUNNER_TEMP"]) / "hive-image-receipt.json").write_text(json.dumps(data, indent=2) + "\n")
+          PY
+
+      - name: Retain metadata-only immutable image receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hive-immutable-image-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/hive-image-receipt.json
+          if-no-files-found: error
+          retention-days: 30
