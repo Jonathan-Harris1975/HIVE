@@ -16,7 +16,7 @@ import uuid
 from datetime import UTC, datetime
 
 from lifecycle_peer import PeerProbeDenied, peer_request
-from work_custody import ENABLE as WORK_FLAG, CustodyDenied, ROLES, Work, WorkCustody
+from work_custody import ENABLE as WORK_FLAG, OWNER_FLAG, CustodyDenied, ROLES, Work, WorkCustody
 
 FLAG = "HIVE_VAULT_LIFECYCLE_ENABLED"
 CREDENTIAL = "HIVE_VAULT_LIFECYCLE_TOKEN"
@@ -28,6 +28,7 @@ LANES = {"seal", "owner-inbound", "owner-outbound", "transport"}
 PAIR = ROOT + b"/pair-readiness"
 PEER = ROOT + b"/peer-proof"
 PROOF = re.compile(ROOT + rb"/pair-proof/([0-9a-f]{32})\Z")
+BOOT_PROOF = re.compile(ROOT + rb"/boot-custody-proof/([0-9a-f]{32})\Z")
 PROOF_FIELDS = {"requestId", "transportBootId", "cryptoBootId", "proofId"}
 REQUEST_FIELDS = PROOF_FIELDS - {"proofId"}
 PEER_FIELDS = PROOF_FIELDS | {"issuedAt"}
@@ -41,7 +42,7 @@ class AdmissionFence:
     """Atomic gate shared between async HTTP requests and the relay thread."""
 
     def __init__(self, service, credential, *, peer_credential=None, peer_client=peer_request, wall=time.time, monotonic=time.monotonic,
-                 work_custody=None, durable_required=False):
+                 work_custody=None, durable_required=False, owner_receipts=False):
         if service not in {"vault-crypto", "vault-transport"}:
             raise ValueError("Invalid service")
         self.service = service
@@ -60,12 +61,14 @@ class AdmissionFence:
         self._work_custody = work_custody
         self._durable_required = durable_required or work_custody is not None
         self._admitted = {}
+        self.owner_receipts = owner_receipts
 
     @classmethod
     def from_env(cls, env, service):
         value = env.get(FLAG, "0")
         selected = env.get(WORK_FLAG, "0")
-        if value == "0" and selected == "0":
+        owner = env.get(OWNER_FLAG, "0")
+        if value == "0" and selected == "0" and owner == "0":
             return None
         credential = env.get(CREDENTIAL, "")
         # Malformed selection or shared/missing credential leaves admission
@@ -85,8 +88,11 @@ class AdmissionFence:
                 work_custody = WorkCustody.from_env(env, service)
             except CustodyDenied:
                 pass  # opted-in malformed configuration stays closed
+        if owner != "0" and (owner != "1" or selected != "1" or service != "vault-crypto"):
+            credential = None
+            work_custody = None
         return cls(service, credential, peer_credential=peer, work_custody=work_custody,
-                   durable_required=selected != "0")
+                   durable_required=selected != "0" or owner != "0", owner_receipts=owner != "0")
 
     def enter(self, lane):
         with self._lock:
@@ -102,13 +108,23 @@ class AdmissionFence:
                 raise RuntimeError("Admission accounting mismatch")
             self._active[lane] -= 1
 
-    def admit(self, lane):
+    def owner_ready(self):
+        with self._lock:
+            return self.owner_receipts and self._open and self._work_custody is not None
+
+    def admit(self, lane, delivery=None):
         """Reserve locally before durable admission; an ambiguous begin never runs data work."""
         with self._lock:
             if (lane not in ROLES[self.service] or not self._open
                     or (self._durable_required and self._work_custody is None)):
                 return None
-            work = Work(self.service, lane, self.boot_id, self._intent, uuid.uuid4().hex)
+            if lane in {"owner-inbound", "owner-outbound"}:
+                if self.owner_receipts != (delivery is not None) or (delivery is not None and
+                        (type(delivery) is not str or not IDENTITY.fullmatch(delivery))):
+                    return None
+            elif delivery is not None:
+                return None
+            work = Work(self.service, lane, self.boot_id, self._intent, uuid.uuid4().hex, delivery)
             self._active[lane] += 1
             self._admitted[work.work] = work
         try:
@@ -136,9 +152,9 @@ class AdmissionFence:
         finally:
             self.leave(work.lane)
 
-    async def admit_async(self, lane):
+    async def admit_async(self, lane, delivery=None):
         # Hold local reservation through the worker even if the caller cancels.
-        task = asyncio.create_task(asyncio.to_thread(self.admit, lane))
+        task = asyncio.create_task(asyncio.to_thread(self.admit, lane, delivery))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -259,14 +275,33 @@ class AdmissionFence:
         # The controller independently reads precisely this transport receipt.
         return {**proof, "schema": "vault-private-readiness/v1"}
 
+    def boot_custody_proof(self, request_id, configured):
+        # Read-only snapshot, signed by this role's work authority key, not
+        # the requesting lifecycle control key. SAGE owns the one-use nonce.
+        with self._lock:
+            if (not self.credential or self._work_custody is None or configured is not True
+                    or self._open or sum(self._active.values()) != 0
+                    or not IDENTITY.fullmatch(request_id)
+                    or self._phase not in {"boot_closed", "drain"}
+                    or (self._phase == "boot_closed" and self._intent is not None)
+                    or (self._phase == "drain" and (not self._intent or not IDENTITY.fullmatch(self._intent)))):
+                return None
+            document = {"version": 1, "role": self.service, "requestId": request_id,
+                        "bootId": self.boot_id, "localIntentId": self._intent, "phase": self._phase,
+                        "admission": "closed", "configured": True, "active": 0,
+                        "observedAt": datetime.fromtimestamp(self._wall(), UTC).isoformat(
+                            timespec="milliseconds").replace("+00:00", "Z")}
+            return {**document, "proof": self._work_custody.sign_boot_proof(document)}
+
     async def handle(self, scope, receive, send, configured):
         """Exact private route; separate peer scope, no file/provider operations."""
         path, method = scope.get("raw_path"), scope.get("method")
         proof_match = PROOF.fullmatch(path or b"") if self.service == "vault-transport" and method == "GET" else None
         peer_route = self.service == "vault-transport" and path == PEER and method == "POST"
         pair_route = self.service == "vault-crypto" and path == PAIR and method == "POST"
+        boot_match = BOOT_PROOF.fullmatch(path or b"") if method == "GET" else None
         normal = (path, method) in {(ROOT, "GET"), (ROOT + b"/open", "POST"), (ROOT + b"/drain", "POST")}
-        if scope.get("root_path") or scope.get("query_string") or not (normal or peer_route or pair_route or proof_match):
+        if scope.get("root_path") or scope.get("query_string") or not (normal or peer_route or pair_route or proof_match or boot_match):
             return await respond(send, 404, {"status": "not_found"})
         credential = self.peer_credential if peer_route else self.credential
         if not credential or not self.credential or ((pair_route or proof_match) and not self.peer_credential):
@@ -279,6 +314,9 @@ class AdmissionFence:
                 k in {b"transfer-encoding", b"content-encoding"} or k == b"content-length" and v != b"0"
                 for k, v in headers):
             return await respond(send, 400, {"status": "invalid_request"})
+        if boot_match:
+            proof = self.boot_custody_proof(boot_match[1].decode("ascii"), configured)
+            return await respond(send, 200 if proof else 409, proof or {"status": "proof_unavailable"})
         if proof_match:
             proof = self.read_peer_proof(proof_match[1].decode("ascii"), configured)
             return await respond(send, 200 if proof else 409, proof or {"status": "proof_unavailable"})
