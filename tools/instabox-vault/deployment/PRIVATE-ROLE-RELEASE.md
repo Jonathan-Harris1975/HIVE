@@ -9,11 +9,19 @@ the existing GitLab project is still private and the two registry paths
 inherit that access restriction, existing storage allowance is adequate and
 the exact protected current main SHA is approved for publication.
 
-It requires successful push CI, CodeQL, Security and repository quality,
+It requires successful exact-main CI, CodeQL, Security and repository quality,
 Item 6 hardening, Private vault package and synthetic contracts, and Private
-GnuPG runner tests on that exact SHA. Vault-specific jobs are path-triggered:
-an unrelated main revision with missing role CI is intentionally not eligible.
-Do not relax the gate or substitute evidence from another revision.
+GnuPG runner tests on that exact SHA. A protected main push or authenticated
+owner / GitHub Actions bot dispatch may supply the matching workflow evidence.
+The two Vault-specific fixture workflows also accept explicit protected-main
+dispatches with the exact `source_sha` input. They do not publish or deploy.
+Evidence binds each fixed workflow ID and file, same repository identity,
+SHA and main branch, trusted dispatch actor and triggering actor, latest
+run/attempt across both events, and successful executed gate jobs. A missing,
+skipped, wrong-identity or failed latest gate is not eligible. All selected
+gate attempts are rechecked immediately before registry login; a changed
+attempt requires a fresh reviewed publication. Do not substitute evidence
+from another revision or a pull request.
 
 | Role registry path under `hive-runtime` | Docker target |
 | --- | --- |

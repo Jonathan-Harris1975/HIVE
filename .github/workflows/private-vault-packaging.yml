@@ -10,12 +10,25 @@ on:
     paths:
       - 'tools/instabox-vault/**'
       - '.github/workflows/private-vault-packaging.yml'
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact reviewed protected main SHA for fixture-only evidence
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   synthetic:
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      (github.repository == 'Jonathan-Harris1975/HIVE' &&
+       github.ref == 'refs/heads/main' && github.ref_protected &&
+       inputs.source_sha == github.sha &&
+       (github.actor_id == '205491236' || github.actor_id == '41898282') &&
+       github.triggering_actor == github.actor)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -57,6 +70,13 @@ jobs:
           PYTHONPATH="$RUNNER_TEMP/vault-owner-ws" python3 -B test_owner_outbound.py
 
   images:
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      (github.repository == 'Jonathan-Harris1975/HIVE' &&
+       github.ref == 'refs/heads/main' && github.ref_protected &&
+       inputs.source_sha == github.sha &&
+       (github.actor_id == '205491236' || github.actor_id == '41898282') &&
+       github.triggering_actor == github.actor)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
