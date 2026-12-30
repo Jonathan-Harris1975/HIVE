@@ -239,7 +239,8 @@ def test_multi_bucket_enabled_accepts_shared_write_credentials_in_production() -
     from app.core.production import build_readiness_report
 
     settings = _settings(
-        app_env="production",
+        app_env="production", rams_private_mesh=True,
+        rams_base_url="http://rams.static-helaina.internal:8000",
         admin_bearer_token="x" * 40,
         cors_origins=["https://hive-ui.pages.dev"],
         openrouter_api_key="test",

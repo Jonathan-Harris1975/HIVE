@@ -9,7 +9,8 @@ from app.services import dependency_readiness
 
 def test_production_readiness_accepts_required_operational_r2_lanes() -> None:
     settings = Settings(
-        APP_ENV="production",
+        APP_ENV="production", RAMS_PRIVATE_MESH=True,
+        RAMS_BASE_URL="http://rams.static-helaina.internal:8000",
         ADMIN_BEARER_TOKEN="x" * 48,
         CORS_ORIGINS="https://hive.jonathan-harris.online",
         ALLOWED_HOSTS="hive-api.example",
@@ -39,7 +40,8 @@ def test_dependency_readiness_probes_only_required_storage_lanes(
     monkeypatch,
 ) -> None:
     settings = Settings(
-        APP_ENV="production",
+        APP_ENV="production", RAMS_PRIVATE_MESH=True,
+        RAMS_BASE_URL="http://rams.static-helaina.internal:8000",
         ADMIN_BEARER_TOKEN="x" * 48,
         CORS_ORIGINS="https://hive.jonathan-harris.online",
         ALLOWED_HOSTS="hive-api.example",

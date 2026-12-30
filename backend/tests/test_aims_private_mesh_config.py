@@ -55,7 +55,8 @@ def test_private_health_redirect_is_denied_without_credential_forwarding():
 
 
 def test_private_policy_stays_off_without_a_bearer():
-    settings = Settings(_env_file=None, APP_ENV="production", aims_private_mesh=True, aims_base_url=MESH, aims_api_key="")
+    settings = Settings(_env_file=None, APP_ENV="production", RAMS_PRIVATE_MESH=True,
+        RAMS_BASE_URL="http://rams.static-helaina.internal:8000", aims_private_mesh=True, aims_base_url=MESH, aims_api_key="")
     result = asyncio.run(read_restricted_workspace_status(settings))
     assert result["enabled"] is False
 
@@ -83,12 +84,14 @@ def test_private_policy_exact_auth_and_path(monkeypatch):
         return original_client(transport=httpx.MockTransport(send), **kwargs)
 
     monkeypatch.setattr(restricted_workspace.httpx, "AsyncClient", factory)
-    settings = Settings(_env_file=None, APP_ENV="production", aims_private_mesh=True,
+    settings = Settings(_env_file=None, APP_ENV="production", RAMS_PRIVATE_MESH=True,
+        RAMS_BASE_URL="http://rams.static-helaina.internal:8000", aims_private_mesh=True,
                         aims_base_url=MESH, aims_api_key="synthetic")
     assert asyncio.run(read_restricted_workspace_status(settings)) == expected
     assert len(observed) == 1
     assert str(observed[0].url) == MESH + "/ops/restricted-workspace/capability"
     assert observed[0].headers["authorization"] == "Bearer synthetic"
-    legacy = Settings(_env_file=None, APP_ENV="production", aims_base_url=MESH, aims_api_key="synthetic")
+    legacy = Settings(_env_file=None, APP_ENV="production", RAMS_PRIVATE_MESH=True,
+        RAMS_BASE_URL="http://rams.static-helaina.internal:8000", aims_base_url=MESH, aims_api_key="synthetic")
     assert asyncio.run(read_restricted_workspace_status(legacy))["reason"] == "policy_unavailable"
     assert len(observed) == 1

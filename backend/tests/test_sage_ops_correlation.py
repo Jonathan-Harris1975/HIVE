@@ -176,3 +176,47 @@ def test_fair_bounded_rotation_preserves_held_evidence_and_reaches_later_valid_e
     assert sql.execute("SELECT COUNT(*) FROM hive_ecosystem_metadata").fetchone()[0] == 52
     assert sql.execute("SELECT metadata_json FROM hive_ecosystem_metadata WHERE id=?", (EVENT_ROW,)).fetchone()[0] == SAGE_EVENT
     sql.close()
+
+
+def test_exact_rams_custody_is_observation_only_and_wrong_scope_is_held(monkeypatch):
+    sql = sqlite3.connect(":memory:")
+    sql.row_factory = sqlite3.Row
+    sql.execute("""CREATE TABLE hive_ecosystem_metadata
+                (id TEXT PRIMARY KEY,lane TEXT,source_type TEXT,source_id TEXT,metadata_json TEXT,
+                 created_at TEXT,updated_at TEXT)""")
+    now = datetime.now(UTC).isoformat()
+    observations = []
+    for ix, (source, service, environment, event_type) in enumerate((
+        ("rams_runtime", "RAMS", "production", "audit_bucket_verification_failed"),
+        ("github_actions", "RAMS", "production", "audit_bucket_verification_failed"),
+        ("rams_runtime", "AIMS", "production", "audit_bucket_verification_failed"),
+        ("rams_runtime", "RAMS", "production", "other"),
+        ("rams_runtime", "RAMS", "development", "audit_bucket_verification_failed"),
+    )):
+        event_id = f"rams:r2-verification:2026-12-30T00:10:0{ix}+00:00"
+        event = {"event_id": event_id, "source": source, "service": service,
+                 "environment": environment, "event_type": event_type}
+        raw = json.dumps(event)
+        marker = json.dumps({"version": 1, "state": "pending", "producer": "rams",
+                             "event_id": event_id, "event_digest": sage_event_digest(raw)})
+        sql.execute("INSERT INTO hive_ecosystem_metadata VALUES (?,?,?,?,?,?,?)",
+                    ("ops-event-correlation:" + event_id, "ops_event_correlation", "pending_correlation", service,
+                     marker, now, now))
+        sql.execute("INSERT INTO hive_ecosystem_metadata VALUES (?,?,?,?,?,?,?)",
+                    ("ops-event:" + event_id, "ops_events", event_type, service, raw, now, now))
+
+    class Store:
+        enabled = True
+        def __init__(self, settings):
+            pass
+        def query(self, statement, params):
+            rows = [dict(row) for row in sql.execute(statement, params).fetchall()]
+            return {"ok": True, "result": [{"success": True, "results": rows}]}
+
+    monkeypatch.setattr(correlation, "D1MetadataStore", Store)
+    monkeypatch.setattr(correlation, "_observe", lambda settings, event: observations.append(event) or "signal_not_eligible")
+    result = correlation.drain_pending_correlations(enabled())
+    assert result["processed"] == 1 and result["held"] == 4
+    assert len(observations) == 1 and observations[0]["service"] == "RAMS"
+    assert sql.execute("SELECT COUNT(*) FROM hive_ecosystem_metadata WHERE lane='ops_events'").fetchone()[0] == 5
+    sql.close()

@@ -189,7 +189,7 @@ def drain_pending_correlations(settings: Settings, *, limit: int = 50) -> dict[s
                     or not isinstance(event_id, str) or not _EVENT_ID.fullmatch(event_id)
                     or not isinstance(digest, str) or not _HASH.fullmatch(digest)
                     or digest != sage_event_digest(row["event_json"])
-                    or producer not in {"aims", "mast", "github"}
+                    or producer not in {"aims", "mast", "github", "rams"}
                     or row["id"] != f"ops-event-correlation:{event_id}"
                     or row["event_row_id"] != f"ops-event:{event_id}"
                     or event.get("event_id") != event_id or event.get("service") != row["source_id"]):
@@ -197,6 +197,10 @@ def drain_pending_correlations(settings: Settings, *, limit: int = 50) -> dict[s
             source = str(event.get("source") or "").lower()
             if ((producer == "aims" and source != "aims_runtime")
                     or (producer == "mast" and source != "mast_runtime")
+                    or (producer == "rams" and (source != "rams_runtime" or event.get("service") != "RAMS"
+                         or event.get("environment") != "production"
+                         or event.get("event_type") != "audit_bucket_verification_failed"
+                         or not re.fullmatch(r"rams:r2-verification:[A-Za-z0-9._:/+=-]{1,139}", event_id)))
                     or (producer == "github" and source not in {
                         "github", "github_actions", "koyeb", "koyeb_deployment_watcher", "cloudflare", "hive",
                     })):

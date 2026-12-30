@@ -47,3 +47,26 @@ def test_rams_health_redirect_cannot_pass_or_forward_credentials():
         assert observed == ["rams.fixture-app.internal", "rams.fixture-app.internal"]
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("overrides", [
+    {}, {"rams_base_url": "https://static-helaina-jonathanharris-6df5d241.koyeb.app"},
+    {"rams_private_mesh": False},
+    {"rams_private_mesh": False, "rams_base_url": "https://untrusted.example"},
+    {"rams_private_mesh": True, "rams_base_url": MESH},
+])
+def test_production_rejects_missing_or_inexact_selection(overrides):
+    with pytest.raises(ValidationError, match="Production RAMS"):
+        Settings(_env_file=None, APP_ENV="production", **overrides)
+
+
+def test_production_exact_private_or_explicit_exact_rollback():
+    private = "http://rams.static-helaina.internal:8000"
+    rollback = "https://static-helaina-jonathanharris-6df5d241.koyeb.app"
+    for mesh, origin in ((True, private), (False, rollback)):
+        settings = Settings(_env_file=None, APP_ENV="production", rams_private_mesh=mesh, rams_base_url=origin)
+        assert settings.rams_health_url == origin + "/livez"
+        assert settings.rams_readiness_url == origin + "/readiness"
+    with pytest.raises(ValidationError, match="RAMS rollback conflicts"):
+        Settings(_env_file=None, APP_ENV="production", rams_private_mesh=False, rams_base_url=rollback,
+                 rams_health_url="https://untrusted.example/livez")

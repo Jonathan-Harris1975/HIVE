@@ -351,8 +351,10 @@ jobs:
       - name: Report failed repair handoff to HIVE operations inbox
         if: ${{ failure() && steps.repair.outcome == 'failure' }}
         env:
-          OPS_ALERT_WEBHOOK_URL: ${{ secrets.OPS_ALERT_WEBHOOK_URL }}
-          OPS_ALERT_WEBHOOK_TOKEN: ${{ secrets.OPS_ALERT_WEBHOOK_TOKEN }}
+          OPS_EVENT_GITHUB_SAGE_ENABLED: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED || 'false' }}
+          OPS_EVENT_GITHUB_TOKEN: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED == 'true' && secrets.OPS_EVENT_GITHUB_TOKEN || '' }}
+          OPS_ALERT_WEBHOOK_URL: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED != 'true' && (secrets.OPS_ALERT_WEBHOOK_URL) || '' }}
+          OPS_ALERT_WEBHOOK_TOKEN: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED != 'true' && (secrets.OPS_ALERT_WEBHOOK_TOKEN) || '' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_WORKFLOW: ${{ github.workflow }}
           GITHUB_RUN_ID: ${{ github.run_id }}

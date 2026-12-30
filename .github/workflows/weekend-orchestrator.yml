@@ -1,7 +1,7 @@
 name: Weekend orchestrator
 
 # Manual proving/recovery orchestrator only.
-# Scheduled CI and DAST are owned by weekend-phase-launcher.yml.
+# Scheduled CI (including private API/ZAP evidence) is owned by weekend-phase-launcher.yml.
 # Repository Council is on demand; this orchestrator has no schedule.
 on:
   workflow_dispatch:
@@ -130,8 +130,10 @@ jobs:
         if: always() && steps.guard.outputs.run == 'true' && steps.orchestrate.outcome == 'failure'
         continue-on-error: true
         env:
-          OPS_ALERT_WEBHOOK_URL: ${{ vars.OPS_ALERT_WEBHOOK_URL || secrets.OPS_ALERT_WEBHOOK_URL || 'https://hive.jonathan-harris.online/v1/ops/events' }}
-          OPS_ALERT_WEBHOOK_TOKEN: ${{ secrets.OPS_ALERT_WEBHOOK_TOKEN || secrets.OPS_EVENT_INGEST_TOKEN }}
+          OPS_EVENT_GITHUB_SAGE_ENABLED: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED || 'false' }}
+          OPS_EVENT_GITHUB_TOKEN: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED == 'true' && secrets.OPS_EVENT_GITHUB_TOKEN || '' }}
+          OPS_ALERT_WEBHOOK_URL: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED != 'true' && (vars.OPS_ALERT_WEBHOOK_URL || secrets.OPS_ALERT_WEBHOOK_URL || 'https://hive.jonathan-harris.online/v1/ops/events') || '' }}
+          OPS_ALERT_WEBHOOK_TOKEN: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED != 'true' && (secrets.OPS_ALERT_WEBHOOK_TOKEN || secrets.OPS_EVENT_INGEST_TOKEN) || '' }}
           EXIT_CODE: ${{ steps.orchestrate.outputs.exit_code }}
         run: >-
           python scripts/ops_notify.py

@@ -38,7 +38,8 @@ class _Chunks(httpx.AsyncByteStream):
 
 def _settings(**kwargs) -> Settings:
     values = {
-        "app_env": "production",
+        "app_env": "production", "rams_private_mesh": True,
+        "rams_base_url": "http://rams.static-helaina.internal:8000",
         "admin_bearer_token": _OWNER,
         "hive_chat_tavily_enabled": "true",
         "hive_chat_tavily_api_key": _KEY,

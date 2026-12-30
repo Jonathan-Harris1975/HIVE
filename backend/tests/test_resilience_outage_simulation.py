@@ -109,7 +109,8 @@ async def test_mast_probe_not_configured_when_urls_missing() -> None:
 
 def _production_settings_with_r2_lane(**overrides: object) -> Settings:
     values: dict[str, object] = {
-        "APP_ENV": "production",
+        "APP_ENV": "production", "RAMS_PRIVATE_MESH": True,
+        "RAMS_BASE_URL": "http://rams.static-helaina.internal:8000",
         "APP_VERSION": "test-production",
         "ADMIN_BEARER_TOKEN": "a" * 48,
         "CORS_ORIGINS": "https://hive-ui.pages.dev",

@@ -16,14 +16,26 @@ def test_every_weekend_phase_cron_has_a_dst_resolver_arm() -> None:
     assert scheduled == routed
 
 
-def test_dast_schedule_resolves_to_0221_london_in_both_dst_states() -> None:
-    """The UTC cron arms must resolve to one 02:21 Europe/London wall-clock slot."""
+def test_obsolete_public_dast_schedule_is_retired_and_private_scan_moves_into_ci() -> None:
     workflow = LAUNCHER.read_text(encoding="utf-8")
+    assert '21 1 1 * *' not in workflow
+    assert '21 2 1 * *' not in workflow
+    assert 'workflow="dast.yml"' not in workflow
+    assert "Private API/ZAP security: included in the weekly CI dispatch" in workflow
 
-    assert '- cron: "21 1 1 * *"' in workflow
-    assert '- cron: "21 2 1 * *"' in workflow
-    assert '"21 1 1 * *:+0100"|"21 2 1 * *:+0000"' in workflow
-    assert "DAST: monthly on the 1st at 02:21 Europe/London" in workflow
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "Validate private API security contract (network-isolated)" in ci
+    assert "Run isolated private OWASP ZAP full scan" in ci
+    assert "--network none" in ci
+    assert "--network container:hive-private-security-fixture" in ci
+    assert "zap-full-scan.py -t http://127.0.0.1:8080" in ci
+    assert "github.event_name == 'workflow_dispatch'" in ci
+    assert "hive-private-zap-" in ci
+
+    council = (ROOT / ".github/workflows/council.yml").read_text(encoding="utf-8")
+    assert 'Require exact-SHA isolated private security evidence' in council
+    assert 'and .conclusion == "success"' in council
+    assert 'hive-private-api-security-' in council and 'hive-private-zap-' in council
 
 
 def test_trusted_weekend_sweeps_keep_two_reconciliation_slots_per_hour() -> None:

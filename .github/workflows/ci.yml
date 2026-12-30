@@ -221,6 +221,88 @@ jobs:
           assert 'model_registry' in runtime
           assert 'providers' in runtime
           PY2
+      - name: Validate private API security contract (network-isolated)
+        run: |
+          set -euo pipefail
+          fixture_admin="$(openssl rand -hex 32)"
+          fixture_ops="$(openssl rand -hex 32)"
+          fixture_aims="$(openssl rand -hex 32)"
+          export ADMIN_BEARER_TOKEN="${fixture_admin}"
+          export OPS_EVENT_INGEST_TOKEN="${fixture_ops}"
+          export AIMS_API_KEY="${fixture_aims}"
+          for value in "$ADMIN_BEARER_TOKEN" "$OPS_EVENT_INGEST_TOKEN" "$AIMS_API_KEY"; do
+            echo "::add-mask::$value"
+          done
+          # No host port, no external network, no production credentials or providers.
+          docker run -d --name hive-private-security-fixture --network none \
+            -e APP_ENV=production -e HIVE_PRIVATE_SECURITY_FIXTURE=true \
+            -e HIVE_PRODUCTION_ENV_FILE=/dev/null -e WEB_CONCURRENCY=1 \
+            -e RAMS_PRIVATE_MESH=true -e RAMS_BASE_URL=http://rams.static-helaina.internal:8000 \
+            -e ADMIN_BEARER_TOKEN -e OPS_EVENT_INGEST_TOKEN -e AIMS_API_KEY \
+            -e ALLOWED_HOSTS=127.0.0.1,localhost \
+            -e CORS_ORIGINS=https://fixture.invalid \
+            -e OPS_EVENT_INGEST_ENABLED=true \
+            -e MAX_UPLOAD_BYTES=1024 -e MAX_REQUEST_BODY_BYTES=65536 \
+            -e PRODUCTION_REQUIRE_OPENROUTER=false -e PRODUCTION_REQUIRE_R2=false \
+            -e PRODUCTION_REQUIRE_DATABASE=false -e DATABASE_ENABLED=false \
+            -e D1_ENABLED=false -e VECTORIZE_ENABLED=false -e EMBEDDINGS_ENABLED=false \
+            -e AI_SEARCH_ENABLED=false -e REPO_HEALTH_ENABLED=false \
+            -e R2_MULTI_BUCKET_READ_ENABLED=false -e R2_MULTI_BUCKET_WRITE_ENABLED=false \
+            -e READINESS_DEPENDENCY_PROBES_ENABLED=false -e HEADROOM_ENABLED=false \
+            -e API_DOCS_ENABLED=false -e HIVE_PAID_AUTHORITY_ENABLED=false \
+            -e REPOSITORY_GITHUB_REFRESH_ENABLED=false -e GITHUB_RISK_APPROVALS_ENABLED=false \
+            hive:ci
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' hive-private-security-fixture)" = none
+          test -z "$(docker port hive-private-security-fixture)"
+          docker exec hive-private-security-fixture python /app/scripts/private_api_security_gate.py \
+            | tee hive-private-api-security.json
+
+      - name: Run isolated private OWASP ZAP full scan
+        # Weekly CI dispatch supplies full private DAST coverage without a second
+        # cron. This candidate branch also proves the actual scanner before merge.
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'dot/hive-private-sage-retirement-29dec')
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' hive-private-security-fixture)" = none
+          test -z "$(docker port hive-private-security-fixture)"
+          mkdir -p hive-private-zap
+          chmod a+w hive-private-zap
+          # The scanner shares ONLY the isolated fixture's loopback namespace.
+          # It has no authentication credential or external network.
+          timeout 14m docker run --rm --network container:hive-private-security-fixture \
+            -v "$PWD/hive-private-zap:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c \
+            zap-full-scan.py -t http://127.0.0.1:8080 -I -m 2 -T 5 \
+            -z '-config scanner.maxScanDurationInMins=10' \
+            -J report.json -r report.html
+          test -s hive-private-zap/report.json
+
+      - name: Remove the disposable private API fixture
+        if: always()
+        run: |
+          if docker container inspect hive-private-security-fixture >/dev/null 2>&1; then
+            docker rm -f hive-private-security-fixture
+          fi
+
+      - name: Retain exact-SHA private API security contract
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hive-private-api-security-${{ github.sha }}
+          path: hive-private-api-security.json
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Retain exact-SHA private OWASP ZAP evidence
+        if: always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'dot/hive-private-sage-retirement-29dec'))
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hive-private-zap-${{ github.sha }}
+          path: hive-private-zap/
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Install pinned Trivy CLI
         run: python scripts/install_ci_tools.py trivy
       - name: Scan built production image for fixable high-severity vulnerabilities
@@ -260,8 +342,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Send redacted HIVE operational event
         env:
-          OPS_ALERT_WEBHOOK_URL: ${{ vars.OPS_ALERT_WEBHOOK_URL || secrets.OPS_ALERT_WEBHOOK_URL || 'https://hive.jonathan-harris.online/v1/ops/events' }}
-          OPS_ALERT_WEBHOOK_TOKEN: ${{ secrets.OPS_ALERT_WEBHOOK_TOKEN || secrets.OPS_EVENT_INGEST_TOKEN }}
+          OPS_EVENT_GITHUB_SAGE_ENABLED: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED || 'false' }}
+          OPS_EVENT_GITHUB_TOKEN: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED == 'true' && secrets.OPS_EVENT_GITHUB_TOKEN || '' }}
+          OPS_ALERT_WEBHOOK_URL: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED != 'true' && (vars.OPS_ALERT_WEBHOOK_URL || secrets.OPS_ALERT_WEBHOOK_URL || 'https://hive.jonathan-harris.online/v1/ops/events') || '' }}
+          OPS_ALERT_WEBHOOK_TOKEN: ${{ vars.OPS_EVENT_GITHUB_SAGE_ENABLED != 'true' && (secrets.OPS_ALERT_WEBHOOK_TOKEN || secrets.OPS_EVENT_INGEST_TOKEN) || '' }}
         run: >-
           python scripts/ops_notify.py
           --service HIVE
