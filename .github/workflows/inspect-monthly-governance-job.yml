@@ -16,7 +16,7 @@ jobs:
     if: github.ref == 'refs/heads/bit/private-governance-receipt-proof-20261230' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 3
-    environment: production
+    environment: hive-governance-receipt-proof
     permissions:
       contents: read
       id-token: write
