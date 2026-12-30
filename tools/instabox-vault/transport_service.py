@@ -214,15 +214,24 @@ class Service:
             return await send_response(send, exc.status, FAIL[exc.status])
         if self.busy:
             return await send_response(send, 429, FAIL[429])
-        if self.fence is not None and not self.fence.enter("transport"):
-            return await send_response(send, 503, FAIL[503])
         self.busy = True
+        work = None
         try:
-            await self.request(restore, obj, sha, size, receive, send)
+            if self.fence is not None:
+                work = await self.fence.admit_async("transport")
+                if work is None:
+                    self.busy = False
+                    return await send_response(send, 503, FAIL[503])
+        except BaseException:
+            self.busy = False
+            raise
+        terminal = None
+        try:
+            terminal = await self.request(restore, obj, sha, size, receive, send)
         finally:
             self.busy = False
             if self.fence is not None:
-                self.fence.leave("transport")
+                await self.fence.settle_async(work, terminal)
 
     async def request(self, restore, obj, sha, size, receive, send):
         exact = {"object_id": obj, "sha256": sha, "size_bytes": size}
@@ -264,6 +273,7 @@ class Service:
             response = (503, FAIL[503])
         async with asyncio.timeout(RESPONSE_TIMEOUT):
             await send_response(send, *response)
+        return "confirmed" if response[0] == 200 else "no_effect" if step == "body" else None
 
 
 if __name__ == "transport_service":

@@ -202,12 +202,12 @@ class PrivateOwnerDelivery:
                                       restore_ciphertext=cfg.custody.restore, consume_claim=cfg.consume_claim,
                                       clock=self.clock)
 
-    def finish_cancelled(self, task):
+    def finish_cancelled(self, task, work):
         if not task.cancelled():
             task.exception()
         self.busy = False
         if self.fence is not None:
-            self.fence.leave("owner-inbound")
+            self.fence.settle(work)
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
@@ -220,13 +220,23 @@ class PrivateOwnerDelivery:
             return await response(send, exc.status)
         if self.busy:
             return await response(send, 429)
-        if self.fence is not None and not self.fence.enter("owner-inbound"):
-            return await response(send, 503)
         self.busy = True
+        work = None
+        try:
+            if self.fence is not None:
+                work = await self.fence.admit_async("owner-inbound")
+                if work is None:
+                    self.busy = False
+                    return await response(send, 503)
+        except BaseException:
+            self.busy = False
+            raise
+        terminal = "no_effect"
         task = None
         sending = False
         try:
             delivery_id = await request_id(receive, length)
+            terminal = None  # evidence/grant consumption may have remote effects
             task = asyncio.create_task(asyncio.to_thread(self.process, delivery_id))
             blob, window = await asyncio.shield(task)
             if not window.live(int(self.clock())):
@@ -244,9 +254,10 @@ class PrivateOwnerDelivery:
             status = 503
         finally:
             if task is not None and not task.done():
-                task.add_done_callback(self.finish_cancelled)
+                task.add_done_callback(lambda done: self.finish_cancelled(done, work))
             else:
                 self.busy = False
                 if self.fence is not None:
-                    self.fence.leave("owner-inbound")
+                    await self.fence.settle_async(work, terminal)
+                    # Successful local send is not a durable browser receipt.
         await response(send, status)

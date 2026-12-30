@@ -313,7 +313,8 @@ class Runtime:
             raise RelayDenied()
         # Count the whole bounded control session, not just the upload. A
         # draining runtime cannot accept a frame/lease via a new connection.
-        if self.fence is not None and not self.fence.enter("owner-outbound"):
+        admission = self.fence.admit("owner-outbound") if self.fence is not None else None
+        if self.fence is not None and admission is None:
             raise RelayDenied()
         try:
             with self.control(self.config, cancel=self.control_stop) as channel:
@@ -351,7 +352,10 @@ class Runtime:
                 return True
         finally:
             if self.fence is not None:
-                self.fence.leave("owner-outbound")
+                # A no-frame disconnect/timeout or handoff ACK is not proof
+                # that the remote lease/browser operation is terminal. Hold
+                # durable work until an independent exact reconciliation.
+                self.fence.settle(admission)
 
     def service_loop(self):
         delay = RECONNECT_START

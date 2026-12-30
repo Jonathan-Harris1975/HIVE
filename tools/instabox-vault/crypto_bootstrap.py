@@ -229,6 +229,22 @@ def clean_env(env, pub, sec):
         fail()
     if sage == "1":
         eligible |= {SAGE_ENABLE, SAGE_TOKEN}
+    lifecycle = env.get("HIVE_VAULT_LIFECYCLE_ENABLED", "0")
+    durable = env.get("HIVE_VAULT_WORK_CUSTODY_ENABLED", "0")
+    if lifecycle != "0" or durable != "0":
+        # Preserve selection (including malformed flags) so runtime fails closed,
+        # rather than silently starting an unguarded child after bootstrap.
+        eligible |= {"HIVE_VAULT_LIFECYCLE_ENABLED", "HIVE_VAULT_LIFECYCLE_TOKEN",
+                     "HIVE_VAULT_PEER_PROBE_TOKEN", "HIVE_VAULT_WORK_CUSTODY_ENABLED"}
+        if durable != "0":
+            eligible |= {"HIVE_VAULT_WORK_CUSTODY_TOKEN"}
+        # Check segregation in the original supervisor environment before
+        # filtering unprojected credentials could hide an unsafe reuse.
+        for key in ("HIVE_VAULT_LIFECYCLE_TOKEN", "HIVE_VAULT_PEER_PROBE_TOKEN", "HIVE_VAULT_WORK_CUSTODY_TOKEN"):
+            value = env.get(key)
+            if value and any(other != key and other.endswith(("_TOKEN", "_HMAC", "_SECRET", "_API_KEY"))
+                             and candidate == value for other, candidate in env.items()):
+                fail()
     if inbound == "1":
         eligible |= OWNER_COMMON_ENV | OWNER_INBOUND_ENV
     elif outbound == "1":

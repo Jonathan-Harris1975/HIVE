@@ -16,6 +16,7 @@ import uuid
 from datetime import UTC, datetime
 
 from lifecycle_peer import PeerProbeDenied, peer_request
+from work_custody import ENABLE as WORK_FLAG, CustodyDenied, ROLES, Work, WorkCustody
 
 FLAG = "HIVE_VAULT_LIFECYCLE_ENABLED"
 CREDENTIAL = "HIVE_VAULT_LIFECYCLE_TOKEN"
@@ -39,7 +40,8 @@ PROOF_LIMIT = 128
 class AdmissionFence:
     """Atomic gate shared between async HTTP requests and the relay thread."""
 
-    def __init__(self, service, credential, *, peer_credential=None, peer_client=peer_request, wall=time.time, monotonic=time.monotonic):
+    def __init__(self, service, credential, *, peer_credential=None, peer_client=peer_request, wall=time.time, monotonic=time.monotonic,
+                 work_custody=None, durable_required=False):
         if service not in {"vault-crypto", "vault-transport"}:
             raise ValueError("Invalid service")
         self.service = service
@@ -55,11 +57,15 @@ class AdmissionFence:
         self._phase = "boot_closed"
         self._intent = None
         self._active = {lane: 0 for lane in LANES}
+        self._work_custody = work_custody
+        self._durable_required = durable_required or work_custody is not None
+        self._admitted = {}
 
     @classmethod
     def from_env(cls, env, service):
         value = env.get(FLAG, "0")
-        if value == "0":
+        selected = env.get(WORK_FLAG, "0")
+        if value == "0" and selected == "0":
             return None
         credential = env.get(CREDENTIAL, "")
         # Malformed selection or shared/missing credential leaves admission
@@ -73,11 +79,19 @@ class AdmissionFence:
                 key != PEER_CREDENTIAL and key.endswith(("_TOKEN", "_HMAC", "_SECRET", "_API_KEY"))
                 and other == peer for key, other in env.items())):
             peer = None
-        return cls(service, credential, peer_credential=peer)
+        work_custody = None
+        if selected != "0":
+            try:
+                work_custody = WorkCustody.from_env(env, service)
+            except CustodyDenied:
+                pass  # opted-in malformed configuration stays closed
+        return cls(service, credential, peer_credential=peer, work_custody=work_custody,
+                   durable_required=selected != "0")
 
     def enter(self, lane):
         with self._lock:
-            if lane not in self._active or not self._open:
+            # Legacy local API cannot bypass a selected durable authority.
+            if self._durable_required or lane not in self._active or not self._open:
                 return False
             self._active[lane] += 1
             return True
@@ -87,6 +101,56 @@ class AdmissionFence:
             if self._active.get(lane, 0) < 1:
                 raise RuntimeError("Admission accounting mismatch")
             self._active[lane] -= 1
+
+    def admit(self, lane):
+        """Reserve locally before durable admission; an ambiguous begin never runs data work."""
+        with self._lock:
+            if (lane not in ROLES[self.service] or not self._open
+                    or (self._durable_required and self._work_custody is None)):
+                return None
+            work = Work(self.service, lane, self.boot_id, self._intent, uuid.uuid4().hex)
+            self._active[lane] += 1
+            self._admitted[work.work] = work
+        try:
+            if self._work_custody is not None and self._work_custody.begin(work) is not True:
+                raise CustodyDenied("Unconfirmed durable admission")
+            return work
+        except CustodyDenied:
+            # The authority might have committed. Never send a terminal or run
+            # data work without exact admission; a committed row remains held.
+            self.settle(work)
+            return None
+
+    def settle(self, work, terminal=None):
+        """Release local accounting; only a proven terminal may finish durable custody."""
+        with self._lock:
+            if self._admitted.get(work.work) is not work:
+                raise RuntimeError("Admission identity mismatch")
+            del self._admitted[work.work]
+        try:
+            if self._work_custody is not None and terminal is not None:
+                try:
+                    self._work_custody.finish(work, terminal)
+                except CustodyDenied:
+                    pass  # unknown finish is never retried
+        finally:
+            self.leave(work.lane)
+
+    async def admit_async(self, lane):
+        # Hold local reservation through the worker even if the caller cancels.
+        task = asyncio.create_task(asyncio.to_thread(self.admit, lane))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            def abandoned(done):
+                if not done.cancelled() and done.exception() is None and done.result() is not None:
+                    self.settle(done.result())
+            task.add_done_callback(abandoned)
+            raise
+
+    async def settle_async(self, work, terminal=None):
+        task = asyncio.create_task(asyncio.to_thread(self.settle, work, terminal))
+        await asyncio.shield(task)
 
     def snapshot(self, configured):
         with self._lock:
@@ -115,6 +179,7 @@ class AdmissionFence:
             if action == "open" and self._open and self._intent == intent_id and configured is True:
                 return True
             if (action != "open" or configured is not True or sum(self._active.values()) != 0
+                    or self._durable_required and self._work_custody is None
                     or self._intent not in (None, intent_id)):
                 return False
             self._open = True
