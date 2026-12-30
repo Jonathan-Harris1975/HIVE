@@ -237,6 +237,7 @@ jobs:
           docker run -d --name hive-private-security-fixture --network none \
             -e APP_ENV=production -e HIVE_PRIVATE_SECURITY_FIXTURE=true \
             -e HIVE_PRODUCTION_ENV_FILE=/dev/null -e WEB_CONCURRENCY=1 \
+            -e RAMS_PRIVATE_MESH=true -e RAMS_BASE_URL=http://rams.static-helaina.internal:8000 \
             -e ADMIN_BEARER_TOKEN -e OPS_EVENT_INGEST_TOKEN -e AIMS_API_KEY \
             -e ALLOWED_HOSTS=127.0.0.1,localhost \
             -e CORS_ORIGINS=https://fixture.invalid \
