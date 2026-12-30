@@ -231,7 +231,10 @@ def clean_env(env, pub, sec):
         eligible |= {SAGE_ENABLE, SAGE_TOKEN}
     lifecycle = env.get("HIVE_VAULT_LIFECYCLE_ENABLED", "0")
     durable = env.get("HIVE_VAULT_WORK_CUSTODY_ENABLED", "0")
-    if lifecycle != "0" or durable != "0":
+    owner_receipts = env.get("HIVE_VAULT_OWNER_RECEIPTS_ENABLED", "0")
+    if owner_receipts != "0":
+        eligible.add("HIVE_VAULT_OWNER_RECEIPTS_ENABLED")
+    if lifecycle != "0" or durable != "0" or owner_receipts != "0":
         # Preserve selection (including malformed flags) so runtime fails closed,
         # rather than silently starting an unguarded child after bootstrap.
         eligible |= {"HIVE_VAULT_LIFECYCLE_ENABLED", "HIVE_VAULT_LIFECYCLE_TOKEN",

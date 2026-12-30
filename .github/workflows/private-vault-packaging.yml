@@ -57,6 +57,7 @@ jobs:
           python3 -B test_lifecycle_guard.py
           python3 -B test_lifecycle_peer.py
           python3 -B test_work_custody.py
+          python3 -B test_owner_receipts.py
           python3 -B test_owner_delivery_evidence.py
           python3 -B deployment/ingestion-ledger/test_ingestion_ledger.py
           python3 -B test_provenance_attestation.py

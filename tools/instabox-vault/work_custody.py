@@ -9,6 +9,7 @@ import time
 HOST = "sage.jonathan-harris.online"
 PREFIX = "/v1/egress/hive-vault/work-custody"
 ENABLE = "HIVE_VAULT_WORK_CUSTODY_ENABLED"
+OWNER_FLAG = "HIVE_VAULT_OWNER_RECEIPTS_ENABLED"
 CREDENTIAL = "HIVE_VAULT_WORK_CUSTODY_TOKEN"
 ROLES = {"vault-crypto": {"seal", "owner-inbound", "owner-outbound"},
          "vault-transport": {"transport"}}
@@ -30,13 +31,19 @@ class Work:
     boot: str
     epoch: str
     work: str
+    delivery: str | None = None
 
     def document(self):
         if (self.service not in ROLES or self.lane not in ROLES[self.service]
                 or not all(type(x) is str and ID.fullmatch(x) for x in (self.boot, self.epoch, self.work))):
             raise CustodyDenied("Invalid durable work identity")
-        return {"version": 1, "service": self.service, "lane": self.lane,
-                "bootId": self.boot, "epochId": self.epoch, "workId": self.work}
+        doc = {"version": 1, "service": self.service, "lane": self.lane,
+               "bootId": self.boot, "epochId": self.epoch, "workId": self.work}
+        if self.delivery is not None:
+            if self.service != "vault-crypto" or self.lane not in {"owner-inbound", "owner-outbound"} or not ID.fullmatch(self.delivery):
+                raise CustodyDenied("Invalid owner delivery identity")
+            doc["deliveryId"] = self.delivery
+        return doc
 
 
 def strict_object(pairs):
@@ -120,7 +127,7 @@ class WorkCustody:
             if work.service != self.service or action not in {"begin", "finish"}:
                 raise CustodyDenied("Invalid durable scope")
             if action == "finish":
-                if terminal not in TERMINALS:
+                if terminal not in TERMINALS or work.delivery is not None:
                     raise CustodyDenied("Invalid durable terminal")
                 proposal = {**doc, "terminal": terminal}
             else:

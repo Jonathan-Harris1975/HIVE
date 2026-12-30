@@ -16,7 +16,7 @@ import uuid
 from datetime import UTC, datetime
 
 from lifecycle_peer import PeerProbeDenied, peer_request
-from work_custody import ENABLE as WORK_FLAG, CustodyDenied, ROLES, Work, WorkCustody
+from work_custody import ENABLE as WORK_FLAG, OWNER_FLAG, CustodyDenied, ROLES, Work, WorkCustody
 
 FLAG = "HIVE_VAULT_LIFECYCLE_ENABLED"
 CREDENTIAL = "HIVE_VAULT_LIFECYCLE_TOKEN"
@@ -41,7 +41,7 @@ class AdmissionFence:
     """Atomic gate shared between async HTTP requests and the relay thread."""
 
     def __init__(self, service, credential, *, peer_credential=None, peer_client=peer_request, wall=time.time, monotonic=time.monotonic,
-                 work_custody=None, durable_required=False):
+                 work_custody=None, durable_required=False, owner_receipts=False):
         if service not in {"vault-crypto", "vault-transport"}:
             raise ValueError("Invalid service")
         self.service = service
@@ -60,12 +60,14 @@ class AdmissionFence:
         self._work_custody = work_custody
         self._durable_required = durable_required or work_custody is not None
         self._admitted = {}
+        self.owner_receipts = owner_receipts
 
     @classmethod
     def from_env(cls, env, service):
         value = env.get(FLAG, "0")
         selected = env.get(WORK_FLAG, "0")
-        if value == "0" and selected == "0":
+        owner = env.get(OWNER_FLAG, "0")
+        if value == "0" and selected == "0" and owner == "0":
             return None
         credential = env.get(CREDENTIAL, "")
         # Malformed selection or shared/missing credential leaves admission
@@ -85,8 +87,11 @@ class AdmissionFence:
                 work_custody = WorkCustody.from_env(env, service)
             except CustodyDenied:
                 pass  # opted-in malformed configuration stays closed
+        if owner != "0" and (owner != "1" or selected != "1" or service != "vault-crypto"):
+            credential = None
+            work_custody = None
         return cls(service, credential, peer_credential=peer, work_custody=work_custody,
-                   durable_required=selected != "0")
+                   durable_required=selected != "0" or owner != "0", owner_receipts=owner != "0")
 
     def enter(self, lane):
         with self._lock:
@@ -102,13 +107,23 @@ class AdmissionFence:
                 raise RuntimeError("Admission accounting mismatch")
             self._active[lane] -= 1
 
-    def admit(self, lane):
+    def owner_ready(self):
+        with self._lock:
+            return self.owner_receipts and self._open and self._work_custody is not None
+
+    def admit(self, lane, delivery=None):
         """Reserve locally before durable admission; an ambiguous begin never runs data work."""
         with self._lock:
             if (lane not in ROLES[self.service] or not self._open
                     or (self._durable_required and self._work_custody is None)):
                 return None
-            work = Work(self.service, lane, self.boot_id, self._intent, uuid.uuid4().hex)
+            if lane in {"owner-inbound", "owner-outbound"}:
+                if self.owner_receipts != (delivery is not None) or (delivery is not None and
+                        (type(delivery) is not str or not IDENTITY.fullmatch(delivery))):
+                    return None
+            elif delivery is not None:
+                return None
+            work = Work(self.service, lane, self.boot_id, self._intent, uuid.uuid4().hex, delivery)
             self._active[lane] += 1
             self._admitted[work.work] = work
         try:
@@ -136,9 +151,9 @@ class AdmissionFence:
         finally:
             self.leave(work.lane)
 
-    async def admit_async(self, lane):
+    async def admit_async(self, lane, delivery=None):
         # Hold local reservation through the worker even if the caller cancels.
-        task = asyncio.create_task(asyncio.to_thread(self.admit, lane))
+        task = asyncio.create_task(asyncio.to_thread(self.admit, lane, delivery))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:

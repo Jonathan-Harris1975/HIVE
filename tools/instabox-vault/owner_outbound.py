@@ -16,6 +16,7 @@ from ingestion_claims import json_bytes
 from owner_delivery import MAX_CIPHERTEXT, OUTBOUND_CLIENT, PrivateOwnerDelivery, settings
 from owner_delivery_evidence import ACCESS_ID, ACCESS_SECRET, ID, TOKEN, valid
 from vault import Denied, strict_json
+from work_custody import OWNER_FLAG
 
 HOST = "hive-vault-release-relay.jonathan-harris.online"
 CONTROL = "/v1/runtime-control"
@@ -45,9 +46,10 @@ class RelayConfig:
     access_id: str
     access_secret: str
     bearer: str
+    owner_receipts: bool = False
 
     def headers(self):
-        return {
+        return ({"X-Vault-Owner-Protocol": "offer-v1"} if self.owner_receipts else {}) | {
             "CF-Access-Client-Id": self.access_id,
             "CF-Access-Client-Secret": self.access_secret,
             "Authorization": "Bearer " + self.bearer,
@@ -76,6 +78,23 @@ def parse_frame(frame, instance, now):
             raise RelayDenied()
         return Work(value["delivery_id"], value["epoch"], value["expires_at"], value["ticket"])
     except (Denied, TypeError, ValueError, RecursionError):
+        raise RelayDenied() from None
+
+
+def parse_offer(frame, instance, now):
+    if type(frame) is not str or len(frame) > FRAME_MAX or not frame.isascii():
+        raise RelayDenied()
+    try:
+        raw = frame.encode("ascii")
+        value = strict_json(raw)
+        if (set(value) != {"type", "delivery_id", "epoch", "expires_at", "instance", "offer_id"}
+                or json_bytes(value) != raw or value["type"] != "offer"
+                or value["instance"] != instance or not valid(ID, value["delivery_id"])
+                or not valid(ID, value["epoch"]) or not valid(ID, value["offer_id"])
+                or type(value["expires_at"]) is not int or not now < value["expires_at"] <= now + TTL):
+            raise RelayDenied()
+        return value
+    except (Denied, ValueError, TypeError, RecursionError):
         raise RelayDenied() from None
 
 
@@ -185,6 +204,9 @@ class Control:
 
     def read(self, timeout):
         return self.ws.recv(timeout=timeout)
+
+    def send(self, frame):
+        self.ws.send(frame)
 
 
 @contextmanager
@@ -311,15 +333,24 @@ class Runtime:
     def one(self):
         if self.stop_event.is_set():
             raise RelayDenied()
-        # Count the whole bounded control session, not just the upload. A
-        # draining runtime cannot accept a frame/lease via a new connection.
-        admission = self.fence.admit("owner-outbound") if self.fence is not None else None
-        if self.fence is not None and admission is None:
+        # In selected offer-v1, an idle socket carries NO work authority.
+        # A relay must not create a dispatch/ticket until the runtime has
+        # independently admitted the precise offered delivery. The local gate
+        # and durable begin are checked together when the offer arrives.
+        selected = self.config.owner_receipts
+        if selected and (self.fence is None or not self.fence.owner_ready()):
+            raise RelayDenied()
+        if not selected and self.fence is not None and self.fence.owner_receipts:
+            raise RelayDenied()
+        admission = self.fence.admit("owner-outbound") if self.fence is not None and not selected else None
+        if not selected and self.fence is not None and admission is None:
             raise RelayDenied()
         try:
             with self.control(self.config, cancel=self.control_stop) as channel:
                 end_control = self.monotonic() + SESSION_MAX
                 while not self.stop_event.is_set() and self.monotonic() < end_control and channel.live():
+                    if selected and not self.fence.owner_ready():
+                        return
                     try:
                         frame = channel.read(timeout=1)
                         break
@@ -327,7 +358,31 @@ class Runtime:
                         continue
                 else:
                     return
-                work = parse_frame(frame, self.config.instance, int(self.clock()))
+                if selected:
+                    offer = parse_offer(frame, self.config.instance, int(self.clock()))
+                    admission = self.fence.admit("owner-outbound", offer["delivery_id"])
+                    if admission is None or not channel.live() or self.clock() >= offer["expires_at"]:
+                        raise RelayDenied()
+                    accept = {"type": "accept", "offer_id": offer["offer_id"], **admission.document()}
+                    channel.send(json_bytes(accept).decode("ascii"))
+                    # No claim/provider effect before a committed dispatch
+                    # from the independent trusted relay. A lost, duplicate,
+                    # malformed or mismatched response remains durably held.
+                    accepted = None
+                    while channel.live() and not self.stop_event.is_set() and self.clock() < offer["expires_at"] and self.monotonic() < end_control:
+                        try:
+                            accepted = channel.read(timeout=1)
+                            break
+                        except TimeoutError:
+                            continue
+                    if accepted is None:
+                        raise RelayDenied()
+                    work = parse_frame(accepted, self.config.instance, int(self.clock()))
+                    if (work.delivery_id != offer["delivery_id"] or work.epoch != offer["epoch"]
+                            or work.expires_at > offer["expires_at"]):
+                        raise RelayDenied()
+                else:
+                    work = parse_frame(frame, self.config.instance, int(self.clock()))
                 deadline = self.monotonic() + (work.expires_at - self.clock())
 
                 def command_live():
@@ -351,8 +406,8 @@ class Runtime:
                 # End the connection after each attempt, never retaining bytes.
                 return True
         finally:
-            if self.fence is not None:
-                # A no-frame disconnect/timeout or handoff ACK is not proof
+            if self.fence is not None and admission is not None:
+                # A post-admission disconnect/timeout or handoff ACK is not proof
                 # that the remote lease/browser operation is terminal. Hold
                 # durable work until an independent exact reconciliation.
                 self.fence.settle(admission)
@@ -386,7 +441,7 @@ class Runtime:
 
 
 def configured(env):
-    if env.get(RELAY_HOST) != HOST:
+    if env.get(RELAY_HOST) != HOST or env.get(OWNER_FLAG, "0") not in {"0", "1"}:
         return None
     core = settings(env, mode="outbound")
     if core is None:
@@ -402,5 +457,5 @@ def configured(env):
                 "HIVE_VAULT_EXPORT_ACCESS_CLIENT_SECRET", "HIVE_VAULT_INGESTION_CF_ACCESS_SECRET",
             )}):
         return None
-    return Runtime(RelayConfig(core.config.instance, access_id, access_secret, bearer),
+    return Runtime(RelayConfig(core.config.instance, access_id, access_secret, bearer, env.get(OWNER_FLAG) == "1"),
                    PrivateOwnerDelivery(core).process)

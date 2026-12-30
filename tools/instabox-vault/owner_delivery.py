@@ -157,7 +157,7 @@ async def request_id(receive, length):
         raise Reject(400) from None
 
 
-async def response(send, status, blob=None):
+async def response(send, status, blob=None, work=None):
     ciphertext = status == 200
     payload = blob if ciphertext else ERROR[status]
     headers = [(b"content-type", b"application/octet-stream" if ciphertext else JSON),
@@ -169,6 +169,12 @@ async def response(send, status, blob=None):
         # downloaded or persisted the entire opaque ciphertext.
         headers.extend([(b"x-vault-release-state", b"claim-consumed"),
                         (b"x-vault-sha256", hashlib.sha256(payload).hexdigest().encode("ascii"))])
+    if ciphertext and work is not None and work.delivery is not None:
+        # Internal trusted download gateway receives exact ledger identity;
+        # this metadata never reaches the browser.
+        headers.extend([(b"x-vault-boot-id", work.boot.encode("ascii")),
+                        (b"x-vault-work-epoch-id", work.epoch.encode("ascii")),
+                        (b"x-vault-work-id", work.work.encode("ascii"))])
     async with asyncio.timeout(12):
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": payload})
@@ -222,9 +228,21 @@ class PrivateOwnerDelivery:
             return await response(send, 429)
         self.busy = True
         work = None
+        delivery_id = None
         try:
+            # Parsing a strictly bounded identifier has no remote effect.
+            # Selected owner protocol binds admission to it before consumption.
+            if self.fence is not None and self.fence.owner_receipts:
+                try:
+                    delivery_id = await request_id(receive, length)
+                except Reject as exc:
+                    self.busy = False
+                    return await response(send, exc.status)
+                except (TimeoutError, OSError):
+                    self.busy = False
+                    return await response(send, 503)
             if self.fence is not None:
-                work = await self.fence.admit_async("owner-inbound")
+                work = await self.fence.admit_async("owner-inbound", delivery_id)
                 if work is None:
                     self.busy = False
                     return await response(send, 503)
@@ -235,7 +253,8 @@ class PrivateOwnerDelivery:
         task = None
         sending = False
         try:
-            delivery_id = await request_id(receive, length)
+            if delivery_id is None:
+                delivery_id = await request_id(receive, length)
             terminal = None  # evidence/grant consumption may have remote effects
             task = asyncio.create_task(asyncio.to_thread(self.process, delivery_id))
             blob, window = await asyncio.shield(task)
@@ -243,7 +262,7 @@ class PrivateOwnerDelivery:
                 raise EvidenceDenied("Unavailable")
             # Do not catch a send failure and try to send the body again.
             sending = True
-            await response(send, 200, blob)
+            await response(send, 200, blob, work)
             return
         except Reject as exc:
             status = exc.status
