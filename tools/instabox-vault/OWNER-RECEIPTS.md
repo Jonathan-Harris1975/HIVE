@@ -30,3 +30,20 @@ against a random challenge. No role-issued terminal for delivery-bound work.
 No assumption about saving a file to the device, no plaintext/file data in
 receipts, no automatic replay when a response is uncertain. Local accounting
 and provider_pause_safe=false retain their existing semantics.
+
+## Closed boot adoption evidence
+
+The existing narrow authenticated local GET
+/admin/lifecycle/boot-custody-proof/<requestId> reads only a configured, closed
+boot with zero local active operations. requestId is a fresh one-use challenge
+from the independent SAGE adoption authority, not a caller-selected service or
+provider action. The exact metadata has version, role, requestId, bootId,
+localIntentId, phase, admission, configured, active, observedAt and proof.
+proof is lowercase HMAC-SHA256 over ASCII domain
+vault-boot-custody-proof/v1 followed by newline then compact sorted JSON of
+the other fields, signed with the distinct role work-custody token. Never uses
+the MAST lifecycle control key or discloses the role key. New boot adoption
+requires boot_closed and null localIntentId. Drain evidence is distinct for
+same-boot restoration. SAGE must independently validate freshness, nonce,
+exact release, all historical/demand/gate evidence and one-use adoption;
+the local HMAC is not a power or data permission.

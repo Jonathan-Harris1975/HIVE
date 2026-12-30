@@ -116,5 +116,47 @@ class OwnerReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["deliveryId"],existing.DELIVERY)
 
 
+class BootProofTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exact_signed_closed_boot_auth_and_active_drain_boundary(self):
+        import hmac
+        from lifecycle_guard import ROOT
+        from transport_service import Service
+        from test_lifecycle_guard import call
+        from work_custody import encode
+        path = ROOT + b"/boot-custody-proof/" + b"a"*32
+        for role in ("vault-crypto","vault-transport"):
+            # No provider calls: proof uses distinct role-scoped key in memory.
+            key=KEY if role=="vault-crypto" else "T"*43
+            custody=WorkCustody(role,key,request=lambda *_: self.fail("proof never calls authority"))
+            f=AdmissionFence(role,CTRL,work_custody=custody,wall=lambda: 1800000000.125)
+            app=Service(object(),fence=f)
+            self.assertEqual((await call(app,path,token=key))[0],401)
+            self.assertEqual((await call(app,path,token=CTRL,query=b"nonce=evil"))[0],404)
+            self.assertEqual((await call(app,path,token=CTRL,extra=[(b"authorization",b"duplicate")]))[0],401)
+            status,proof=await call(app,path,token=CTRL)
+            self.assertEqual(status,200)
+            mac=proof.pop("proof")
+            self.assertEqual(proof,{"version":1,"role":role,"requestId":"a"*32,"bootId":f.boot_id,
+                "localIntentId":None,"phase":"boot_closed","admission":"closed","configured":True,
+                "active":0,"observedAt":"2027-01-15T08:00:00.125Z"})
+            self.assertEqual(mac,hmac.digest(key.encode(),b"vault-boot-custody-proof/v1\n"+encode(proof),"sha256").hex())
+            self.assertNotEqual(mac,hmac.digest(CTRL.encode(),b"vault-boot-custody-proof/v1\n"+encode(proof),"sha256").hex())
+            self.assertNotIn(key,json.dumps(proof))
+            self.assertIsNone(f.boot_custody_proof("b"*32,False))
+            self.assertTrue(f.transition("open",f.boot_id,EPOCH,True))
+            self.assertEqual((await call(app,path,token=CTRL))[0],409)
+            self.assertTrue(f.transition("drain",f.boot_id,DRAIN,True))
+            self.assertEqual((await call(app,path,token=CTRL))[1]["localIntentId"],DRAIN)
+            self.assertEqual((await call(app,path,token=CTRL))[1]["phase"],"drain")
+
+    async def test_unconfigured_or_non_durable_proof_never_available(self):
+        from lifecycle_guard import ROOT
+        from transport_service import Service
+        from test_lifecycle_guard import call
+        f=AdmissionFence("vault-transport",CTRL)
+        path=ROOT+b"/boot-custody-proof/"+b"a"*32
+        self.assertEqual((await call(Service(object(),fence=f),path,token=CTRL))[0],409)
+
+
 if __name__ == "__main__":
     unittest.main()

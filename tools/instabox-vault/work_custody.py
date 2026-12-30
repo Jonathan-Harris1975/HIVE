@@ -1,6 +1,7 @@
 """Staged role-scoped durable work custody; no power mutation authority."""
 from dataclasses import dataclass
 import http.client
+import hmac
 import json
 import re
 import ssl
@@ -144,6 +145,14 @@ class WorkCustody:
             return True
         except (CustodyDenied, OSError, http.client.HTTPException, TypeError, ValueError, RecursionError):
             raise CustodyDenied("Unconfirmed durable mutation") from None
+
+    def sign_boot_proof(self, document):
+        # The role's existing segregated durable-work credential never leaves
+        # this runtime. Domain separation prevents other protocol receipt use.
+        if document.get("role") != self.service:
+            raise CustodyDenied("Invalid boot proof scope")
+        return hmac.digest(self._token.encode("ascii"),
+                           b"vault-boot-custody-proof/v1\n" + encode(document), "sha256").hex()
 
     def begin(self, work):
         return self._action(work, "begin")
