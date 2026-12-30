@@ -30,6 +30,7 @@ jobs:
           test "$(id -u)" -ne 0
           python3 -B test_vault.py
           python3 -B deployment/test_verify_oci_rehearsal.py
+          python3 -B deployment/test_verify_role_release.py
           python3 -B test_instabox_transport.py
           python3 -B test_transport_service.py
           python3 -B test_custody_client.py
