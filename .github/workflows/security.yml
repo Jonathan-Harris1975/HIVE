@@ -35,6 +35,7 @@ jobs:
       run: |
         python3 .github/scripts/test_autonomy_lifecycle.py
         python3 .github/scripts/test_weekend_orchestrator.py
+        python3 .github/scripts/test_observe_koyeb_immutable_release.py
     - name: Verify PR blocker recovery regressions
       id: blocker_recovery_tests
       continue-on-error: true

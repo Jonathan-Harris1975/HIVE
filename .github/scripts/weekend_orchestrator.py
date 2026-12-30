@@ -259,6 +259,26 @@ class Orchestrator:
             self.sleep(self.cfg.poll_seconds)
         return "timeout"
 
+    def exact_deployment_evidence(self, run: dict | None, sha: str) -> bool:
+        """Neutral immutable provider evidence is not a production attestation."""
+        if not run or run.get("status") != "completed" or run.get("conclusion") != "success":
+            return False
+        if run.get("head_sha") != sha or run.get("head_branch") != self.cfg.branch:
+            return False
+        run_id = run.get("id")
+        if type(run_id) is not int or run_id <= 0:
+            return False
+        try:
+            payload = self.api.get(f"/repos/{self.cfg.repo}/actions/runs/{run_id}/artifacts?per_page=100")
+            rows = payload.get("artifacts")
+            return (isinstance(rows, list) and len(rows) < 100 and
+                    payload.get("total_count") == len(rows) and
+                    sum(isinstance(item, dict) and item.get("name") == f"hive-deployment-attestation-{sha}"
+                        and item.get("expired") is False and type(item.get("size_in_bytes")) is int
+                        and item["size_in_bytes"] > 0 for item in rows) == 1)
+        except (RuntimeError, TypeError, AttributeError, KeyError):
+            return False
+
     def verify(self, sha: str) -> list[str]:
         """Run the evidence workflows on ``sha``; return the failing stage names."""
         failures: list[str] = []
@@ -277,6 +297,7 @@ class Orchestrator:
         # event, retry CI once on the trusted branch; never dispatch the credentialed
         # deployment watcher directly. Exact-SHA matching fails closed if main moved.
         since = started["CI"]
+        watch_since = since
         events = ("workflow_run",)
         result = self.wait_run(DEPLOY_WORKFLOW_NAME, DEPLOY_WORKFLOW_FILE, sha, since,
                                events, 10)
@@ -284,6 +305,7 @@ class Orchestrator:
             self.record("verify:deployment", "retrying-ci",
                         "watcher did not start from CI completion; retrying CI once")
             retry_since = self.dispatch(REQUIRED_WORKFLOWS["CI"])
+            watch_since = retry_since
             retry = self.wait_run("CI", REQUIRED_WORKFLOWS["CI"], sha, retry_since,
                                   ("workflow_dispatch",), self.cfg.ci_timeout)
             self.record("verify:CI retry", retry)
@@ -297,6 +319,10 @@ class Orchestrator:
             if run is not None and run.get("status") != "completed":
                 result = self.wait_run(DEPLOY_WORKFLOW_NAME, DEPLOY_WORKFLOW_FILE, sha,
                                        since, events, self.cfg.deploy_timeout)
+        if result == "success":
+            run = self.find_run(DEPLOY_WORKFLOW_FILE, sha, watch_since, events)
+            if not self.exact_deployment_evidence(run, sha):
+                result = "awaiting-immutable-runtime-release-evidence"
         self.record("verify:deployment", result)
         if result != "success":
             failures.append(DEPLOY_WORKFLOW_NAME)
