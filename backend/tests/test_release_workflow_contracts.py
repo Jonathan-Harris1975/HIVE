@@ -19,33 +19,31 @@ def _step(text: str, name: str) -> str:
     return match.group("body")
 
 
-def test_production_watcher_fails_closed_without_koyeb_configuration() -> None:
+def test_immutable_watcher_cannot_wake_or_attest_an_unpromoted_source() -> None:
     text = WATCHER_PATH.read_text(encoding="utf-8")
-    config = _step(text, "Check Koyeb deployment-watch configuration")
+    assert "name: HIVE immutable provider observation" in text
+    observe = _step(text, "Observe exact configured immutable HIVE runtime (read only)")
+    assert "KOYEB_SERVICE:" in observe and "KOYEB_TOKEN:" in observe
+    assert "HIVE_RUNTIME_IMAGE_SOURCE_SHA:" in observe and "HIVE_RUNTIME_IMAGE_REF:" in observe
+    assert "EXPECTED_DEPLOYMENT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}" in observe
+    assert "python3 .github/scripts/observe_koyeb_immutable_release.py" in observe
+    assert "hive-immutable-runtime-observation-" in text
+    for prohibited in (
+        "services exec", "instances exec", "services resume", "ECOSYSTEM_SMOKE_DISPATCH_TOKEN",
+        "production-deployment-green", "hive-deployment-attestation-",
+    ):
+        assert prohibited not in text
 
-    assert "for name in KOYEB_TOKEN KOYEB_SERVICE" in config
-    assert "exit 1" in config
-    assert "::error::HIVE production deployment verification cannot run" in config
-    assert "::warning::" not in config
-    assert "configured=false" not in config
-    assert "skipped" not in config.lower()
 
-
-def test_exact_sha_watch_gates_attestation_evidence_and_smoke_dispatch() -> None:
-    text = WATCHER_PATH.read_text(encoding="utf-8")
-    watch = text.index("- name: Watch production deployment")
-    attestation = text.index("- name: Record exact-SHA production deployment attestation")
-    evidence = text.index("- name: Retain production deployment evidence")
-    dispatch = text.index("- name: Trigger central ecosystem smoke")
-
-    assert watch < attestation < evidence < dispatch
-    assert "EXPECTED_DEPLOYMENT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}" in _step(
-        text, "Watch production deployment"
-    )
-    assert "DEPLOYED_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}" in _step(
-        text, "Record exact-SHA production deployment attestation"
-    )
-    assert "deployment_config.outputs.configured" not in text
+def test_d1_workflow_is_neutral_and_lifecycle_recognises_observer() -> None:
+    preflight = (ROOT / ".github/workflows/preflight-governance-worker-d1.yml").read_text(encoding="utf-8")
+    assert "hive-worker-d1-preflight-deferred-" in preflight
+    assert "observe_koyeb_immutable_release.py" in preflight
+    assert "services exec" not in preflight and "instances exec" not in preflight
+    assert "recovery.d1.preflight" not in preflight
+    lifecycle = (ROOT / ".github/workflows/lifecycle-evidence.yml").read_text(encoding="utf-8")
+    assert '- "HIVE immutable provider observation"' in lifecycle
+    assert '"HIVE immutable provider observation"]' in lifecycle
 
 
 def test_ci_scans_the_built_hive_image_and_retains_the_report() -> None:

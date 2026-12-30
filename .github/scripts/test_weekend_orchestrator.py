@@ -58,6 +58,7 @@ class FakeApi:
         self.sha = "a" * 40
         self.posts = []
         self.runs = {}
+        self.artifacts = {}
 
     def get(self, path):
         if path.endswith(f"/commits/main"):
@@ -66,6 +67,10 @@ class FakeApi:
             return {"total_count": self.inflight}
         if "/issues?state=open" in path:
             return []
+        if "/artifacts?per_page=100" in path:
+            run_id = int(path.split("/runs/")[1].split("/")[0])
+            rows = self.artifacts.get(run_id, [])
+            return {"total_count": len(rows), "artifacts": rows}
         if "/runs?head_sha=" in path:
             workflow = path.split("/workflows/")[1].split("/")[0]
             return {"workflow_runs": self.runs.get(workflow, [])}
@@ -200,8 +205,11 @@ class VerifyTests(unittest.TestCase):
             if len(ci_dispatches) == 2:
                 api.runs[wo.DEPLOY_WORKFLOW_FILE] = [{
                     "id": 2, "created_at": now, "event": "workflow_run",
+                    "head_sha": api.sha, "head_branch": "main",
                     "status": "completed", "conclusion": "success",
                 }]
+                api.artifacts[2] = [{"name": f"hive-deployment-attestation-{api.sha}",
+                                     "expired": False, "size_in_bytes": 42}]
         api.call = call
 
         orch, _ = make(api)
@@ -212,6 +220,42 @@ class VerifyTests(unittest.TestCase):
                                  if post[1].endswith(f"/workflows/{wo.DEPLOY_WORKFLOW_FILE}/dispatches")]
         self.assertEqual(len(ci_dispatches), 2)
         self.assertEqual(deployment_dispatches, [])
+
+
+    def test_neutral_observation_is_not_deployment_attestation(self):
+        api = FakeApi()
+        orch, _ = make(api)
+        now = "2026-10-04T01:40:00+00:00"
+        for workflow in ("ci.yml", "codeql.yml", "security.yml"):
+            api.runs[workflow] = [{
+                "id": 1, "created_at": now, "event": "workflow_dispatch",
+                "status": "completed", "conclusion": "success",
+            }]
+        api.runs[wo.DEPLOY_WORKFLOW_FILE] = [{
+            "id": 2, "created_at": now, "event": "workflow_run",
+            "status": "completed", "conclusion": "success", "head_sha": api.sha,
+            "head_branch": "main",
+        }]
+        api.artifacts[2] = [{"name": f"hive-immutable-runtime-observation-{api.sha}",
+                             "expired": False, "size_in_bytes": 42}]
+        self.assertEqual(orch.verify(api.sha), [wo.DEPLOY_WORKFLOW_NAME])
+        self.assertEqual(orch.stages[-1]["outcome"], "awaiting-immutable-runtime-release-evidence")
+        self.assertFalse([p for p in api.posts if "koyeb-deployment-watch" in p[1]])
+
+    def test_exact_attestation_rejects_expired_wrong_or_duplicate(self):
+        api = FakeApi()
+        orch, _ = make(api)
+        run = {"id": 2, "status": "completed", "conclusion": "success",
+               "head_sha": api.sha, "head_branch": "main"}
+        valid = {"name": f"hive-deployment-attestation-{api.sha}",
+                 "expired": False, "size_in_bytes": 42}
+        for rows in ([], [{**valid, "expired": True}], [{**valid, "size_in_bytes": 0}],
+                     [{**valid, "name": "hive-deployment-attestation-" + "b" * 40}],
+                     [valid, valid]):
+            api.artifacts[2] = rows
+            self.assertFalse(orch.exact_deployment_evidence(run, api.sha))
+        api.artifacts[2] = [valid]
+        self.assertTrue(orch.exact_deployment_evidence(run, api.sha))
 
 
 if __name__ == "__main__":

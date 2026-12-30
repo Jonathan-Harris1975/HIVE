@@ -61,6 +61,18 @@ def combine_statuses(values):
     return "pass" if values and all(value == "pass" for value in values) else "unknown"
 
 
+def has_exact_hive_deployment_attestation(payload, sha):
+    """Provider observation must never satisfy the HIVE deployment gate."""
+    if not isinstance(payload, dict) or not re.fullmatch(r"[a-f0-9]{40}", sha):
+        return False
+    rows = payload.get("artifacts")
+    return (isinstance(rows, list) and len(rows) < 100 and
+            payload.get("total_count") == len(rows) and
+            sum(isinstance(item, dict) and item.get("name") == f"hive-deployment-attestation-{sha}"
+                and item.get("expired") is False and type(item.get("size_in_bytes")) is int
+                and item["size_in_bytes"] > 0 for item in rows) == 1)
+
+
 def collect_current_evidence(record):
     """Read exact-current-head metadata; unavailable evidence stays unknown."""
     slug = os.environ.get("GITHUB_REPOSITORY", "")
@@ -160,8 +172,11 @@ def collect_current_evidence(record):
             artifacts = payload.get("artifacts")
             if not isinstance(artifacts, list) or len(artifacts) >= 100:
                 raise EvidenceUnavailable()
-            if not any(item.get("name") == f"{artifact}-{record['head_sha']}"
-                       and item.get("expired") is False for item in artifacts):
+            if artifact == "hive-deployment-attestation":
+                if not has_exact_hive_deployment_attestation(payload, record["head_sha"]):
+                    return "unknown"
+            elif not any(item.get("name") == f"{artifact}-{record['head_sha']}"
+                         and item.get("expired") is False for item in artifacts):
                 return "unknown"
         status = result_status(latest)
         if status != "pass":
