@@ -92,18 +92,23 @@ def verify_report_identity(report: dict, year: int, week: int) -> list[dict]:
     return rows
 
 
+def load_report_defaults(path: Path) -> None:
+    """Load non-routing defaults; live routing is never inherited from the shared file."""
+    from dotenv import dotenv_values
+
+    runtime_routes = {"RAMS_PRIVATE_MESH", "RAMS_BASE_URL", "RAMS_HEALTH_URL", "RAMS_READINESS_URL"}
+    for name, value in dotenv_values(path).items():
+        if value is not None and name.upper() not in runtime_routes:
+            os.environ.setdefault(name, value)
+
+
 def restore(*, action: str = "restore", expected_sha: str = "", expected_service: str = "",
             expected_instance: str = "") -> dict[str, object]:
     if action not in {"restore", "inspect", "refresh"}:
         raise ValueError("Unsupported report action")
     if action != "restore":
         verify_runtime(expected_sha, expected_service, expected_instance)
-    from dotenv import dotenv_values
-
-    defaults = Path(__file__).resolve().parents[1] / "HIVE-PRODUCTION-SHARED.env"
-    for name, value in dotenv_values(defaults).items():
-        if value is not None:
-            os.environ.setdefault(name, value)
+    load_report_defaults(Path(__file__).resolve().parents[1] / "HIVE-PRODUCTION-SHARED.env")
     from app.core.config import get_settings
     from app.services.lifecycle_reports import generate_and_store_weekly_report, read_latest_weekly_report
     from app.storage.r2 import R2Storage

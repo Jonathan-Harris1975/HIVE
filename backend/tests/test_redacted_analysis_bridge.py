@@ -36,7 +36,8 @@ class _Stream(httpx.AsyncByteStream):
 
 def _client(**overrides: object) -> TestClient:
     settings: dict[str, object] = {
-        "APP_ENV": "production",
+        "APP_ENV": "production", "RAMS_PRIVATE_MESH": True,
+        "RAMS_BASE_URL": "http://rams.static-helaina.internal:8000",
         "ALLOWED_HOSTS": "testserver",
         "ADMIN_BEARER_TOKEN": _ADMIN,
         "HIVE_REDACTED_ANALYSIS_ENABLED": True,

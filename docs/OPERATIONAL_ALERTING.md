@@ -56,3 +56,7 @@ The deployment watcher itself is not non-blocking. Its Koyeb configuration check
 3. Confirm the affected production service and release identifier.
 4. Roll back or correct the configuration without disabling readiness gates.
 5. Retain the event and provider evidence with the release record.
+
+### Independent repository GitHub alert route (staged, default off)
+
+Enable repository variable `OPS_EVENT_GITHUB_SAGE_ENABLED=true` only after the exact repository-specific SAGE GitHub producer scope and durable receipt are verified. Bind this repository's dedicated credential as `OPS_EVENT_GITHUB_TOKEN` in the existing protected workflow environment; do not reuse runtime, operator, other repository, or legacy tokens. Only selected mode sends to the fixed SAGE /v1/ops/events URL and requires exact HTTP 202, boolean accepted/persisted/ok and matching event identity. An unverified outcome is held; no redirect, automatic retry, direct-origin fallback or historical replay. Existing workflow failure remains authoritative. Observation-only events keep original open status, and no new repair authority is granted.

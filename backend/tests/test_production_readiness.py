@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 
 def _production_settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
-        "APP_ENV": "production",
+        "APP_ENV": "production", "RAMS_PRIVATE_MESH": True,
+        "RAMS_BASE_URL": "http://rams.static-helaina.internal:8000",
         "APP_VERSION": "test-production",
         "ADMIN_BEARER_TOKEN": "a" * 48,
         "CORS_ORIGINS": "https://hive-ui.pages.dev",
@@ -145,7 +146,7 @@ def test_production_readiness_accepts_koyeb_worker_monitoring_and_wake_control()
 def test_production_readiness_requires_rams_readiness_auth_when_enabled() -> None:
     settings = _production_settings(
         REPO_HEALTH_ENABLED=True,
-        RAMS_READINESS_URL="https://static-helaina-jonathanharris-6df5d241.koyeb.app/readiness",
+        RAMS_READINESS_URL="http://rams.static-helaina.internal:8000/readiness",
         RAMS_READINESS_BEARER_TOKEN="{{ secret.RMS_API_KEY }}",
     )
 

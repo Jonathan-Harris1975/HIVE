@@ -330,11 +330,21 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def configure_rams_private_mesh(self) -> "Settings":
         """Explicitly select one native Koyeb RAMS origin without public fallback."""
+        production = not self.is_dev
+        base = self.rams_base_url.strip().rstrip("/")
         if not self.rams_private_mesh:
             if self.rams_guarded_wake_enabled:
                 raise ValueError("RAMS_GUARDED_WAKE_ENABLED requires RAMS_PRIVATE_MESH")
+            if production:
+                rollback = "https://static-helaina-jonathanharris-6df5d241.koyeb.app"
+                if not {"rams_private_mesh", "rams_base_url"} <= self.model_fields_set or base != rollback:
+                    raise ValueError("Production RAMS requires explicit private selection or exact authorised rollback")
+                for field, path in (("rams_health_url", "/livez"), ("rams_readiness_url", "/readiness")):
+                    if getattr(self, field).strip() != rollback + path:
+                        raise ValueError(f"Production RAMS rollback conflicts with {field.upper()}")
             return self
-        base = self.rams_base_url.strip().rstrip("/")
+        if production and base != "http://rams.static-helaina.internal:8000":
+            raise ValueError("Production RAMS_PRIVATE_MESH requires the exact provisioned private origin")
         if not re.fullmatch(r"http://rams\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.internal:8000", base):
             raise ValueError("RAMS_PRIVATE_MESH requires provisioned RAMS internal origin on port 8000")
         for field, path in (("rams_health_url", "/livez"), ("rams_readiness_url", "/readiness")):

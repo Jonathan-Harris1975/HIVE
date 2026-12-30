@@ -21,6 +21,11 @@ load_shared_env_file() {
     case "$key" in
       ''|*[!A-Za-z0-9_]*|[0-9]*) continue ;;
     esac
+    # Routing selection is deployment-owned, not a shared-file default.
+    # Skip all case variants, since application settings are case-insensitive.
+    case "$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')" in
+      RAMS_PRIVATE_MESH|RAMS_BASE_URL|RAMS_HEALTH_URL|RAMS_READINESS_URL) continue ;;
+    esac
     eval "already_set=\${$key+x}"
     if [ -z "${already_set:-}" ]; then
       export "$key=$value"

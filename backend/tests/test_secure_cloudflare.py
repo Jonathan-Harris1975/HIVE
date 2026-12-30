@@ -25,7 +25,8 @@ _CLIENT = httpx.AsyncClient
 
 def client(**overrides: object) -> TestClient:
     config = {
-        "APP_ENV": "production", "ALLOWED_HOSTS": "testserver",
+        "APP_ENV": "production", "RAMS_PRIVATE_MESH": True,
+        "RAMS_BASE_URL": "http://rams.static-helaina.internal:8000", "ALLOWED_HOSTS": "testserver",
         "ADMIN_BEARER_TOKEN": _ADMIN,
         "HIVE_SECURE_CF_ENABLED": True,
         "HIVE_SECURE_CF_FREE_VERIFIED": True,

@@ -40,7 +40,8 @@ class _Bytes(httpx.AsyncByteStream):
 
 def _client(**overrides: object) -> TestClient:
     values: dict[str, object] = {
-        "APP_ENV": "production",
+        "APP_ENV": "production", "RAMS_PRIVATE_MESH": True,
+        "RAMS_BASE_URL": "http://rams.static-helaina.internal:8000",
         "ALLOWED_HOSTS": "testserver",
         "ADMIN_BEARER_TOKEN": "test-hive-admin",
         "AIMS_BASE_URL": "https://aims.example.test/",

@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_RUNTIME_ROUTING_KEYS = frozenset({"RAMS_PRIVATE_MESH", "RAMS_BASE_URL", "RAMS_HEALTH_URL", "RAMS_READINESS_URL"})
 
 
 def load_defaults(path: Path) -> None:
@@ -19,7 +20,7 @@ def load_defaults(path: Path) -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         name, value = line.split("=", 1)
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        if name.upper() not in _RUNTIME_ROUTING_KEYS and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             os.environ.setdefault(name, value)
 
 

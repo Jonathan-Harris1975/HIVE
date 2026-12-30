@@ -1,5 +1,9 @@
 from pathlib import Path
 
+import pytest
+from dotenv import dotenv_values
+from pydantic import ValidationError
+
 from app.core.config import Settings
 from app.services.repo_health import _mast_monitor_mode, _targets
 
@@ -15,7 +19,7 @@ def test_production_shared_env_contains_no_secret_placeholders() -> None:
     assert "R2_BUCKET_META=" not in text
     # meta_system is a hidden internal control plane for the MAST Worker heartbeat
     # and wake-command queue. It is never exposed through HIVE's user-facing R2 lanes.
-    assert "R2_BUCKET_META_SYSTEM=metasystem" in text
+    assert dotenv_values("HIVE-PRODUCTION-SHARED.env").get("R2_BUCKET_META_SYSTEM")
     assert "FORWARDED_ALLOW_IPS=127.0.0.1" in text
     assert "FORWARDED_ALLOW_IPS=*" not in text
 
@@ -53,41 +57,85 @@ def test_koyeb_secrets_file_is_secrets_only() -> None:
     assert all("{{ secret." in line for line in lines)
 
 
-def test_settings_loads_repo_shared_env_file() -> None:
-    from app.core.config import Settings
+def test_repo_shared_env_retains_operational_defaults() -> None:
+    # Verify policy and shape without publishing deployment-specific settings.
+    values = dotenv_values("HIVE-PRODUCTION-SHARED.env")
+    assert values["DATABASE_AUTO_INIT"].lower() == "true"
+    assert values["DATABASE_BACKEND"] == "d1"
+    assert values["DATABASE_D1_DATABASE_ID"]
+    assert values["AI_SEARCH_ENABLED"].lower() == "true"
+    assert values["AI_SEARCH_MANAGE_SOURCE_FILTER"].lower() == "true"
+    assert values["AI_SEARCH_R2_PREFIX"] == "manifests/"
+    assert values["R2_BUCKET_REPOSITORIES"]
+    assert not values.get("R2_PUBLIC_BASE_URL_REPOSITORIES")
+    assert not values.get("R2_PUBLIC_BASE_URL_AUDITS")
+    assert "*" not in values["ALLOWED_HOSTS"]
+    assert values["MAST_MONITOR_MODE"] == "auto"
+    assert values["REPOSITORY_GITHUB_REFRESH_ENABLED"].lower() == "true"
 
-    settings = Settings(_env_file="HIVE-PRODUCTION-SHARED.env")
-    assert settings.app_version == "1.31-production"
+
+def test_settings_loads_synthetic_shared_env_file(tmp_path) -> None:
+    template = tmp_path / "shared.env"
+    template.write_text(
+        "APP_ENV=development\n"
+        "APP_VERSION=fixture-version\n"
+        "DATABASE_AUTO_INIT=true\n"
+        "DATABASE_BACKEND=d1\n"
+        "DATABASE_D1_DATABASE_ID=00000000-0000-4000-8000-000000000000\n"
+        "R2_BUCKET_REPOSITORIES=fixture-repositories\n"
+        "R2_BUCKET_META_SYSTEM=fixture-control\n"
+        "AI_SEARCH_ENABLED=true\n"
+        "AI_SEARCH_INSTANCE=fixture-index\n"
+        "AI_SEARCH_MANAGE_SOURCE_FILTER=true\n"
+        "AI_SEARCH_R2_PREFIX=manifests/\n"
+        "AI_SEARCH_EXCLUDED_SOURCES=fixture-art,fixture-audio,fixture-images\n"
+        "ALLOWED_HOSTS=ui.example.invalid,api.example.invalid\n"
+        "AIMS_OPERATIONAL_HEALTH_URL=https://aims.example.invalid/readyz\n"
+        "AIMS_UI_HEALTH_URL=https://chat.example.invalid/livez\n"
+        "AIMS_UI_READINESS_URL=https://chat.example.invalid/readyz\n"
+        "MAST_MONITOR_MODE=auto\n"
+        "REPOSITORY_GITHUB_REFRESH_ENABLED=true\n"
+        "RAMS_PRIVATE_MESH=false\n"
+        "RAMS_BASE_URL=https://legacy.example.invalid\n"
+    )
+    private_origin = "http://rams.fixture.internal:8000"
+    settings = Settings(_env_file=template, RAMS_PRIVATE_MESH=True,
+                        RAMS_BASE_URL=private_origin, RAMS_HEALTH_URL=private_origin + "/livez",
+                        RAMS_READINESS_URL=private_origin + "/readiness")
+    assert settings.app_version == "fixture-version"
     assert settings.database_auto_init is True
     assert settings.database_backend == "d1"
-    assert settings.database_d1_database_id == "ce7cddf2-7bab-47e7-aa24-f2257184835c"
-    assert settings.default_model == "openai/gpt-5.6-luna"
-    assert settings.cheap_model == "openai/gpt-5.6-luna"
-    assert settings.balanced_model == "openai/gpt-6.1-terra"
-    assert settings.audit_model == "openai/gpt-6.1-terra"
-    assert settings.premium_model == "openai/gpt-6.1-sol"
-    assert settings.code_model == "openai/gpt-5.6-luna"
-    assert settings.r2_bucket_repositories == "hive-repositories"
+    assert settings.database_d1_database_id == "00000000-0000-4000-8000-000000000000"
+    assert settings.r2_bucket_repositories == "fixture-repositories"
     assert settings.r2_public_base_url_repositories == ""
     assert settings.r2_public_base_url_audits == ""
     assert settings.ai_search_enabled is True
-    assert settings.ai_search_instance == "hive-repositories"
+    assert settings.ai_search_instance == "fixture-index"
     assert settings.ai_search_manage_source_filter is True
     assert settings.ai_search_r2_prefix == "manifests/"
-    assert settings.ai_search_excluded_sources == ["brand-assets", "podcastart", "blog-images"]
+    assert settings.ai_search_excluded_sources == ["fixture-art", "fixture-audio", "fixture-images"]
     assert {"art", "blog_images", "brand_assets"}.isdisjoint(
         {item["lane"] for item in settings.r2_all_lanes}
     )
     assert settings.r2_lane("meta") is None
     assert settings.r2_lane("meta_system") is None
-    assert "hive.jonathan-harris.online" in settings.effective_allowed_hosts
-    assert "liable-loreen-jonathanharris-57884580.koyeb.app" in settings.effective_allowed_hosts
-    assert "*.koyeb.app" not in settings.effective_allowed_hosts
-    assert settings.aims_operational_health_url == "https://zeroth-kara-jonathanharris-3296ed37.koyeb.app/readyz"
-    assert settings.aims_ui_health_url == "https://chat.jonathan-harris.online/livez"
-    assert settings.aims_ui_readiness_url == "https://chat.jonathan-harris.online/readyz"
+    assert settings.effective_allowed_hosts == ["ui.example.invalid", "api.example.invalid"]
+    assert settings.aims_operational_health_url == "https://aims.example.invalid/readyz"
+    assert settings.aims_ui_health_url == "https://chat.example.invalid/livez"
+    assert settings.aims_ui_readiness_url == "https://chat.example.invalid/readyz"
     assert settings.mast_monitor_mode == "auto"
     assert settings.repository_github_refresh_enabled is True
+    assert settings.rams_private_mesh is True
+    assert settings.rams_base_url == private_origin
+    assert settings.rams_health_url == private_origin + "/livez"
+    assert settings.rams_readiness_url == private_origin + "/readiness"
+    # Production rejects absent route configuration and synthetic non-provisioned
+    # endpoints. Exact deployed-address acceptance is covered independently.
+    with pytest.raises(ValidationError, match="Production RAMS"):
+        Settings(_env_file=None, APP_ENV="production")
+    with pytest.raises(ValidationError, match="exact provisioned private origin"):
+        Settings(_env_file=template, APP_ENV="production", RAMS_PRIVATE_MESH=True,
+                 RAMS_BASE_URL=private_origin)
 
 
 def test_mast_auto_monitoring_uses_koyeb_control_plane_for_worker() -> None:
@@ -111,7 +159,7 @@ def test_mast_auto_monitoring_prefers_configured_durable_heartbeat() -> None:
         cf_r2_endpoint_url="https://example.r2.cloudflarestorage.com",
         cf_r2_access_key_id="access",
         cf_r2_secret_access_key="secret",
-        r2_bucket_meta_system="metasystem",
+        r2_bucket_meta_system="fixture-control",
     )
     mast_target = next(target for target in _targets(settings) if target.repo == "MAST")
     assert _mast_monitor_mode(settings, mast_target) == "r2"
