@@ -43,7 +43,7 @@ FROM crypto AS crypto-service
 COPY --from=private-http-deps /build/deps /usr/local/lib/python3.14/site-packages/
 COPY --from=private-owner-outbound-deps /build/deps /usr/local/lib/python3.14/site-packages/
 COPY crypto_service.py ingestion_claims.py owner_delivery.py owner_delivery_evidence.py owner_outbound.py \
-     owner_release.py browser_approval.py claim_client.py private_app.py provenance_attestation.py lifecycle_guard.py lifecycle_peer.py /opt/vault/
+     owner_release.py browser_approval.py claim_client.py private_app.py provenance_attestation.py lifecycle_guard.py lifecycle_peer.py work_custody.py /opt/vault/
 # This authenticated operator producer ingress is Koyeb Private only.
 # No release route, signing key, InstaBox CLI, or provider credential here.
 ENTRYPOINT ["python", "-I", "-B", "-m", "uvicorn", "--app-dir", "/opt/vault", \
@@ -67,7 +67,7 @@ RUN apt-get update \
     && python -m pip uninstall --yes pip
 COPY --from=transport-build /opt/instabox/0.8.837/instabox /opt/instabox/0.8.837/instabox
 COPY --from=private-http-deps /build/deps /usr/local/lib/python3.14/site-packages/
-COPY instabox_transport.py transport_service.py lifecycle_guard.py lifecycle_peer.py /opt/vault/
+COPY instabox_transport.py transport_service.py lifecycle_guard.py lifecycle_peer.py work_custody.py /opt/vault/
 USER 10001:10001
 STOPSIGNAL SIGTERM
 # No public Koyeb route. Deployment must verify private-mesh reachability.

@@ -197,12 +197,12 @@ class CryptoService:
         attestation = self.attestor.attest(result, int(self.clock())) if self.attestor is not None else None
         return result, attestation
 
-    def clear_inflight(self, task):
+    def clear_inflight(self, task, work):
         if not task.cancelled():
             task.exception()  # consume exceptions after a parent request disconnects
         self.busy = False
         if self.fence is not None:
-            self.fence.leave("seal")
+            self.fence.settle(work)
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "lifespan":
@@ -227,9 +227,18 @@ class CryptoService:
             return await reply(send, exc.code, FAIL[exc.code])
         if self.busy:
             return await reply(send, 429, FAIL[429])
-        if self.fence is not None and not self.fence.enter("seal"):
-            return await reply(send, 503, FAIL[503])
         self.busy = True
+        work = None
+        try:
+            if self.fence is not None:
+                work = await self.fence.admit_async("seal")
+                if work is None:
+                    self.busy = False
+                    return await reply(send, 503, FAIL[503])
+        except BaseException:
+            self.busy = False
+            raise
+        terminal = "no_effect"
         task = None
         signed = None
         attestation = None
@@ -240,6 +249,7 @@ class CryptoService:
                 if (not int(issued) <= int(self.clock()) < int(issued) + TTL
                         or not hmac.compare_digest(gate.request_proof(job, issued, clear), proof)):
                     raise Rejected(401)
+                terminal = None  # provider/claim work may now have remote effects
                 task = asyncio.create_task(asyncio.to_thread(
                     self.run_ingestion, gate, engine, custody, claims, job, issued, clear))
                 result, attestation = await asyncio.shield(task)
@@ -260,14 +270,19 @@ class CryptoService:
                 if task is not None and not task.done():
                     # A cancelled request never frees the one worker slot while its
                     # subprocess or provider operation can still have effects.
-                    task.add_done_callback(self.clear_inflight)
+                    task.add_done_callback(lambda done: self.clear_inflight(done, work))
                     deferred = True
                 else:
                     self.busy = False
             await reply(send, *response, proof=signed, attestation=attestation if signed else None)
+            if response[0] == 201 and signed is not None:
+                # Exact claim, store/restore/readback, verification and signed
+                # response were completed; independent claim/provenance checks
+                # remain separately required for global pause.
+                terminal = "confirmed"
         finally:
             if self.fence is not None and not deferred:
-                self.fence.leave("seal")
+                await self.fence.settle_async(work, terminal)
 
 
 def make_app(env):
