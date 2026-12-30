@@ -112,6 +112,11 @@ jobs:
             sleep 1
           done
           test "$verified" = true
+          docker_local rm -f "$handle" >/dev/null
+          trap - EXIT
+          env -i PATH=/usr/bin:/bin:/usr/local/bin HOME="$RUNNER_TEMP" \
+            DOCKER_CONFIG="$RUNNER_TEMP/vault-role-local-docker" \
+            bash tools/instabox-vault/deployment/check_transport_boot.sh vault-transport:verified
 
       - name: Reconfirm reviewed SHA and latest successful gate attempts before publication
         env:

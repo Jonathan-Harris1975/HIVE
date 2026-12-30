@@ -64,7 +64,9 @@ RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
-    && python -m pip uninstall --yes pip
+    && python -m pip uninstall --yes pip \
+    && install -d -m 0700 -o vault -g vault \
+        /var/lib/vault-transport/spool /var/lib/vault-transport/state
 COPY --from=transport-build /opt/instabox/0.8.837/instabox /opt/instabox/0.8.837/instabox
 COPY --from=private-http-deps /build/deps /usr/local/lib/python3.14/site-packages/
 COPY instabox_transport.py transport_service.py lifecycle_guard.py lifecycle_peer.py work_custody.py /opt/vault/

@@ -128,6 +128,9 @@ jobs:
             handle=""
             test "$denied" = 1
           done
+      - name: Verify configured transport boot remains private and closed
+        working-directory: tools/instabox-vault
+        run: bash deployment/check_transport_boot.sh private-vault-transport:fixture
       - name: Validate real runner-local OCI receipts (no upload)
         working-directory: tools/instabox-vault
         run: bash deployment/rehearse_oci.sh "$(git rev-parse HEAD)"
