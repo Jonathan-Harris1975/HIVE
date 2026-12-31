@@ -9,17 +9,26 @@ hostname, workers.dev or preview URL is allowed. Do not enable either flag
 until deployment, existing cost allowance, private transport, exact identity,
 work admission and source-authorization controls have been verified.
 
-A trusted source authorizer supplies the exact immutable job ID, source SHA-256,
-byte length and content bytes; authorization for one job is not reusable for
-another job ID. Before calling, the input role must prove exact approved source
+An independently enrolled source authorizer signs a compact canonical Ed25519
+`hive-vault-source-authorization+jwt` permit for the exact immutable job ID,
+source SHA-256, size, producer and instance, issuer `hive-vault-owner-source-authorizer`,
+audience `hive-vault-private-seal-producer`, purpose `seal-approved-source`, and
+a 90-second lifetime (`iat`, `exp=iat+90`). The producer holds only the
+separate `VAULT_SOURCE_AUTHORIZATION_KID` and `VAULT_SOURCE_AUTHORIZATION_PUBLIC_KEY`
+public pin; the source-authorization signer must never be held by the input
+bearer holder, producer, crypto provenance signer, shared Chat or transport.
+An input bearer and caller-supplied digest alone never authorize anything.
+Authorization for one job is not reusable for another job ID. Before calling, the input role must prove exact approved source
 identity and the existing guarded pair wake/readiness receipt. Input bearer
 and named binding are both required. `POST` only to
 `https://hive-vault-producer.internal/v1/seal-approved-source`; binary 1 byte to
-8 MiB, Content-Length, X-Vault-Approved-Job-ID and
-X-Vault-Approved-Source-SHA256. No cookie, Origin, Access assertion or encoding.
+8 MiB, Content-Length, X-Vault-Approved-Job-ID,
+X-Vault-Approved-Source-SHA256 and X-Vault-Source-Authorization. No cookie, Origin, Access assertion or encoding.
 The caller must never create a substitute job ID after an uncertain dispatch.
 
-The producer checks the exact bytes, generates the crypto request HMAC, and
+The producer verifies the independent signature and expiry before reading the
+source, checks the exact bytes and expiry again, generates the crypto request
+HMAC, and
 burns a single job-specific SQLite reservation before its first remote action.
 The sole provider request is a private VPC Service binding to the existing
 `hive-vault-crypto.hive-vault.internal:8000` `/v1/seal-and-store` endpoint.
@@ -30,7 +39,7 @@ adapter independently checks the response receipt and the existing writer
 independently verifies Ed25519 and the append-only D1 insert. The only success
 returned is verified ciphertext metadata. The source is not persisted by the
 producer and the owned buffer is cleared best-effort; managed-host memory
-custody remains a separate prerequisite. No file download or decryption route.
+custody remains a separate prerequisite. No file download or decryption route. The signed permit is never persisted.
 The SQLite reservation holds only opaque job ID and held/verified state; never
 store input SHA, file, attestation, HMAC, raw credential or path. A readback,
 reconciliation or retry authority is NOT provided by this worker. Operator
@@ -48,7 +57,8 @@ metadata reservation per approved job; no cron, model or external runtime.
 
 Tests: `node --test test_private_producer.mjs`. Synthetic fixtures exercise
 exact byte/HMAC verification, failed/ambiguous responses, concurrent replay,
-denied browser/invalid metadata, and an actual verified-provenance Worker with
+denied browser/invalid metadata, forged, expired, altered or wrong-purpose
+source permits, and an actual verified-provenance Worker with
 SQLite schema. They do not establish account-specific live private ingress,
 actual authorization, platform memory custody, provider write or owner release.
 Before launch prove one explicitly approved synthetic object with real signed
