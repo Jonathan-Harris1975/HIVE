@@ -65,7 +65,8 @@ async function requestProof(env,jobId,issuedAt,clearHash,length) {
 // input digest are stored. The caller cannot read, reset, or rearm this slot.
 export async function sealApprovedSource(request,env,admission,now=()=>Math.floor(Date.now()/1000)) {
   const meta=inputMetadata(request,env);if(!meta)return deny();
-  if(!admission||typeof admission.reserve!=='function'||typeof admission.confirm!=='function')return unavailable();
+  if(!admission||typeof admission.reserve!=='function'||typeof admission.confirm!=='function'
+    ||typeof admission.authorize!=='function')return unavailable();
   let clear;try {
     clear=await bodyBytes(request,meta.length);
     const clearHash=hex(await crypto.subtle.digest('SHA-256',clear));
@@ -73,6 +74,11 @@ export async function sealApprovedSource(request,env,admission,now=()=>Math.floo
     const issuedAt=now();if(!Number.isSafeInteger(issuedAt)||issuedAt<=0)return unavailable();
     const proof=await requestProof(env,meta.jobId,issuedAt,clearHash,meta.length);
     if(request.signal.aborted)return deny();
+    // Independently authenticated, single-use authorization for this exact job
+    // ID and source digest (instance identity + bounded expiry). Required before
+    // any custody reservation or provider I/O: caller metadata plus the shared
+    // input bearer is not approval.
+    if(!(await admission.authorize(meta.jobId,meta.expected)))return unavailable();
     if(!await admission.reserve(meta.jobId))return response(409,{status:'unverified-hold'});
     // No replay or fallback: a timeout may be ambiguous. Even if the backend
     // has no effects the exact reserved job remains held for operator review.
