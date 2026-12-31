@@ -19,10 +19,10 @@ is the approval authority; the input role is not.
 The named role accepts only a 512-byte bounded JSON POST to the exact internal
 path with the four fields `authorization_id`, `job_id`, `source_sha256`,
 `size_bytes`. The entire tuple must equal the independently deployed pins.
-It cannot reconfigure, enrol, list or reset jobs. The single per-instance
+It cannot reconfigure, enrol, list or reset jobs. The single fixed-name (independent of configured producer instance)
 SQLite object durably consumes both approval ID and job ID before signing
 the 90-second permit. Expired, mismatched, duplicate and uncertain calls deny
-or hold; no replay on response loss, even after restart or changed config.
+or hold; no replay on response loss, even after restart or changed config (including producer instance rotation).
 Stored tombstones contain opaque IDs only. The key pair is verified before
 consumption and the exact canonical signed permit is checked before return.
 

@@ -40,12 +40,13 @@ test('actual named entrypoint and storage adapter route exactly one configured a
  const {default:entry,VaultApprovedSourceAuthorization,VaultSourceAuthorizationState}=await import('./source-authorizer-worker.mjs');
  const f=fixture(),values=new Map();let queue=Promise.resolve(),routed=0;
  const state={id:'fixed-slot',storage:{transaction(fn){const result=queue.then(()=>fn({get:k=>values.get(k),put:(k,v)=>values.set(k,v)}));queue=result.catch(()=>{});return result;}}};
- const doInstance=new VaultSourceAuthorizationState(state,f.env);f.env.VAULT_SOURCE_AUTHORIZATION_STATE={idFromName:name=>{assert.equal(name,instance+':source');return 'fixed-slot';},getByName:name=>{assert.equal(name,instance+':source');routed++;return {fetch:r=>doInstance.fetch(r)};}};
+ const doInstance=new VaultSourceAuthorizationState(state,f.env);f.env.VAULT_SOURCE_AUTHORIZATION_STATE={idFromName:name=>{assert.equal(name,'vault-source-authorization-ledger-v1');return 'fixed-slot';},getByName:name=>{assert.equal(name,'vault-source-authorization-ledger-v1');routed++;return {fetch:r=>doInstance.fetch(r)};}};
  const named=new VaultApprovedSourceAuthorization({},f.env);
  assert.equal(entry.fetch().status,403);
  assert.equal((await named.fetch(f.request({...f.input,job_id:'d'.repeat(32)}))).status,403);assert.equal(routed,0);
  const rs=await Promise.all([named.fetch(f.request()),named.fetch(f.request())]);assert.deepEqual(rs.map(x=>x.status).sort(),[201,403]);assert.equal(values.size,2);
  const newAuthorization='f'.repeat(32);f.env.VAULT_SOURCE_AUTHORIZATION_ID=newAuthorization;
+ f.env.VAULT_PRODUCER_INSTANCE='d'.repeat(32); // rotated producer identity cannot erase the ledger
  assert.equal((await named.fetch(f.request({...f.input,authorization_id:newAuthorization}))).status,403);
  assert.equal(values.size,2);
  const mismatch=new VaultSourceAuthorizationState({...state,id:'wrong'},f.env);assert.equal((await mismatch.fetch(f.request({...f.input,authorization_id:newAuthorization}))).status,403);
