@@ -7,14 +7,14 @@ const deny=()=>Response.json({status:'denied'},{status:403,headers:{'cache-contr
 export class VaultPrivateSealProducer extends WorkerEntrypoint {
   async fetch(request) {
     const job=await approvedJob(request,this.env);if(!job||!this.env.VAULT_PRODUCER_JOB_STATE)return deny();
-    return this.env.VAULT_PRODUCER_JOB_STATE.getByName(this.env.VAULT_PRODUCER_INSTANCE+':'+job).fetch(request);
+    return this.env.VAULT_PRODUCER_JOB_STATE.getByName(job).fetch(request);
   }
 }
 export class VaultProducerJobState extends DurableObject {
   async fetch(request) {
     const job=await approvedJob(request,this.env);if(!job)return deny();
     // Refuse misrouted requests to another object's reservation.
-    const exact=this.env.VAULT_PRODUCER_JOB_STATE.idFromName(this.env.VAULT_PRODUCER_INSTANCE+':'+job);
+    const exact=this.env.VAULT_PRODUCER_JOB_STATE.idFromName(job);
     if(String(exact)!==String(this.ctx.id))return deny();
     return sealApprovedSource(request,this.env,{
       reserve:id=>this.ctx.storage.transaction(async tx=>{if(await tx.get('reservation'))return false;await tx.put('reservation',{job:id,state:'held'});return true;}),

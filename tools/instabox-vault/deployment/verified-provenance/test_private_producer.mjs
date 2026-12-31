@@ -51,7 +51,7 @@ test('actual named Worker and job DO entrypoints deny default and mismatched slo
   register('data:text/javascript,'+encodeURIComponent(`export function resolve(s,c,next){if(s==='cloudflare:workers')return {url:${JSON.stringify(shim)},shortCircuit:true};return next(s,c)}`),import.meta.url);
   const {default: entry,VaultPrivateSealProducer,VaultProducerJobState}=await import('./private-producer-worker.mjs');
   const f=fixtures(); const values=new Map();const tx={get:async key=>values.get(key),put:async(key,value)=>values.set(key,value)}; const ctx={id:'fixture:'+JOB,storage:{transaction:fn=>fn(tx)}};
-  let routed=0;const realDO=new VaultProducerJobState(ctx,f.env); f.env.VAULT_PRODUCER_JOB_STATE={idFromName:name=>{assert.equal(name,INSTANCE+':'+JOB);return 'fixture:'+JOB;},getByName:name=>{routed++;assert.equal(name,INSTANCE+':'+JOB);return {fetch:req=>realDO.fetch(req)}}};
+  let routed=0;const realDO=new VaultProducerJobState(ctx,f.env); f.env.VAULT_PRODUCER_JOB_STATE={idFromName:name=>{assert.equal(name,JOB);return 'fixture:'+JOB;},getByName:name=>{routed++;assert.equal(name,JOB);return {fetch:req=>realDO.fetch(req)}}};
   assert.equal(entry.fetch(f.request()).status,403);const named=new VaultPrivateSealProducer({},f.env);
   for(const headers of [
     {'x-vault-approved-job-id':'f'.repeat(32),'x-vault-source-authorization':sourcePermit(clear,{},unauthorizedKeys.privateKey)},
