@@ -109,3 +109,10 @@ provenance, production cloud storage, or a successful export.
 python3 -B test_provenance_attestation.py
 node --test deployment/verified-provenance/test_worker.mjs
 ```
+
+## Registered private seal producer candidate
+
+See [the route-less private producer](README.private-producer.md) for the
+separately enrolled, disabled operator-only implementation, fixed private
+crypto request and terminal job reservation. No deployment, caller authority,
+secret, input route, provider write or live acceptance is provisioned by source.
