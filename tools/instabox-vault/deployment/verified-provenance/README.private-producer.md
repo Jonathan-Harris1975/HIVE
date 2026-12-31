@@ -17,7 +17,7 @@ a 90-second lifetime (`iat`, `exp=iat+90`). The producer holds only the
 separate `VAULT_SOURCE_AUTHORIZATION_KID` and `VAULT_SOURCE_AUTHORIZATION_PUBLIC_KEY`
 public pin; the source-authorization signer must never be held by the input
 bearer holder, producer, crypto provenance signer, shared Chat or transport.
-An input bearer and caller-supplied digest alone never authorize anything.
+An input bearer and caller-supplied digest alone never authorize anything. The named entrypoint verifies the complete signed permit before selecting any per-job Durable Object; the object independently rechecks it.
 Authorization for one job is not reusable for another job ID. Before calling, the input role must prove exact approved source
 identity and the existing guarded pair wake/readiness receipt. Input bearer
 and named binding are both required. `POST` only to

@@ -6,13 +6,13 @@ const deny=()=>Response.json({status:'denied'},{status:403,headers:{'cache-contr
 // default fetch entrypoint is permanently denied, including workers.dev.
 export class VaultPrivateSealProducer extends WorkerEntrypoint {
   async fetch(request) {
-    const job=approvedJob(request,this.env);if(!job||!this.env.VAULT_PRODUCER_JOB_STATE)return deny();
+    const job=await approvedJob(request,this.env);if(!job||!this.env.VAULT_PRODUCER_JOB_STATE)return deny();
     return this.env.VAULT_PRODUCER_JOB_STATE.getByName(this.env.VAULT_PRODUCER_INSTANCE+':'+job).fetch(request);
   }
 }
 export class VaultProducerJobState extends DurableObject {
   async fetch(request) {
-    const job=approvedJob(request,this.env);if(!job)return deny();
+    const job=await approvedJob(request,this.env);if(!job)return deny();
     // Refuse misrouted requests to another object's reservation.
     const exact=this.env.VAULT_PRODUCER_JOB_STATE.idFromName(this.env.VAULT_PRODUCER_INSTANCE+':'+job);
     if(String(exact)!==String(this.ctx.id))return deny();

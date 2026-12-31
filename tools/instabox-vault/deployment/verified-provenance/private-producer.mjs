@@ -89,4 +89,8 @@ export async function sealApprovedSource(request,env,admission,now=()=>Math.floo
     return response(201,verified);
   } catch {return unavailable();} finally {if(clear)clear.fill(0);}
 }
-export function approvedJob(request,env){return inputMetadata(request,env)?.jobId??null;}
+// Authenticate the complete permit before even selecting a per-job object.
+export async function approvedJob(request,env,now=Math.floor(Date.now()/1000)){
+  const meta=inputMetadata(request,env);
+  return meta&&!request.signal.aborted&&await verifySourceAuthorization(meta.authorization,env,meta,now)?meta.jobId:null;
+}
