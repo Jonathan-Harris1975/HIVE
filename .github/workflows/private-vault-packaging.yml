@@ -63,7 +63,7 @@ jobs:
           python3 -B test_provenance_attestation.py
           python3 -B test_crypto_bootstrap.py
           python3 -B test_crypto_bootstrap_real.py
-          node --test deployment/claim-ledger/test_worker.mjs deployment/ingestion-ledger/test_worker.mjs deployment/verified-provenance/test_worker.mjs deployment/verified-provenance/test_private_producer.mjs
+          node --test deployment/claim-ledger/test_worker.mjs deployment/ingestion-ledger/test_worker.mjs deployment/verified-provenance/test_worker.mjs deployment/verified-provenance/test_private_producer.mjs deployment/verified-provenance/test_source_authorizer.mjs
       - name: Verify the outbound relay wire and release gates with synthetic ciphertext
         working-directory: tools/instabox-vault
         run: |

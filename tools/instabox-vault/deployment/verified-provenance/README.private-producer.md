@@ -64,3 +64,5 @@ actual authorization, platform memory custody, provider write or owner release.
 Before launch prove one explicitly approved synthetic object with real signed
 crypto seal/store/restore readback and independent verified provenance, no
 local download, denied anonymous requests, admission and one-use behavior.
+
+Independent signer: see [the exact-source authorizer](README.source-authorizer.md).
