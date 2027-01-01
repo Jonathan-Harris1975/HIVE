@@ -325,7 +325,7 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
             else "incomplete_evidence" if status == "UNKNOWN"
             else None
         )
-        fields = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
+        fields: tuple[str, ...] = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
         if latest and "security_coverage_status" in latest:
             fields += ("security_coverage_status",)
         repositories.append({
