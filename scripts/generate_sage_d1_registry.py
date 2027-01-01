@@ -2,7 +2,8 @@
 
 Run from the HIVE root. The client sends only operation IDs and bind values;
 the companion SAGE registry contains canonical SQL, never caller SQL.
-Administrative reset/whole-lane purge are explicitly excluded.
+Administrative reset and caller-selected whole-lane purge are excluded; the
+fixed ops-event inbox action is constrained to its own lane and ID prefix.
 """
 from __future__ import annotations
 
