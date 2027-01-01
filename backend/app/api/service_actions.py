@@ -15,6 +15,7 @@ from app.core.work_custody import exact_terminal_metadata, require_request_scope
 from app.storage.d1 import D1MetadataStore
 from app.core.security import require_admin
 from app.services.repo_health import clear_repo_health_cache
+from app.services import sage_service_health
 from app.services.service_lifecycle import (
     MANAGED_SERVICES,
     ServiceResumeError,
@@ -177,6 +178,26 @@ async def ensure_ready_and_proxy(
     if repo not in MANAGED_SERVICES:
         raise HTTPException(status_code=404, detail=f"Unknown service: {repo}")
 
+    if sage_service_health.selected(settings):
+        approved = {
+            ("AIMS", "/livez"): "aims/live",
+            ("AIMS", "/readyz"): "aims/ready",
+            ("AIMS", "/ops/health"): "aims/ops-health",
+            ("AIMS", "/ops/restricted-workspace/capability"): "aims/restricted-policy",
+            ("RAMS", "/livez"): "rams/live",
+            ("RAMS", "/readiness"): "rams/ready",
+        }
+        name = approved.get((repo, body.path))
+        if name is None or body.method != "GET" or body.json_body is not None:
+            raise HTTPException(status_code=403, detail="SAGE requires a named service operation; arbitrary proxying is disabled.")
+        try:
+            await ensure_service_ready(settings, repo, timeout_seconds=body.timeout_seconds)
+            response = await sage_service_health.read(settings, name)
+            clear_repo_health_cache()
+            return {"ok": response.status_code == 200, "http_status": response.status_code,
+                    "body": response.json()}
+        except (ServiceWakeTimeout, ServiceResumeError, UnknownServiceError, httpx.HTTPError, ValueError):
+            raise HTTPException(status_code=503, detail="SAGE service operation not confirmed.") from None
     base_url = (settings.aims_health_url if repo == "AIMS" else settings.rams_health_url).strip()
     if not base_url:
         raise HTTPException(status_code=503, detail=f"{repo} base URL is not configured.")

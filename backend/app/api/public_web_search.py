@@ -74,7 +74,10 @@ async def public_search(request: Request, settings: Annotated[Settings, Depends(
         if key is None:
             return _refusal(503, "public_search_unavailable")
         try:
-            results = await search_public_tavily(query, api_key=key)
+            if settings.hive_tavily_egress_enabled:
+                results = await search_public_tavily(query, api_key=key, sage=True)
+            else:
+                results = await search_public_tavily(query, api_key=key)
         except SearchCapReached:
             return _refusal(429, "public_search_quota")
         except SearchUnavailable:

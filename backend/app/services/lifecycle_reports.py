@@ -8,6 +8,7 @@ import hashlib
 import html
 import threading
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
+from app.services import sage_github_read
 from app.services.maintenance_ledger import POLICY, approval_intervention_events, measure_operations, valid_event
 
 if TYPE_CHECKING:
@@ -683,8 +684,8 @@ def collect_council_references(storage: R2Storage, year: int, week: int) -> list
 def _current_repository_heads(storage: R2Storage) -> dict[str, str]:
     """Read each governed default branch through the existing GitHub credential."""
     settings = getattr(storage, "settings", None)
-    token = str(getattr(settings, "github_token", "") or "").strip()
-    if not settings or not token:
+    token = sage_github_read.token(settings)
+    if not settings or not sage_github_read.configured(settings):
         return {}
     import httpx
     from app.core.governed_repositories import canonical_governed_repository_id
@@ -698,7 +699,8 @@ def _current_repository_heads(storage: R2Storage) -> dict[str, str]:
 
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2022-11-28"}
-    with httpx.Client(timeout=httpx.Timeout(5.0, connect=3.0), headers=headers) as client:
+    with httpx.Client(timeout=httpx.Timeout(5.0, connect=3.0), headers=headers, **sage_github_read.options(settings)) as raw_client:
+        client = sage_github_read.wrap_sync(settings, raw_client)
         def lookup(repository: str) -> tuple[str, str | None]:
             slug = sources.get(canonical_governed_repository_id(repository) or "")
             if not slug or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
@@ -1022,8 +1024,8 @@ def _current_review_source_heads(storage: R2Storage, reviews: list[dict[str, Any
     A failed or missing lookup never falls back to a cached R2 SHA.
     """
     settings = getattr(storage, "settings", None)
-    token = str(getattr(settings, "github_token", "") or "").strip()
-    if not settings or not token:
+    token = sage_github_read.token(settings)
+    if not settings or not sage_github_read.configured(settings):
         return {}
     import httpx
     from concurrent.futures import ThreadPoolExecutor
@@ -1051,7 +1053,8 @@ def _current_review_source_heads(storage: R2Storage, reviews: list[dict[str, Any
     result: dict[tuple[str, int | None], str] = {}
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2022-11-28"}
-    with httpx.Client(timeout=httpx.Timeout(4.0, connect=2.0), headers=headers) as client:
+    with httpx.Client(timeout=httpx.Timeout(4.0, connect=2.0), headers=headers, **sage_github_read.options(settings)) as raw_client:
+        client = sage_github_read.wrap_sync(settings, raw_client)
         def lookup(item: tuple[tuple[str, int | None], str]) -> tuple[tuple[str, int | None], str | None]:
             key, slug = item
             number = key[1]

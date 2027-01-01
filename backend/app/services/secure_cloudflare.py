@@ -3,7 +3,8 @@
 The free account, not a local estimate or a gateway budget, enforces the
 daily 10,000-neuron ceiling. Do not attach a payment method or upgrade it.
 The independently checked account and account-scoped key are required.
-No ordinary chat, external tools, gateway, storage, or fallback is involved.
+No ordinary chat, external tools, AI Gateway, storage, or fallback is involved.
+The separately selected SAGE route must retain these properties.
 """
 from __future__ import annotations
 
@@ -20,6 +21,8 @@ _MODEL = "@cf/openai/gpt-oss-120b"
 _API = "https://api.cloudflare.com/client/v4/accounts/"
 _ID = re.compile(r"[a-f0-9]{32}")
 _TOKEN = re.compile(r"cfut_[A-Za-z0-9_-]{40,120}")
+_SAGE = "https://sage.jonathan-harris.online/v1/egress/hive/secure-cf/"
+_SAGE_TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _MAX_RESPONSE = 65_536
 _SECONDS = 12.0
 _METADATA_SECONDS = 4.0
@@ -35,6 +38,26 @@ Reason = Literal["ready", "disabled", "unverified", "quota_exhausted", "processo
 def configuration(settings: Settings) -> Reason:
     if settings.app_env.lower() != "production" or not settings.secure_cf_enabled:
         return "disabled"
+    if settings.hive_secure_cf_sage_enabled:
+        caller = settings.hive_secure_cf_sage_token.get_secret_value()
+        if (
+            not settings.secure_cf_free_verified
+            or settings.secure_cf_api_token.get_secret_value()
+            or not _SAGE_TOKEN.fullmatch(caller) or len(settings.admin_bearer_token) < 32
+            or caller in (
+                settings.admin_bearer_token, settings.ai_search_api_token,
+                settings.embeddings_api_token, settings.vectorize_api_token,
+                settings.d1_api_key, settings.openrouter_api_key, settings.aims_api_key,
+                settings.rams_api_key, settings.github_token,
+                settings.hive_openrouter_egress_token.get_secret_value(),
+                settings.hive_r2_egress_read_token.get_secret_value(),
+                settings.hive_r2_egress_write_token.get_secret_value(),
+                settings.redacted_analysis_service_token.get_secret_value(),
+                settings.redacted_analysis_paid_service_token.get_secret_value(),
+            )
+        ):
+            return "unverified"
+        return "ready"
     account = settings.secure_cf_account_id
     token = settings.secure_cf_api_token.get_secret_value()
     if (
@@ -73,11 +96,19 @@ async def _request(
         "Accept": "application/json", "Accept-Encoding": "identity",
         "Cache-Control": "no-store",
     }
-    timeout = _METADATA_SECONDS if metadata else _SECONDS
+    selected = settings.hive_secure_cf_sage_enabled
+    if selected:
+        headers["Authorization"] = "Bearer " + settings.hive_secure_cf_sage_token.get_secret_value()
+    timeout = (_METADATA_SECONDS if metadata else _SECONDS) + (2.0 if selected else 0.0)
     async with asyncio.timeout(timeout), httpx.AsyncClient(
         timeout=timeout, follow_redirects=False, trust_env=False,
     ) as client:
-        if metadata:
+        if selected and metadata:
+            request = client.build_request("GET", _SAGE + "readiness", headers=headers)
+        elif selected:
+            request = client.build_request("POST", _SAGE + "analyse", headers=headers,
+                                           json={"text": text, "acknowledged": True})
+        elif metadata:
             request = client.build_request(
                 "GET", base + "/models/search", headers=headers,
                 params={"search": _MODEL, "per_page": 10, "hide_experimental": "true"},
@@ -94,6 +125,8 @@ async def _request(
             )
         response = await client.send(request, stream=True)
         try:
+            if selected and response.headers.get("x-sage-secure-cf-contract") != "hive-secure-cf-v1":
+                raise ValueError("SAGE contract unverified")
             if response.status_code != 200:
                 return response.status_code, {}
             if (

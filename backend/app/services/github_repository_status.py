@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings
+from app.services import sage_github_read
 from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES
 
 PER_REPOSITORY_LIMIT = 12
@@ -114,14 +115,14 @@ async def _observe(
 async def read_github_repository_status(
     settings: Settings, *, client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    token = settings.github_token.strip()
+    token = sage_github_read.token(settings)
     sources = DEFAULT_GITHUB_SOURCES.items()
-    if not token:
+    if not sage_github_read.configured(settings):
         repositories = [_unavailable(repo_id, slug) for repo_id, slug in sources]
     else:
         async def collect(active_client: httpx.AsyncClient) -> list[dict[str, Any]]:
             return await asyncio.gather(*(
-                _observe(active_client, token, repo_id, slug) for repo_id, slug in sources
+                _observe(sage_github_read.wrap_async(settings, active_client), token, repo_id, slug) for repo_id, slug in sources
             ))
 
         if client is not None:
@@ -130,6 +131,7 @@ async def read_github_repository_status(
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(REQUEST_DEADLINE_SECONDS, connect=3),
                 limits=httpx.Limits(max_connections=len(DEFAULT_GITHUB_SOURCES)),
+                **sage_github_read.options(settings),
             ) as active_client:
                 repositories = await collect(active_client)
     return {

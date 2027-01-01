@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings
+from app.services import sage_semantic
 from app.core.redaction import redact_payload, redact_text
 
 logger = logging.getLogger("uvicorn.error.hive.embeddings")
@@ -35,6 +36,8 @@ class CloudflareEmbeddingsClient:
             and settings.embeddings_api_token
             and settings.embeddings_model
         )
+        if sage_semantic.selected(settings, "embeddings"):
+            self.enabled = settings.embeddings_enabled and sage_semantic.configured(settings, "embed")
 
     @property
     def endpoint(self) -> str:
@@ -50,6 +53,8 @@ class CloudflareEmbeddingsClient:
             "dimensions": self.settings.embeddings_dimensions,
             "account_configured": bool(self.settings.embeddings_account_id),
             "api_token_configured": bool(self.settings.embeddings_api_token),
+            "transport": "sage" if sage_semantic.selected(self.settings, "embeddings") else "direct",
+            "transport_configured": sage_semantic.configured(self.settings, "embed") if sage_semantic.selected(self.settings, "embeddings") else bool(self.settings.embeddings_api_token),
             "timeout_seconds": self.settings.embeddings_timeout_seconds,
             "max_batch_size": self.settings.embeddings_max_batch_size,
         }
@@ -67,6 +72,13 @@ class CloudflareEmbeddingsClient:
             return {"ok": False, "enabled": True, "error": "No texts supplied for embedding."}
 
         clean_texts = [text if isinstance(text, str) else str(text) for text in texts]
+        if sage_semantic.selected(self.settings, "embeddings"):
+            result = await sage_semantic.call(self.settings, "embed", {"texts": clean_texts},
+                float(self.settings.embeddings_timeout_seconds), transport=self._transport)
+            vectors = _extract_vectors(result.get("raw"))
+            if not result.get("ok") or len(vectors) != len(clean_texts) or any(len(v) != 768 for v in vectors):
+                return {**result, "ok": False, "error": "SAGE embedding receipt unavailable or invalid."}
+            return {**result, "count": len(vectors), "dimensions": 768, "vectors": vectors}
         payload = {"text": clean_texts}
         headers = {"Authorization": f"Bearer {self.settings.embeddings_api_token}", "Content-Type": "application/json"}
         timeout = max(1.0, float(self.settings.embeddings_timeout_seconds))

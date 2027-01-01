@@ -30,14 +30,14 @@ class D1MetadataStore:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.sage_role = "metadata"
 
     @property
     def enabled(self) -> bool:
         return bool(
             self.settings.d1_enabled
-            and self.settings.d1_account_id
             and self.settings.d1_database_id
-            and self.settings.d1_api_key
+            and self.settings.d1_transport_configured
         )
 
     def safe_config(self) -> dict[str, object]:
@@ -46,7 +46,9 @@ class D1MetadataStore:
             "account_id_configured": bool(self.settings.d1_account_id),
             "database_id_configured": bool(self.settings.d1_database_id),
             "database_name": self.settings.d1_database_name or None,
-            "api_key_configured": bool(self.settings.d1_api_key),
+            "api_key_configured": bool(self.settings.d1_api_key) and not self.settings.hive_d1_egress_enabled,
+            "transport": "sage" if self.settings.hive_d1_egress_enabled else "direct",
+            "transport_configured": self.settings.d1_transport_configured,
             "timeout_seconds": self.settings.d1_timeout_seconds,
             "max_attempts": self.settings.d1_max_attempts,
         }
@@ -399,6 +401,8 @@ class D1MetadataStore:
 
     def preview_database(self, name: str) -> dict[str, object]:
         """Read row counts for one configured D1 database."""
+        if self.settings.hive_d1_egress_enabled:
+            return {"ok": False, "message": "Administrative D1 database inspection is outside the SAGE operation scope."}
         allowed = {item.strip() for item in self.settings.d1_reset_database_names if item.strip()}
         if name not in allowed:
             return {"ok": False, "message": "D1 database is not configured as a reset target."}
@@ -458,6 +462,8 @@ class D1MetadataStore:
                 "message": "D1 is disabled or not configured.",
             }
 
+        if self.settings.hive_d1_egress_enabled:
+            return {"ok": False, "message": "Administrative D1 purge requires a separate owner-authorised path."}
         configured = list(dict.fromkeys(
             item.strip() for item in self.settings.d1_reset_database_names if item.strip()
         ))
@@ -486,6 +492,8 @@ class D1MetadataStore:
         }
 
     def _resolve_database_by_name(self, name: str) -> dict[str, object]:
+        if self.settings.hive_d1_egress_enabled:
+            return {"ok": False, "message": "Administrative D1 lookup outside SAGE scope."}
         endpoint = (
             f"https://api.cloudflare.com/client/v4/accounts/{self.settings.d1_account_id}"
             "/d1/database"
@@ -581,6 +589,16 @@ class D1MetadataStore:
     def _query_database(
         self, database_id: str, sql: str, params: list[Any] | None = None
     ) -> dict[str, object]:
+        if self.settings.hive_d1_egress_enabled:
+            from app.storage.sage_d1 import SageD1Error, request
+            if database_id != self.settings.d1_database_id or not self.enabled:
+                return {"ok": False, "message": "SAGE D1 database scope unavailable"}
+            try:
+                result = request(self.sage_role, self.settings.hive_d1_egress_token.get_secret_value(),
+                                 {"sql": sql, "params": params or []}, self.settings.d1_timeout_seconds)
+            except SageD1Error as exc:
+                return {"ok": False, "attempt": 1, "message": str(exc)}
+            return {"ok": True, "status_code": 200, "attempt": 1, "result": result, "errors": []}
         endpoint = (
             f"https://api.cloudflare.com/client/v4/accounts/{self.settings.d1_account_id}"
             f"/d1/database/{database_id}/query"
@@ -672,7 +690,9 @@ class RecoveryD1Store(D1MetadataStore):
     """Repository-isolated D1 coordination store; never fall back to metadata."""
 
     def __init__(self, settings: Settings, repository: str | None = None) -> None:
+        repository_id: str | None
         if repository is None:
+            repository_id = "HIVE"
             recovery_id = settings.recovery_d1_database_id
             database_name = DEFAULT_RECOVERY_D1_DATABASES["HIVE"]["name"]
         else:
@@ -698,6 +718,7 @@ class RecoveryD1Store(D1MetadataStore):
             "d1_database_id": recovery_id,
             "d1_database_name": database_name,
         }))
+        self.sage_role = "recovery_" + str(repository_id).lower().replace("-", "_")
 
     def init_schema(self) -> dict[str, object]:
         if not self.enabled:

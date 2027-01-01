@@ -12,6 +12,7 @@ import httpx
 from fastapi import HTTPException
 
 from app.core.config import Settings
+from app.services import sage_github_read
 from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES
 from app.services.repository_refresh import github_sources
 from app.storage.d1 import D1MetadataStore
@@ -38,10 +39,11 @@ async def get_high_risk_review_detail(settings: Settings, *, repository: str, nu
     if (not settings.github_risk_approvals_enabled or repository not in _allowed_repositories(settings).values()
             or repository.casefold() not in _GOVERNED_WRITE_REPOSITORIES or number < 1):
         raise HTTPException(404, detail="Review target is outside the enabled governed scope.")
-    token = settings.github_token.strip()
-    if not token:
+    token = sage_github_read.token(settings)
+    if not sage_github_read.configured(settings):
         raise HTTPException(503, detail="GitHub read access is unavailable.")
-    async with asyncio.timeout(25), httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5)) as client:
+    async with asyncio.timeout(25), httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5), **sage_github_read.options(settings)) as raw_client:
+        client = sage_github_read.wrap_async(settings, raw_client)
         pr = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", token)
         if not isinstance(pr, dict):
             raise HTTPException(404, detail="Pull request is unavailable.")
@@ -112,6 +114,8 @@ def _pilot_target(settings: Settings) -> tuple[str, int, str] | None:
 
 
 def _write_scope(settings: Settings) -> tuple[str, tuple[str, int, str] | None]:
+    if sage_github_read.selected(settings):
+        return "read_only", None
     pilot = _pilot_target(settings)
     if pilot and settings.github_risk_approvals_governed_writes_enabled:
         # Keep visibility if possible, but never broaden a configured pilot implicitly.
@@ -198,8 +202,8 @@ async def list_high_risk_pull_requests(
 ) -> dict[str, Any]:
     if not settings.github_risk_approvals_enabled:
         return {"ok": False, "error_code": "github_risk_approvals_disabled", "message": "The owner-authenticated high-risk review feature is disabled pending production acceptance."}
-    token = settings.github_token.strip()
-    if not token:
+    token = sage_github_read.token(settings)
+    if not sage_github_read.configured(settings):
         return {"ok": False, "error_code": "github_read_not_configured", "message": "GitHub repository read access is not configured."}
     repositories = _allowed_repositories(settings)
     if not repositories:
@@ -208,7 +212,8 @@ async def list_high_risk_pull_requests(
     timeout = httpx.Timeout(15.0, connect=5.0)
     if pilot and not include_read_only:
         slug, number, sha = pilot
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, **sage_github_read.options(settings)) as raw_client:
+            client = sage_github_read.wrap_async(settings, raw_client)
             pr = await _get_json(client, f"{GITHUB_API}/repos/{slug}/pulls/{number}", token)
         item = _summary(slug, pr) if isinstance(pr, dict) and _is_high_risk(pr) and not pr.get("draft") else None
         if item:
@@ -221,7 +226,8 @@ async def list_high_risk_pull_requests(
             "decision_policy": "Production pilot: only the configured repository, PR and exact head can be reviewed.",
         }
     try:
-        async with asyncio.timeout(12), httpx.AsyncClient(timeout=timeout) as client:
+        async with asyncio.timeout(12), httpx.AsyncClient(timeout=timeout, **sage_github_read.options(settings)) as raw_client:
+            client = sage_github_read.wrap_async(settings, raw_client)
             batches = await asyncio.gather(
                 *(_list_repo_prs(client, token, slug) for slug in repositories.values()),
                 return_exceptions=True,
@@ -350,6 +356,8 @@ async def decide_high_risk_pull_request(
     expected_policy_version: str,
 ) -> dict[str, Any]:
     """Submit an owner-authenticated GitHub review after refreshing all gates."""
+    if sage_github_read.selected(settings):
+        raise HTTPException(403, detail="Interactive GitHub owner writes require a separately accepted SAGE contract.")
     if not settings.github_risk_approvals_enabled:
         raise HTTPException(403, detail="Owner-authenticated GitHub reviews remain disabled until the non-production acceptance gates pass.")
     if decision not in {"approve", "request_changes"}:
@@ -707,8 +715,8 @@ async def _reconcile_audit_entry(client: httpx.AsyncClient, settings: Settings, 
         if repo_id:
             # Reuse the Production Manager's governed workflow catalogue for this
             # actual merge revision, including squash merges; never latest main.
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5), headers=_headers(settings.github_token.strip())) as release_client:
-                release = await _github_repo_evidence(release_client, repo_id=repo_id, branch="main", revision=merge_sha)
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5), headers=_headers(sage_github_read.token(settings)), **sage_github_read.options(settings)) as release_client:
+                release = await _github_repo_evidence(sage_github_read.wrap_async(settings, release_client), repo_id=repo_id, branch="main", revision=merge_sha)
             deployment = release.get("deployment") or {}
             run_id = deployment.get("run_id")
             state = "verified" if release.get("sha") == merge_sha and release.get("verification_status") == "VERIFIED" else (
@@ -740,7 +748,8 @@ async def list_high_risk_review_audit(settings: Settings, *, limit: int = 100) -
     candidates = [item for item in items if isinstance(item, dict) and item.get("source_type") == _AUDIT_TYPE
                   and isinstance(item.get("metadata"), dict)] if isinstance(items, list) else []
     deadline = asyncio.get_running_loop().time() + 25
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5), **sage_github_read.options(settings)) as raw_client:
+        client = sage_github_read.wrap_async(settings, raw_client)
         for item in candidates[:min(limit, 20)]:
             try:
                 remaining = deadline - asyncio.get_running_loop().time()

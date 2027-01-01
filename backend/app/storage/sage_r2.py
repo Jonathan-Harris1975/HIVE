@@ -19,7 +19,12 @@ MAX_DOWNLOAD = 512 * 1024 * 1024
 def configured(settings, read: bool) -> bool:
     token = (settings.hive_r2_egress_read_token if read else settings.hive_r2_egress_write_token).get_secret_value()
     other = (settings.hive_r2_egress_write_token if read else settings.hive_r2_egress_read_token).get_secret_value()
-    return bool(TOKEN.fullmatch(token) and token != other)
+    return bool(TOKEN.fullmatch(token) and token != other
+                and not any((settings.cf_r2_access_key_id, settings.cf_r2_secret_access_key,
+                             settings.r2_read_access_key_id, settings.r2_read_secret_access_key))
+                and token not in {settings.admin_bearer_token, settings.github_token,
+                                  settings.d1_api_key, settings.openrouter_api_key,
+                                  settings.aims_api_key, settings.rams_api_key})
 
 
 def fail(op: str, status: int = 503) -> ClientError:
