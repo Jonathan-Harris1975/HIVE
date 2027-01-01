@@ -287,7 +287,7 @@ async def auto_title_conversation(
 
 _REDACTED_CHAT_MODEL = "@cf/openai/gpt-oss-120b"
 _REDACTED_CHAT_IN_FLIGHT = asyncio.Lock()
-
+_REDACTED_CHAT_BUSY = False
 
 def _screen_redacted_chat(value: object) -> str | None:
     """Mirror the new UI boundary without altering the reviewed analysis contract."""
@@ -340,10 +340,15 @@ async def redacted_free_chat(request: Request, settings: Settings = Depends(get_
             return _redacted_chat_failure(issue)
     except (ValueError, RecursionError, TimeoutError, ClientDisconnect):
         return _redacted_chat_failure("invalid")
-    if _REDACTED_CHAT_IN_FLIGHT.locked():
+    global _REDACTED_CHAT_BUSY
+    if _REDACTED_CHAT_BUSY:
         return _redacted_chat_failure("busy")
-    async with _REDACTED_CHAT_IN_FLIGHT:
-        reason, reply = await secure_cloudflare.chat(settings, str(payload["text"]))
+    _REDACTED_CHAT_BUSY = True
+    try:
+        async with _REDACTED_CHAT_IN_FLIGHT:
+            reason, reply = await secure_cloudflare.chat(settings, str(payload["text"]))
+    finally:
+        _REDACTED_CHAT_BUSY = False
     if reason != "ready":
         return _redacted_chat_failure(reason)
     if _screen_redacted_chat(reply) is not None:
