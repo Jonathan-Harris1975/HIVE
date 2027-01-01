@@ -861,6 +861,14 @@ class Settings(BaseSettings):
     # Phase 10 - Connector Framework. GitHub is one of the four initial
     # connectors (OpenRouter, Cloudflare R2, Cloudflare AI Search, GitHub).
     github_token: str = Field("", validation_alias=AliasChoices("GITHUB_TOKEN"))
+    # Separately scoped connector-status egress. Other GitHub operations retain
+    # their existing paths until their own exact contracts are accepted.
+    hive_github_egress_enabled: bool = Field(
+        False, validation_alias=AliasChoices("HIVE_GITHUB_EGRESS_ENABLED")
+    )
+    hive_github_egress_caller_token: SecretStr = Field(
+        default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_GITHUB_EGRESS_CALLER_TOKEN")
+    )
     # Owner identity used by the high-risk GitHub PR approval service. The
     # interactive owner token is supplied per request by the authenticated UI
     # gateway and is never persisted by the backend.
