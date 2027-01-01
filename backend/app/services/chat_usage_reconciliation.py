@@ -10,6 +10,7 @@ import httpx
 
 from app.core.config import Settings
 from app.storage.sql_store import SqlStore
+from app.services import sage_openrouter
 
 logger = logging.getLogger("uvicorn.error.hive.chat_usage")
 
@@ -18,7 +19,7 @@ def reconcile_conversation_usage(
     settings: Settings, store: SqlStore, conversation_id: str, messages: list[dict[str, Any]],
 ) -> bool:
     """Try a bounded number of lookups; unavailable evidence stays unknown for the next read."""
-    if not settings.openrouter_api_key:
+    if not settings.openrouter_transport_configured:
         return False
     eligible = {str(message["id"]): message for message in messages if message.get("id")}
     eligible.update({str(message["id"]): message for message in store.unresolved_interrupted_usage(conversation_id) if message.get("id")})
@@ -34,12 +35,14 @@ def reconcile_conversation_usage(
     start = secrets.randbelow(len(candidates)) if candidates else 0
     for message, generation_id in (candidates[start:] + candidates[:start])[:3]:
         try:
-            response = httpx.get(
-                f"{settings.openrouter_base_url.rstrip('/')}/generation",
-                params={"id": generation_id},
-                headers={"Authorization": f"Bearer {settings.openrouter_api_key}"},
-                timeout=3.0,
-            )
+            url = sage_openrouter.target(settings, "generation")
+            kwargs: dict[str, Any] = {"params": {"id": generation_id}, "headers": sage_openrouter.headers(settings), "timeout": 3.0}
+            if settings.hive_openrouter_egress_enabled:
+                with httpx.Client(**sage_openrouter.options(settings)) as client:
+                    response = client.get(url, **kwargs)
+                sage_openrouter.ensure_response(settings, response)
+            else:
+                response = httpx.get(url, **kwargs)
             response.raise_for_status()
             data = response.json().get("data")
             if not isinstance(data, dict) or data.get("id") != generation_id:

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Exact reviewed HIVE main commit with successful push CI and security checks
+        description: Exact current reviewed HIVE main commit with successful protected CI and security checks
         required: true
         type: string
 
@@ -20,7 +20,11 @@ concurrency:
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Jonathan-Harris1975/HIVE' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.actor_id == '205491236' && github.triggering_actor == github.actor
     runs-on: ubuntu-latest
     timeout-minutes: 25
     environment: hive-private-registry
@@ -41,30 +45,10 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-          git cat-file -e "$SOURCE_SHA^{commit}"
-          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
-          gh api --method GET "/repos/$GITHUB_REPOSITORY/actions/runs" \
-            -f head_sha="$SOURCE_SHA" -f event=push -f per_page=100 > "$RUNNER_TEMP/hive-source-runs.json"
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          data = json.loads((Path(os.environ["RUNNER_TEMP"]) / "hive-source-runs.json").read_text())
-          assert 1 <= data["total_count"] <= 100
-          expected = {"CI", "CodeQL", "Security and repository quality", "Item 6 hardening"}
-          runs = {}
-          for run in data["workflow_runs"]:
-              if run["name"] not in expected:
-                  continue
-              assert run["head_sha"] == os.environ["SOURCE_SHA"]
-              assert run["event"] == "push" and run["head_branch"] == "main"
-              order = (run["run_number"], run["run_attempt"])
-              prior = runs.get(run["name"])
-              if prior is None or order > prior[0]:
-                  runs[run["name"]] = (order, run)
-          assert set(runs) == expected
-          assert all(r["status"] == "completed" and r["conclusion"] == "success" for _, r in runs.values())
-          print("Exact main source gates verified.")
-          PY
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 -B scripts/test_verify_private_hive_image_evidence.py
+          bash scripts/collect_private_hive_image_evidence.sh "$SOURCE_SHA" "$RUNNER_TEMP/hive-source-evidence"
           mkdir "$RUNNER_TEMP/hive-context"
           git archive "$SOURCE_SHA" | tar -xf - -C "$RUNNER_TEMP/hive-context"
 
@@ -115,6 +99,15 @@ jobs:
           done
           test "$started" = true
           docker exec hive-immutable-fixture python -c 'import json,urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:8080/health",timeout=3));assert d["ok"] is True and d["app"]=="HIVE"'
+
+      - name: Reconfirm exact current main and selected gate attempts before registry access
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/collect_private_hive_image_evidence.sh "$SOURCE_SHA" "$RUNNER_TEMP/hive-source-evidence-recheck"
+          cmp "$RUNNER_TEMP/hive-source-evidence/selected.json" "$RUNNER_TEMP/hive-source-evidence-recheck/selected.json"
 
       - name: Push only the verified image and confirm immutable manifest
         env:

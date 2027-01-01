@@ -49,7 +49,7 @@ def released_key(settings: Settings, *, now: datetime | None = None) -> str | No
         return None
     if key in {
         settings.admin_bearer_token, settings.aims_api_key, settings.rams_api_key,
-        settings.openrouter_api_key, settings.github_token,
+        settings.openrouter_api_key, settings.hive_openrouter_egress_token.get_secret_value(), settings.github_token,
         settings.redacted_analysis_service_token.get_secret_value(),
         settings.redacted_analysis_paid_service_token.get_secret_value(),
     } or not secrets.compare_digest(hashlib.sha256(key.encode("ascii")).hexdigest(), expected):

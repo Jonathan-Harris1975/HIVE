@@ -1486,8 +1486,8 @@ async def _run_job(
             "generated_at": _now_iso(),
         }
 
-        changed_zip = job_root / f"{repository_id}-improved-files.zip"
-        full_zip = job_root / f"{repository_id}-improved-repository.zip"
+        changed_zip = job_root / "improved-files.zip"
+        full_zip = job_root / "improved-repository.zip"
         _zip_changed_files(staging, changed_zip, changed, deleted, report)
         _zip_tree(staging, full_zip)
 
@@ -1560,12 +1560,12 @@ async def _run_job(
             orchestration=orchestration_report,
             artifacts={
                 "changed_files": {
-                    "filename": changed_zip.name,
+                    "filename": f"{repository_id}-improved-files.zip",
                     "r2_key": changed_key,
                     "durable": changed_durable,
                 },
                 "updated_repository": {
-                    "filename": full_zip.name,
+                    "filename": f"{repository_id}-improved-repository.zip",
                     "r2_key": full_key,
                     "durable": full_durable,
                 },
@@ -1617,7 +1617,7 @@ def start_improvement_job(
     require_request_scope(settings)
     if not settings.repository_manager_enabled:
         raise RepositoryImprovementError("Repository Manager is disabled")
-    if not settings.openrouter_api_key.strip():
+    if not settings.openrouter_transport_configured:
         raise RepositoryImprovementError(
             "OPENROUTER_API_KEY is required for automatic repository improvements"
         )

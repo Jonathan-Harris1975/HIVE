@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import time
@@ -11,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import httpx
-from fastapi import HTTPException, status
+from fastapi import HTTPException
 
 from app.core.config import Settings
 from app.services.context_resilience import (
@@ -20,6 +19,7 @@ from app.services.context_resilience import (
     provider_order,
 )
 from app.services.headroom_optimizer import HeadroomOptimizer, HeadroomOutcome
+from app.services import sage_openrouter
 
 logger = logging.getLogger("uvicorn.error.hive.openrouter")
 
@@ -66,6 +66,8 @@ class OpenRouterClient:
             if configured and configured[1]
             else "OPENROUTER_API_KEY"
         )
+        if self.settings.hive_openrouter_egress_enabled:
+            key_env = "HIVE_OPENROUTER_EGRESS_CALLER_TOKEN"
         source = f"{route_name}:{key_env}"
         if source in self._logged_credential_sources:
             return
@@ -77,8 +79,8 @@ class OpenRouterClient:
         )
 
     def _cache_key(self) -> str:
-        key_digest = hashlib.sha256(self.settings.openrouter_api_key.encode("utf-8")).hexdigest()[:16]
-        return f"{self.settings.openrouter_base_url.rstrip('/')}:{key_digest}"
+        namespace = self.settings.openrouter_cache_identity()
+        return f"{sage_openrouter.target(self.settings, 'models')}:{namespace}"
 
     @classmethod
     def _lock_for_cache_key(cls, cache_key: str) -> asyncio.Lock:
@@ -89,17 +91,7 @@ class OpenRouterClient:
         return lock
 
     def _headers(self) -> dict[str, str]:
-        if not self.settings.openrouter_api_key:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="OpenRouter API key is not configured",
-            )
-        return {
-            "Authorization": f"Bearer {self.settings.openrouter_api_key}",
-            "HTTP-Referer": self.settings.openrouter_site_url,
-            "X-Title": self.settings.openrouter_app_title,
-            "Content-Type": "application/json",
-        }
+        return sage_openrouter.headers(self.settings)
 
     def _record_rate_limit(self, response: httpx.Response) -> None:
         raw = response.headers.get("Retry-After", "")
@@ -140,14 +132,15 @@ class OpenRouterClient:
             if not force_refresh and cached and now - cached[0] < self._cache_seconds:
                 return cached[1]
 
-            url = f"{self.settings.openrouter_base_url.rstrip('/')}/models"
+            url = sage_openrouter.target(self.settings, "models")
             timeout = max(1.0, float(self.settings.openrouter_model_list_timeout_seconds))
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, **sage_openrouter.options(self.settings)) as client:
                 response = await client.get(
                     url,
                     headers=self._headers(),
                     params={"output_modalities": "all"},
                 )
+                sage_openrouter.ensure_response(self.settings, response)
                 response.raise_for_status()
                 payload = response.json()
                 models = payload.get("data", []) if isinstance(payload, dict) else []
@@ -541,7 +534,7 @@ class OpenRouterClient:
             clean_payload["provider"] = {**(provider if isinstance(provider, dict) else {}), "data_collection": "deny"}
             yield (
                 "direct",
-                f"{self.settings.openrouter_base_url.rstrip('/')}/chat/completions",
+                sage_openrouter.target(self.settings, "chat/completions"),
                 self._headers(),
                 clean_payload,
             )
@@ -568,11 +561,15 @@ class OpenRouterClient:
             primary = self.settings.context_primary_provider
             fallbacks = self.settings.context_fallback_providers
 
-        openrouter_url = f"{self.settings.openrouter_base_url.rstrip('/')}/chat/completions"
+        openrouter_url = sage_openrouter.target(self.settings, "chat/completions")
         openrouter_headers = self._headers()
         logger.info("context.fallback.config profile=%s primary=%s order=%s headroom_enabled=%s",
                     profile, primary, ",".join(provider_order(primary, fallbacks)), self.settings.headroom_enabled)
         for route_name in provider_order(primary, fallbacks):
+            if self.settings.hive_openrouter_egress_enabled and route_name in {"leanctx", "context_gateway", "openrouter"}:
+                # Native plugin and external compression APIs are not authorised
+                # under the selected typed SAGE transport. Local transforms remain.
+                continue
             if route_name == "leanctx":
                 base = self.settings.leanctx_base_url.strip().rstrip("/")
                 if not base:
@@ -768,10 +765,11 @@ class OpenRouterClient:
                 async with httpx.AsyncClient(timeout=(
                     httpx.Timeout(self.settings.openrouter_flex_timeout_seconds, connect=10.0)
                     if route_payload.get("service_tier") == "flex" else self._attempt_timeout()
-                )) as client:
+                ), **sage_openrouter.options(self.settings)) as client:
                     response = await client.post(
                         url, headers={**headers, "X-OpenRouter-Metadata": "enabled"}, json={**route_payload, "stream": False}
                     )
+                    sage_openrouter.ensure_response(self.settings, response)
             except httpx.TimeoutException as exc:
                 logger.info(
                     "Context route timed out route=%s model=%s error=%s",
@@ -962,8 +960,9 @@ class OpenRouterClient:
         saw_visible_token = False
 
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, **sage_openrouter.options(self.settings)) as client:
                 async with client.stream("POST", url, headers=headers, json=request_payload) as response:
+                    sage_openrouter.ensure_response(self.settings, response)
                     if response.status_code == 429:
                         self._record_rate_limit(response)
                         yield {"event": "retry_model", "status_code": 429, "message": "OpenRouter provider rate limited."}

@@ -248,7 +248,10 @@ class R2ModelRegistryPendingStore:
     def _claim_expired(self, key: str, now: float) -> bool:
         try:
             response = self._client().get_object(Bucket=self.bucket, Key=key)
-            content = response["Body"].read(self.max_bytes + 1)
+            try:
+                content = response["Body"].read(self.max_bytes + 1)
+            finally:
+                response["Body"].close()
             if len(content) > self.max_bytes:
                 return False
             payload = json.loads(content.decode("utf-8"))
@@ -286,12 +289,15 @@ class R2ModelRegistryPendingStore:
             payloads: list[tuple[str, dict[str, Any]]] = []
             for key in keys:
                 response = client.get_object(Bucket=self.bucket, Key=key)
-                size = int(response.get("ContentLength") or 0)
-                if size > self.max_bytes:
-                    raise DurablePendingStoreError(
-                        f"Pending-operation object exceeds size limit: {key}"
-                    )
-                content = response["Body"].read(self.max_bytes + 1)
+                try:
+                    size = int(response.get("ContentLength") or 0)
+                    if size > self.max_bytes:
+                        raise DurablePendingStoreError(
+                            f"Pending-operation object exceeds size limit: {key}"
+                        )
+                    content = response["Body"].read(self.max_bytes + 1)
+                finally:
+                    response["Body"].close()
                 if len(content) > self.max_bytes:
                     raise DurablePendingStoreError(
                         f"Pending-operation object exceeds size limit: {key}"

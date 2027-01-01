@@ -172,6 +172,9 @@ def _cache_key(settings: Settings) -> tuple[object, ...]:
     return (
         settings.app_env,
         settings.r2_endpoint_url,
+        settings.hive_r2_egress_enabled,
+        settings.r2_read_credentials_configured,
+        settings.r2_write_credentials_configured,
         settings.r2_multi_bucket_read_enabled,
         lanes,
     )

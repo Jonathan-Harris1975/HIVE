@@ -7,6 +7,7 @@ import httpx
 
 from app.core.config import Settings
 from app.services.openrouter import OpenRouterClient
+from app.services import sage_openrouter
 from app.services.providers.base import ProviderHealth, ProviderModelInfo, parse_provider_model
 
 
@@ -32,14 +33,15 @@ class OpenRouterProvider:
 
     async def _list_user_model_ids(self) -> set[str]:
         """Return OpenRouter models allowed by this account's provider/privacy guardrails."""
-        headers = {"Authorization": f"Bearer {self.settings.openrouter_api_key}"}
+        headers = sage_openrouter.headers(self.settings)
         async with httpx.AsyncClient(
-            timeout=max(5.0, self.settings.openrouter_model_list_timeout_seconds)
+            timeout=max(5.0, self.settings.openrouter_model_list_timeout_seconds), **sage_openrouter.options(self.settings)
         ) as client:
             response = await client.get(
-                f"{self.settings.openrouter_base_url.rstrip('/')}/models/user",
+                sage_openrouter.target(self.settings, "models/user"),
                 headers=headers,
             )
+            sage_openrouter.ensure_response(self.settings, response)
             response.raise_for_status()
             payload: Any = response.json()
         data = payload.get("data") if isinstance(payload, dict) else None

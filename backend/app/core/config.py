@@ -1,9 +1,10 @@
 import re
+import secrets
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, unquote
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES_JSON
@@ -284,6 +285,29 @@ class Settings(BaseSettings):
     )
 
     openrouter_api_key: str = Field("", validation_alias=AliasChoices("OPENROUTER_API_KEY"))
+    hive_openrouter_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_OPENROUTER_EGRESS_ENABLED"))
+    hive_openrouter_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_OPENROUTER_EGRESS_CALLER_TOKEN"))
+
+    # The process-wide cached Settings object shares a random cache namespace
+    # across clients. Changing a credential rotates it without hashing that
+    # credential or exposing it in any cache key.
+    _openrouter_cache_lease: tuple[bool, SecretStr, str] | None = PrivateAttr(default=None)
+
+    def openrouter_cache_identity(self) -> str:
+        selected = self.hive_openrouter_egress_enabled
+        credential = (self.hive_openrouter_egress_token if selected
+                      else SecretStr(self.openrouter_api_key))
+        lease = self._openrouter_cache_lease
+        if lease is None or lease[0] != selected or lease[1] != credential:
+            lease = (selected, credential, secrets.token_hex(32))
+            self._openrouter_cache_lease = lease
+        return lease[2]
+
+    @property
+    def openrouter_transport_configured(self) -> bool:
+        from app.services.sage_openrouter import configured
+        return configured(self)
+
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_site_url: str = "https://jonathan-harris.online"
     openrouter_app_title: str = Field(
@@ -490,6 +514,9 @@ class Settings(BaseSettings):
     r2_read_timeout_seconds: int = 20
     r2_max_attempts: int = 2
     r2_addressing_style: str = "path"
+    hive_r2_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_R2_EGRESS_ENABLED"))
+    hive_r2_egress_read_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_R2_EGRESS_READ_CALLER_TOKEN"))
+    hive_r2_egress_write_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_R2_EGRESS_WRITE_CALLER_TOKEN"))
     r2_multi_bucket_read_enabled: bool = Field(
         False, validation_alias=AliasChoices("R2_MULTI_BUCKET_READ_ENABLED")
     )
@@ -1221,6 +1248,9 @@ class Settings(BaseSettings):
             and self.cf_r2_access_key_id
             and self.cf_r2_secret_access_key
         )
+        if self.hive_r2_egress_enabled:
+            from app.storage.sage_r2 import configured as sage_r2_configured
+            write_credentials_configured = sage_r2_configured(self, False)
         read_credentials_configured = bool(
             write_credentials_configured
             or (
@@ -1230,6 +1260,8 @@ class Settings(BaseSettings):
                 and self.r2_read_secret_access_key
             )
         )
+        if self.hive_r2_egress_enabled:
+            read_credentials_configured = sage_r2_configured(self, True)
         for name, bucket, public_base_url, description in lanes:
             primary = name == "uploads"
             if name in self._PRIVATE_R2_LANES:
@@ -1305,6 +1337,9 @@ class Settings(BaseSettings):
 
     @property
     def r2_read_credentials_configured(self) -> bool:
+        if self.hive_r2_egress_enabled:
+            from app.storage.sage_r2 import configured
+            return configured(self, True)
         return bool(
             self.r2_write_credentials_configured
             or (
@@ -1317,6 +1352,9 @@ class Settings(BaseSettings):
 
     @property
     def r2_write_credentials_configured(self) -> bool:
+        if self.hive_r2_egress_enabled:
+            from app.storage.sage_r2 import configured
+            return configured(self, False)
         return bool(
             self.r2_endpoint_url
             and self.cf_r2_access_key_id

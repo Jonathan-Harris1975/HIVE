@@ -353,3 +353,15 @@ def test_production_readiness_accepts_default_repository_scope_and_bulk_limits()
     assert scope.status == "ok"
     assert "12% per pass" in scope.message
     assert bulk.status == "ok"
+
+
+def test_sage_r2_readiness_does_not_require_direct_provider_keys() -> None:
+    overrides = {"PRODUCTION_REQUIRE_R2": True, "HIVE_R2_EGRESS_ENABLED": True,
+                 "HIVE_R2_EGRESS_READ_CALLER_TOKEN": "r" * 43,
+                 "HIVE_R2_EGRESS_WRITE_CALLER_TOKEN": "w" * 43,
+                 "CF_R2_ACCOUNT_ID": "", "CF_R2_ACCESS_KEY_ID": "",
+                 "CF_R2_SECRET_ACCESS_KEY": "", "R2_BUCKET_UPLOADS": "ops-chat-uploads"}
+    report = build_readiness_report(_production_settings(**overrides))
+    assert report.ready
+    overrides["HIVE_R2_EGRESS_READ_CALLER_TOKEN"] = "w" * 43
+    assert not build_readiness_report(_production_settings(**overrides)).ready

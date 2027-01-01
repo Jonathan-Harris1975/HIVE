@@ -226,7 +226,7 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
     checks.append(
         _check(
             "openrouter",
-            bool(settings.openrouter_api_key) or not settings.production_require_openrouter,
+            settings.openrouter_transport_configured or not settings.production_require_openrouter,
             "OpenRouter is configured.",
             "OPENROUTER_API_KEY is missing while PRODUCTION_REQUIRE_OPENROUTER=true.",
             required=production and settings.production_require_openrouter,
@@ -241,13 +241,19 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
     )
     r2_any = any(r2_values[:3])
     r2_complete = all(r2_values)
+    if settings.hive_r2_egress_enabled:
+        r2_any = True
+        r2_complete = bool(settings.cf_r2_bucket and settings.r2_read_credentials_configured
+                           and settings.r2_write_credentials_configured)
     r2_required = production and settings.production_require_r2
     checks.append(
         _check(
             "r2",
             r2_complete or (not r2_any and not settings.production_require_r2),
             "Primary R2 upload storage is configured.",
-            "R2 configuration is missing or partial. Check account ID, access key, secret, and bucket.",
+            ("SAGE R2 requires its distinct read/write caller identities and upload bucket."
+             if settings.hive_r2_egress_enabled else
+             "R2 configuration is missing or partial. Check account ID, access key, secret, and bucket."),
             required=r2_required or (production and r2_any),
         )
     )
@@ -266,6 +272,8 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
         settings.r2_write_credentials_configured
         or (settings.r2_read_access_key_id and settings.r2_read_secret_access_key)
     )
+    if settings.hive_r2_egress_enabled:
+        multi_bucket_read_complete = settings.r2_read_credentials_configured
     checks.append(
         _check(
             "r2_multi_bucket_read",

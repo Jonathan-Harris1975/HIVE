@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 from urllib.parse import quote, unquote
 
 import boto3
@@ -99,6 +100,10 @@ class R2Storage:
             and settings.cf_r2_secret_access_key
         )
         self.read_enabled = bool(settings.r2_read_credentials_configured)
+        if settings.hive_r2_egress_enabled:
+            self.write_enabled = settings.r2_write_credentials_configured
+            self.read_enabled = settings.r2_read_credentials_configured
+            self.enabled = True  # selected transport must not silently switch storage backend
         self._client = None
         self._read_client = None
 
@@ -111,6 +116,9 @@ class R2Storage:
             )
 
     def client(self, *, read_only: bool = False):
+        if self.settings.hive_r2_egress_enabled:
+            from app.storage.sage_r2 import SageR2Client
+            return SageR2Client(self.settings, read_only)
         if read_only:
             if not self.read_enabled:
                 raise RuntimeError("Cloudflare R2 multi-bucket read access is not configured")
@@ -172,27 +180,35 @@ class R2Storage:
         bucket: str | None = None,
         public_base_url: str | None | object = _DEFAULT_PUBLIC_BASE,
     ) -> StoredObject:
-        digest = sha256_file(path)
         extra_args = {"ContentType": content_type} if content_type else {}
         bucket_name = bucket or self.settings.cf_r2_bucket
         if not bucket_name:
             raise RuntimeError("R2 upload bucket is not configured")
         self._assert_bucket_allowed(bucket_name)
+        upload_size: int | None = None
+
+        def capture(handle: BinaryIO, size: int) -> None:
+            nonlocal upload_size
+            if self.settings.hive_r2_egress_enabled:
+                self.client().upload_stream(handle, size, bucket_name, key, ExtraArgs=extra_args)
+            else:
+                self.client().upload_fileobj(handle, bucket_name, key, ExtraArgs=extra_args)
+            upload_size = size
+
         try:
-            self.client().upload_file(
-                str(path),
-                bucket_name,
-                key,
-                ExtraArgs=extra_args,
-            )
+            # Capture size from the already-open ingestion file descriptor for
+            # both transports; never resolve or stat a second caller path.
+            digest = sha256_file(path, transfer=capture)
         except ClientError as exc:
             raise RuntimeError(f"R2 upload failed for {bucket_name}/{key}: {_format_client_error(exc)}") from exc
         except BotoCoreError as exc:
             raise RuntimeError(f"R2 upload failed for {bucket_name}/{key}: {exc}") from exc
+        if upload_size is None:
+            raise RuntimeError("R2 upload source size was not verified")
         return StoredObject(
             key=key,
             bucket=bucket_name,
-            size_bytes=path.stat().st_size,
+            size_bytes=upload_size,
             sha256=digest,
             public_url=self.public_url_for_key(key, public_base_url=public_base_url),
         )
@@ -384,7 +400,10 @@ class R2Storage:
                     f"Object is {size_bytes} bytes; max read size is {max_bytes} bytes"
                 )
             response = self.client(read_only=read_only).get_object(Bucket=bucket_name, Key=key)
-            content = response["Body"].read(max_bytes + 1)
+            try:
+                content = response["Body"].read(max_bytes + 1)
+            finally:
+                response["Body"].close()
         except ValueError:
             raise
         except ClientError as exc:
@@ -502,11 +521,17 @@ def _clean_etag(value: Any) -> str | None:
     return str(value).strip('"')
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, *, transfer: Callable[[BinaryIO, int], None] | None = None) -> str:
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             hasher.update(chunk)
+        if transfer is not None:
+            size = os.fstat(handle.fileno()).st_size
+            if handle.tell() != size:
+                raise OSError("R2 upload source changed during hashing")
+            handle.seek(0)
+            transfer(handle, size)
     return hasher.hexdigest()
 
 

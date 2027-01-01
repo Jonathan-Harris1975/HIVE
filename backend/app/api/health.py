@@ -23,9 +23,10 @@ async def health() -> dict[str, object]:
 
     # Derive the top-level flags the HIVE-UI OpsPage reads directly from the
     # /health payload. These must match the HealthResponse TS interface.
-    openrouter_configured = bool(settings.openrouter_api_key)
+    openrouter_configured = settings.openrouter_transport_configured
     database_configured = sql.enabled
-    r2_configured = r2.enabled
+    r2_configured = (bool(r2.write_enabled and r2.read_enabled and settings.cf_r2_bucket)
+                     if settings.hive_r2_egress_enabled else r2.enabled)
     vectorize_configured = vectorize.enabled
     embeddings_configured = embeddings.enabled
     d1_configured = d1.enabled
@@ -33,11 +34,11 @@ async def health() -> dict[str, object]:
     storage_flags = {
         "r2": {
             "enabled": r2.enabled,
-            "configured": r2.enabled,
+            "configured": r2_configured,
             "write_enabled": r2.write_enabled,
             "read_enabled": r2.read_enabled,
             "bucket_configured": bool(settings.cf_r2_bucket),
-            "endpoint_configured": bool(settings.r2_endpoint_url),
+            "endpoint_configured": settings.hive_r2_egress_enabled or bool(settings.r2_endpoint_url),
             "public_base_url_configured": bool(settings.cf_r2_public_base_url),
             "ecosystem_lane_count": settings.configured_r2_ecosystem_lane_count,
             "ecosystem_lanes_configured": [
