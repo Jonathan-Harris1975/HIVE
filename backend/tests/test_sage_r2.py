@@ -100,3 +100,30 @@ def test_upload_uses_existing_descriptor_not_a_second_path_open(monkeypatch, tmp
     assert result.sha256 == hashlib.sha256(b"synthetic").hexdigest()
     assert len(calls) == 1
     assert not hasattr(store.client(), "upload_file")
+
+
+def test_legacy_upload_uses_same_rewound_descriptor(monkeypatch, tmp_path):
+    import hashlib
+    from pathlib import Path
+
+    file = tmp_path / "fixture.txt"
+    file.write_bytes(b"original")
+
+    class Legacy:
+        def upload_fileobj(self, handle, bucket, key, ExtraArgs):
+            # Replacing the name cannot change which bytes are transferred.
+            replacement = file.with_suffix(".new")
+            replacement.write_bytes(b"attacker")
+            replacement.replace(file)
+            assert handle.tell() == 0
+            assert handle.read() == b"original"
+            assert bucket == "ops-chat-uploads"
+            assert key == "a"
+
+    store = R2Storage(Settings(cf_r2_account_id="synthetic",
+                               cf_r2_access_key_id="synthetic",
+                               cf_r2_secret_access_key="synthetic"))
+    monkeypatch.setattr(store, "client", lambda **kwargs: Legacy())
+    result = store.put_file(Path(file), "a", "text/plain")
+    assert result.size_bytes == 8
+    assert result.sha256 == hashlib.sha256(b"original").hexdigest()

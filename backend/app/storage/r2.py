@@ -191,19 +191,14 @@ class R2Storage:
             nonlocal upload_size
             if self.settings.hive_r2_egress_enabled:
                 self.client().upload_stream(handle, size, bucket_name, key, ExtraArgs=extra_args)
+            else:
+                self.client().upload_fileobj(handle, bucket_name, key, ExtraArgs=extra_args)
             upload_size = size
 
         try:
             # Capture size from the already-open ingestion file descriptor for
             # both transports; never resolve or stat a second caller path.
             digest = sha256_file(path, transfer=capture)
-            if not self.settings.hive_r2_egress_enabled:
-                self.client().upload_file(
-                    str(path),
-                    bucket_name,
-                    key,
-                    ExtraArgs=extra_args,
-                )
         except ClientError as exc:
             raise RuntimeError(f"R2 upload failed for {bucket_name}/{key}: {_format_client_error(exc)}") from exc
         except BotoCoreError as exc:
