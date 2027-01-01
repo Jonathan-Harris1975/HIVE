@@ -365,6 +365,16 @@ the four initial connectors — OpenRouter (wraps the Phase 4 provider), R2
 (wraps `R2Storage`), Cloudflare AI Search (wraps the Phase 2 adapter), and
 GitHub (new, minimal REST client for repo metadata + rate limit).
 
+The GitHub connector status check can use its own scoped SAGE route. Keep
+`HIVE_GITHUB_EGRESS_ENABLED=false` until the authenticated SAGE contract and
+production deployment are accepted. Set `HIVE_GITHUB_EGRESS_CALLER_TOKEN`
+only to the distinct SAGE caller secret; it is not the GitHub provider token.
+When enabled, the connector accepts the typed receipt only, matches the
+configured `GITHUB_REPOSITORY` exactly (or a null repository when unset), and
+fails closed without retrying the direct GitHub path. This covers only the
+connector status check; repository refresh, PR approvals and other GitHub
+operations still require separate bounded migration and acceptance.
+
 **Phase 11 - Optimisation Engine** (`services/optimisation_engine.py`):
 records every optimisation decision with `previous_state`/`new_state` and a
 confidence score, supports rollback, and tracks experiment success rates.
