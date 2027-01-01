@@ -223,10 +223,7 @@ def delete_all_ops_events(settings: Settings) -> dict[str, Any]:
     """Delete every operational event from memory and the persistent ops-events lane."""
     store = D1MetadataStore(settings)
     if store.enabled:
-        result = store.query(
-            "DELETE FROM hive_ecosystem_metadata WHERE lane = ?",
-            ["ops_events"],
-        )
+        result = store.delete_ops_event_inbox()
         if not result.get("ok"):
             raise RuntimeError("Operational events could not be deleted from D1.")
 

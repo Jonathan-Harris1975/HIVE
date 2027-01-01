@@ -374,6 +374,13 @@ class D1MetadataStore:
         return {"ok": True, "enabled": True, "query": query, "lane": lane, "count": len(rows), "items": rows}
 
 
+    def delete_ops_event_inbox(self) -> dict[str, object]:
+        """Clear only the operational inbox; never purge a caller-selected lane."""
+        return self.query(
+            "DELETE FROM hive_ecosystem_metadata WHERE lane = 'ops_events' AND id GLOB 'ops-event:*'",
+            [],
+        )
+
     def delete_metadata_ids(self, item_ids: list[str]) -> dict[str, object]:
         """Delete ecosystem metadata rows by id with per-row reporting."""
 

@@ -125,3 +125,56 @@ def test_app_actual_queries_with_local_sqlite_atomic_emulator(monkeypatch):
 
 def test_selected_d1_rejects_retained_provider_token():
     assert not sage_d1.configured(cfg(d1_api_key="synthetic-legacy-provider-token"))
+
+
+def test_persistent_ops_inbox_clear_uses_exact_named_operation_and_keeps_other_lanes(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+    from app.services.ops_events import clear_ops_events_for_tests
+
+    clear_ops_events_for_tests()
+    db = sqlite3.connect(":memory:", check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    calls = []
+
+    def emulate(role, token, payload, timeout):
+        assert role == "metadata"
+        typed = sage_d1.prepare(role, payload)
+        calls.append(typed)
+        assert all("sql" not in statement for statement in typed["statements"])
+        results = []
+        for statement in payload.get("batch", [payload]):
+            cursor = db.execute(statement["sql"], statement["params"])
+            rows = [dict(row) for row in cursor.fetchall()] if cursor.description else []
+            results.append({"success": True, "results": rows, "meta": {"changes": max(cursor.rowcount, 0)}})
+        db.commit()
+        return results
+
+    monkeypatch.setattr(sage_d1, "request", emulate)
+    s = cfg(app_env="test", admin_bearer_token="synthetic-admin-token-long-enough")
+    metadata = D1MetadataStore(s)
+    assert metadata.init_schema()["ok"]
+    for item_id, lane in [
+        ("ops-event:one", "ops_events"),
+        ("ops-event:two", "ops_events"),
+        ("non-event", "ops_events"),
+        ("ops-event:other-lane", "audits"),
+        ("hive-work-gate:v1", "hive_work_custody"),
+    ]:
+        assert metadata.upsert_metadata(item_id=item_id, lane=lane, source_type="synthetic", source_id="test",
+                                         title="fixture", url=None, metadata={})["ok"]
+    client = TestClient(create_app(s))
+    assert client.delete("/v1/system/ops-events?clear_all=true").status_code == 401
+    before = len(calls)
+    result = client.delete("/v1/system/ops-events?clear_all=true",
+                           headers={"Authorization": "Bearer synthetic-admin-token-long-enough"})
+    assert result.status_code == 200, result.text
+    assert result.json()["ok"] is True
+    assert len(calls) == before + 1
+    assert calls[-1]["database"] == "metadata"
+    assert calls[-1]["statements"][0]["params"] == []
+    assert [row[0] for row in db.execute("SELECT id FROM hive_ecosystem_metadata ORDER BY id")] == [
+        "hive-work-gate:v1", "non-event", "ops-event:other-lane"
+    ]
+    clear_ops_events_for_tests()
+    db.close()
