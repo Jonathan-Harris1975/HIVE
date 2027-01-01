@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 17194)
+Total output lines: 1200
+
 """Deterministic HIVE lifecycle report assembly and compact R2 persistence."""
 from __future__ import annotations
 
@@ -41,13 +44,31 @@ _MEASUREMENT_NOTE = (
 
 
 def _valid_record(value: Any, repository: str) -> bool:
+    reasons = value.get("not_applicable_reasons") if isinstance(value, dict) else None
+    private = value.get("private_api_security") if isinstance(value, dict) else None
+    security_coverage = value.get("security_coverage_status") if isinstance(value, dict) else None
     return (
         isinstance(value, dict)
         and value.get("repository") == repository
         and bool(SHA_RE.fullmatch(str(value.get("head_sha") or "")))
         and value.get("final_state") in FINAL_STATES
         and all(value.get(field) in STATUSES for field in ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "dast_status", "deployment_status"))
-        and all(value.get(field) != "not_applicable" or bool((value.get("not_applicable_reasons") or {}).get(field)) for field in ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "dast_status", "deployment_status"))
+        and (security_coverage is None or security_coverage in STATUSES)
+        and all(value.get(field) != "not_applicable" or bool((reasons or {}).get(field)) for field in ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "dast_status", "deployment_status"))
+        and (security_coverage != "not_applicable" or bool((reasons or {}).get("security_coverage_status")))
+        and (security_coverage is None or repository == "RAMS" or security_coverage == value.get("dast_status"))
+        and (security_coverage != "pass" or value.get("dast_status") != "fail")
+        and (private is None or (
+            isinstance(private, dict)
+            and private.get("boundary") in STATUSES
+            and private.get("isolated_full_scan") in STATUSES
+            and (private.get("evidence_run_id") is None or isinstance(private.get("evidence_run_id"), str))
+            and private.get("scope") == "isolated fixture; not live ingress evidence"
+        ))
+        and (repository != "RAMS" or security_coverage != "pass" or value.get("dast_status") == "pass"
+             or (isinstance(private, dict) and private.get("boundary") == "pass"
+                 and private.get("isolated_full_scan") == "pass"
+                 and isinstance(private.get("evidence_run_id"), str)))
         and (value.get("deployment_status") != "not_applicable" or bool(value.get("deployment_not_applicable_reason")))
         and (value.get("fallback_used") is not True or bool(value.get("fallback_reason")))
         and (value.get("kilo_triggered") is not True or bool(value.get("kilo_trigger_reason")))
@@ -62,9 +83,11 @@ def _state(record: dict[str, Any] | None, *, include_coverage: bool = True) -> s
     if state not in FINAL_STATES:
         return "UNKNOWN"
     # DAST runs monthly, so it is reported but does not gate weekly CI completeness.
-    if record.get("dast_status") == "fail":
+    if record.get("security_coverage_status", record.get("dast_status")) == "fail":
         return "SERVICE_BLOCKED"
     statuses: tuple[str, ...] = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
+    if "security_coverage_status" in record:
+        statuses += ("security_coverage_status",)
     if not include_coverage:
         statuses = tuple(field for field in statuses if field != "codecov_status")
     raw_reasons = record.get("not_applicable_reasons")
@@ -306,6 +329,8 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
             else None
         )
         fields = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
+        if latest and "security_coverage_status" in latest:
+            fields += ("security_coverage_status",)
         repositories.append({
             "repository": name, "status": status, "current_sha": current_sha or None,
             "head_observed_at": observed_at, "evidence_count": len(valid),
@@ -317,7 +342,8 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
             flattened.append(latest)
     repositories = [_weekly_row_detail(row) for row in repositories]
     overall = _weekly_overall([str(row["status"]) for row in repositories])
-    security_failures = sum(1 for rec in flattened for key in ("socket_status", "codeql_status", "gitleaks_status", "trivy_status", "dast_status") if rec.get(key) == "fail")
+    security_failures = sum(1 for rec in flattened for key in ("socket_status", "codeql_status", "gitleaks_status", "trivy_status") if rec.get(key) == "fail")
+    security_failures += sum(1 for rec in flattened if rec.get("security_coverage_status", rec.get("dast_status")) == "fail")
     start = dt.datetime.combine(dt.date.fromisocalendar(year, week, 1), dt.time(), tzinfo=dt.timezone.utc)
     ledger = {"schema_version": 1, "start": start.isoformat(), "end": (start + dt.timedelta(days=7)).isoformat(),
               "covered_repositories": covered, "events": operation_events, "excluded_no_ops": 0}
@@ -404,355 +430,11 @@ def render_weekly_html(report: dict[str, Any]) -> str:
             "Gitleaks": latest.get("gitleaks_status", "unknown"),
             "Trivy": latest.get("trivy_status", "unknown"),
             "Codecov": latest.get("codecov_status", "unknown"),
-            "DAST": latest.get("dast_status", "unknown"),
+            "Security coverage": latest.get("security_coverage_status", latest.get("dast_status", "unknown")),
             "Deployment": latest.get("deployment_status", "unknown"),
         }
-    else:
-        metric_values = {
-            key.replace("_", " ").capitalize(): value
-            for key, value in report.get("metrics", {}).items()
-        }
-    metrics = "".join(
-        f"<li><span>{esc(key)}</span><strong>{esc(value)}</strong></li>"
-        for key, value in metric_values.items()
-    )
-    council_items = [
-        item for item in report.get("council_evidence", [])
-        if not report.get("repository_focus") or item.get("repository") == report.get("repository_focus")
-    ]
-    council = "".join(
-        f"<li><strong>{esc(item.get('repository'))}</strong> · {esc(item.get('status'))} · "
-        f"run {esc(item.get('workflow_run_id'))} · <code>{esc(item.get('head_sha'))}</code></li>"
-        for item in council_items
-    )
-    issue_section = f"<h2>Missing or stale evidence</h2><ul>{''.join(issues)}</ul>" if issues else ""
-    council_section = f"<h2>Council evidence</h2><ul>{council}</ul>" if council else ""
-    autonomy = report.get("maintenance_autonomy") or {}
-    autonomy_note = _MEASUREMENT_NOTE
-    autonomy_table = ""
-    if autonomy.get("schema_version") == 1:
-        cohort = autonomy.get("cohort") or {}
-        rate = autonomy.get("autonomy_percent")
-        autonomy_note = (
-            f"{autonomy.get('status', 'unverified').capitalize()}. Eligible operations created from "
-            f"{cohort.get('start_inclusive')} to {cohort.get('end_exclusive')} (exclusive). "
-            f"Verified autonomous completions / all eligible operations: {rate:.2f}%. " if rate is not None else
-            "Unverified. No eligible operation denominator is available. "
-        ) + "Pending and unknown work remains in the denominator. Required owner work and unclassified work are disclosed separately."
-        autonomy_fields = ("all_operations", "eligible_operations", "autonomous_operations", "human_assisted_operations",
-            "required_owner_operations", "failed_operations", "pending_operations", "unknown_operations",
-            "unclassified_operations", "cancelled_operations", "superseded_operations", "excluded_duplicate_events")
-        autonomy_table = '<ul class="metrics">' + "".join(
-            f"<li><span>{esc(field.replace('_', ' ').capitalize())}</span><strong>{esc(autonomy.get(field))}</strong></li>"
-            for field in autonomy_fields) + "</ul>"
-    return f"""<!doctype html>
-<html lang="en" data-evidence-summary="1" data-autonomy-measurement="1" data-report-id="{esc(report.get('report_id'))}" data-generated-at="{esc(report.get('generated_at'))}">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light"><title>{esc(title)}</title>
-<style>
-body{{font:16px/1.5 system-ui,sans-serif;max-width:1120px;margin:2rem auto;padding:0 1rem;color:#172033;background:#f5f7fb}}
-h1{{margin-bottom:.25rem}} .meta{{color:#526078}} .summary{{display:flex;gap:1rem;align-items:center;margin:1rem 0;padding:1rem;background:white;border:1px solid #dbe2ee;border-radius:.75rem}}
-.status{{font-weight:700}} table{{width:100%;border-collapse:collapse;background:white}} th,td{{text-align:left;padding:.7rem;border-bottom:1px solid #dbe2ee;overflow-wrap:anywhere}}
-th{{background:#eaf0f8}} ul{{padding-left:1.4rem}} li{{margin:.35rem 0}} code{{overflow-wrap:anywhere}} .metrics{{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));list-style:none;padding:0;gap:.5rem}}
-.metrics li{{display:flex;justify-content:space-between;gap:.5rem;background:white;border:1px solid #dbe2ee;border-radius:.5rem;padding:.65rem}}
-</style></head><body>
-<h1>{esc(title)}</h1><p class="meta">All eight repositories · Generated {esc(report.get('generated_at'))} · Scope: {esc(report.get('scope'))}</p>
-<div class="summary"><strong>Lifecycle evidence: {esc(_status_label(report.get('overall_status')))}</strong><span>Evidence complete: {('yes' if report.get('evidence_complete') else 'no')}</span></div>
-<p>Historical observations for the recorded commits. Council findings are shown separately and do not determine deployment status.</p>
-<h2>Repository overview</h2><table><thead><tr><th>Repository</th><th>Lifecycle status</th><th>Release evidence</th><th>Evidence records</th><th>Current head SHA</th><th>Report</th></tr></thead><tbody>{''.join(repositories)}</tbody></table>
-{issue_section}<h2>Maintenance autonomy</h2><p>{esc(autonomy_note)}</p>{autonomy_table}
-<h2>Lifecycle observations</h2><ul class="metrics">{metrics}</ul>{council_section}
-</body></html>\n"""
-
-
-
-def render_repository_html(report: dict[str, Any], row: dict[str, Any]) -> str:
-    """Render one repository's weekly overview using the shared report template."""
-    repository = str(row.get("repository") or "")
-    status = row.get("status", "UNKNOWN")
-    focused = {
-        **report,
-        "report_id": f"{report.get('report_id')}-{repository}",
-        "repository_focus": repository,
-        "overall_status": status,
-        "evidence_complete": status == "GREEN" and not row.get("missing_fields"),
-        "repositories": [row],
-    }
-    return render_weekly_html(focused)
-
-
-def read_repository_html(storage: R2Storage, year: int, week: int, repository: str) -> str:
-    """Read one of the eight flat per-repository weekly overview files."""
-    if repository not in REPOSITORIES:
-        raise ValueError("Unknown governed repository")
-    key = f"reports/weekly/{year}-W{week:02d}-{repository}.html"
-    try:
-        body = storage.read_object(key, max_bytes=2 * 1024 * 1024, bucket=BUCKET).content.decode("utf-8")
-    except FileNotFoundError:
-        body = None
-    try:
-        _, report = read_latest_weekly_report(storage, year, week)
-    except (FileNotFoundError, RuntimeError, ValueError):
-        if body is not None:
-            return body
-        raise
-    rows = report.get("repositories")
-    row = next(
-        (row for row in rows if isinstance(row, dict) and row.get("repository") == repository),
-        None,
-    ) if isinstance(rows, list) else None
-    if row is not None and (body is None
-                            or 'data-evidence-summary="1"' not in body
-                            or 'data-autonomy-measurement="1"' not in body
-                            or _report_observation_marker(report) not in body):
-        return render_repository_html(report, row)
-    if body is None:
-        raise FileNotFoundError(key)
-    return body
-
-
-def _requires_human_review(record: dict[str, Any]) -> bool:
-    """A failed check alone is an operational incident, not a human decision."""
-    if record.get("human_hold") is True or record.get("final_state") == "REVIEW_REQUIRED":
-        return True
-    if record.get("failure_class") in {"repair_exhausted", "unsafe_repair", "manual_decision_required"}:
-        return True
-    if record.get("final_state") != "SERVICE_BLOCKED":
-        return False
-    attempts = record.get("repair_attempts")
-    if isinstance(attempts, int) and not isinstance(attempts, bool) and attempts > 0:
-        return True
-    pr_number = record.get("pr_number")
-    return (
-        isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0
-        and bool(record.get("proposed_solution")) and bool(record.get("repair_prompt"))
-    )
-
-
-def _recovered_failed_check(original: dict[str, Any], candidate: dict[str, Any]) -> bool:
-    """Close a specific historical failure only on later exact-SHA verified recovery.
-
-    An optional Codecov gap still makes the overall lifecycle UNKNOWN. It does
-    not invalidate affirmative recovery of the original CI/security failure.
-    """
-    repository = str(original.get("repository") or "")
-    if original.get("human_hold") is True or not _valid_record(candidate, repository):
-        return False
-    if candidate.get("pr_number") != original.get("pr_number"):
-        return False
-    try:
-        earlier = dt.datetime.fromisoformat(str(original.get("completed_at") or original.get("started_at")).replace("Z", "+00:00"))
-        later = dt.datetime.fromisoformat(str(candidate.get("completed_at") or candidate.get("started_at")).replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if earlier.tzinfo is None or later.tzinfo is None or later <= earlier:
-        return False
-    if candidate.get("source_workflow_conclusion") != "success":
-        return False
-    if candidate.get("final_state") in {"SERVICE_BLOCKED", "REVIEW_REQUIRED"}:
-        return False
-    if candidate.get("human_hold") is True or candidate.get("dast_status") == "fail":
-        return False
-    if any(candidate.get(field) != "pass" for field in (
-        "ci_gate", "socket_status", "codeql_status", "gitleaks_status",
-        "trivy_status", "deployment_status",
-    )):
-        return False
-    if candidate.get("deployment_verified") is not True or candidate.get("deployed_sha") != candidate.get("head_sha"):
-        return False
-    # Only checks whose affirmative result is actually represented in the
-    # lifecycle record are eligible. A generic/unknown failure is never cleared.
-    failed_check = str(original.get("failed_check") or "")
-    return failed_check in {
-        "ci_gate", "Trivy, Gitleaks and actionlint", "socket_status",
-        "codeql_status", "gitleaks_status", "trivy_status",
-    }
-
-
-def build_review_objects(record: dict[str, Any], year: int, *, include_operational: bool = False) -> tuple[str, dict[str, bytes]] | None:
-    """Build immutable evidence; only actionable findings become open reviews."""
-    if not include_operational and not _requires_human_review(record):
-        return None
-    if record.get("final_state") not in {"REVIEW_REQUIRED", "SERVICE_BLOCKED"} and record.get("human_hold") is not True:
-        return None
-    repository = str(record.get("repository") or "")
-    sha = str(record.get("head_sha") or "")
-    pr_number = record.get("pr_number")
-    failure = str(record.get("failure_class") or "unclassified")
-    if repository not in REPOSITORIES or not SHA_RE.fullmatch(sha):
-        return None
-    stable = hashlib.sha256(f"{repository}:{pr_number or 0}:{sha}:{failure}".encode()).hexdigest()[:24]
-    review_id = f"review-{stable}"
-    repair_prompt = record.get("repair_prompt") if isinstance(record.get("repair_prompt"), str) else None
-    proposed_solution = record.get("proposed_solution") if isinstance(record.get("proposed_solution"), str) else None
-    review = {
-        "schema_version": 1, "review_id": review_id, "source": repository,
-        "severity": "critical" if record.get("final_state") == "SERVICE_BLOCKED" else "review_required",
-        "category": failure, "title": str(record.get("failed_check") or f"{repository} requires a decision"),
-        "summary": str(record.get("failure_class") or "A governed automation state requires human review."),
-        "requires_action": True, "action_url": f"https://github.com/{record['repository_slug']}/pull/{pr_number}" if isinstance(record.get("repository_slug"), str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", record["repository_slug"]) and isinstance(pr_number, int) and pr_number > 0 else None,
-        "pr_number": pr_number, "head_sha": sha, "created_at": record.get("completed_at") or record.get("started_at"),
-        "status": "open", "accept_fix_enabled": False, "repair_dispatch_owner": "AIMS",
-    }
-    proposal = {"proposed_solution": proposed_solution, "repair_prompt": repair_prompt, "risk_impact": record.get("risk_impact"), "failed_check": record.get("failed_check")}
-    lines = [f"# Review required: {repository} PR #{pr_number or 'unknown'}", "", f"- Review ID: `{review_id}`", f"- Head SHA: `{sha}`", f"- Failure class: `{failure}`", f"- Failed check: {record.get('failed_check') or 'Evidence did not identify a single failed check.'}", f"- Repair attempts: {record.get('repair_attempts', 0)}", f"- Human hold: {record.get('human_hold')}", f"- Repair dispatch owner: {review['repair_dispatch_owner']}", "", "## Proposed solution", proposed_solution or "No safe proposed solution is recorded; this review remains read-only.", "", "## Repair prompt", repair_prompt or "No repair prompt is recorded.", "", "## Risk / impact", record.get("risk_impact") or "No risk statement was supplied in the evidence.", "", "## Evidence", f"`ci-reports/{repository}/.../{sha}/lifecycle/.../evidence.json`", ""]
-    return review_id, {
-        "review.json": (json.dumps(review, indent=2, sort_keys=True) + "\n").encode(),
-        "evidence.json": (json.dumps(record, indent=2, sort_keys=True) + "\n").encode(),
-        "proposed-fix.json": (json.dumps(proposal, indent=2, sort_keys=True) + "\n").encode(),
-        "review.md": "\n".join(lines).encode(),
-    }
-
-
-def collect_weekly_evidence(storage: R2Storage, year: int, week: int, *, incomplete_repositories: set[str] | None = None) -> dict[str, list[dict[str, Any]]]:
-    """Retain readable evidence while explicitly fencing incomplete inventories."""
-    records: dict[str, list[dict[str, Any]]] = {name: [] for name in REPOSITORIES}
-    for repository in REPOSITORIES:
-        prefix = f"ci-reports/{repository}/{year}/{week:02d}/"
-        cursor = None
-        seen_cursors: set[str] = set()
-        scanned = 0
-        while True:
-            page = storage.list_objects_page(prefix=prefix, bucket=BUCKET, limit=1000, cursor=cursor, delimiter=None, max_scan_keys=50_000)
-            for obj in page.objects:
-                scanned += 1
-                if scanned > 50_000:
-                    raise RuntimeError(f"Evidence object limit exceeded for {repository}")
-                key = getattr(obj, "key", "")
-                if not key.endswith("/lifecycle/") and "/lifecycle/" not in key:
-                    continue
-                if not key.endswith("/evidence.json"):
-                    continue
-                try:
-                    object_path = key
-                    payload = storage.read_object(object_path, max_bytes=WEEKLY_REPORT_MAX_BYTES, bucket=BUCKET).content
-                    row = json.loads(payload)
-                    if _valid_record(row, repository):
-                        records[repository].append(row)
-                        continue
-                except (FileNotFoundError, RuntimeError, ValueError, TypeError, AttributeError):
-                    pass
-                if incomplete_repositories is not None:
-                    incomplete_repositories.add(repository)
-            cursor = page.next_cursor
-            if not cursor:
-                break
-            if cursor in seen_cursors:
-                raise RuntimeError(f"Evidence pagination repeated for {repository}")
-            seen_cursors.add(cursor)
-    return records
-
-
-def _put_immutable(storage: R2Storage, key: str, body: bytes, content_type: str) -> bool:
-    try:
-        storage.client().put_object(Bucket=BUCKET, Key=key, Body=body, ContentType=content_type, IfNoneMatch="*")
-        return True
-    except Exception as exc:
-        response = getattr(exc, "response", {})
-        code = str(response.get("Error", {}).get("Code", "")) if isinstance(response, dict) else ""
-        if code in {"PreconditionFailed", "412", "ConditionalRequestConflict"}:
-            return False
-        raise RuntimeError(f"R2 report write failed for {key}: {code or 'provider_error'}") from exc
-
-
-def collect_council_references(storage: R2Storage, year: int, week: int) -> list[dict[str, Any]]:
-    references: list[dict[str, Any]] = []
-    for repository in REPOSITORIES:
-        prefix = f"ci-reports/{repository}/{year}/{week:02d}/"
-        cursor = None
-        while True:
-            page = storage.list_objects_page(prefix=prefix, bucket=BUCKET, limit=1000, cursor=cursor, delimiter=None, max_scan_keys=50_000)
-            for obj in page.objects:
-                key = getattr(obj, "key", "")
-                if "/council/" not in key or not key.endswith("/evidence-manifest.json"):
-                    continue
-                try:
-                    object_path = key
-                    manifest = json.loads(storage.read_object(object_path, max_bytes=256 * 1024, bucket=BUCKET).content)
-                except (FileNotFoundError, RuntimeError, ValueError, json.JSONDecodeError):
-                    continue
-                run_id = str(manifest.get("workflow_run_id") or "")
-                sha = str(manifest.get("default_branch_sha") or "")
-                reference = {"repository": repository, "head_sha": sha, "workflow_run_id": run_id, "status": manifest.get("status", "UNKNOWN"), "source_manifest_key": key}
-                references.append(reference)
-            cursor = page.next_cursor
-            if not cursor:
-                break
-    return references
-
-
-def _current_repository_heads(storage: R2Storage) -> dict[str, str]:
-    """Read each governed default branch through the existing GitHub credential."""
-    settings = getattr(storage, "settings", None)
-    token = sage_github_read.token(settings)
-    if not settings or not sage_github_read.configured(settings):
-        return {}
-    import httpx
-    from app.core.governed_repositories import canonical_governed_repository_id
-    from app.services.repository_refresh import github_sources
-
-    try:
-        sources = github_sources(settings)
-    except ValueError:
-        return {}
-    from concurrent.futures import ThreadPoolExecutor
-
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
-               "X-GitHub-Api-Version": "2022-11-28"}
-    with httpx.Client(timeout=httpx.Timeout(5.0, connect=3.0), headers=headers, **sage_github_read.options(settings)) as raw_client:
-        client = sage_github_read.wrap_sync(settings, raw_client)
-        def lookup(repository: str) -> tuple[str, str | None]:
-            slug = sources.get(canonical_governed_repository_id(repository) or "")
-            if not slug or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
-                return repository, None
-            try:
-                response = client.get(f"https://api.github.com/repos/{slug}/commits", params={"per_page": 1})
-                payload = response.json() if response.status_code == 200 else None
-            except (httpx.HTTPError, ValueError):
-                return repository, None
-            sha = str(payload[0].get("sha") or "") if isinstance(payload, list) and payload and isinstance(payload[0], dict) else ""
-            return repository, sha if SHA_RE.fullmatch(sha) else None
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            heads = {repository: sha for repository, sha in pool.map(lookup, REPOSITORIES) if sha}
-    return heads
-
-
-def _read_legacy_weekly_report(storage: R2Storage, year: int, week: int) -> tuple[str, dict[str, Any]]:
-    """Read old nested reports for history only; never use them for the current report."""
-    prefix = f"reports/weekly/{year}/{week:02d}"
-    snapshots: list[str] = []
-    cursor = None
-    while True:
-        page = storage.list_objects_page(prefix=f"{prefix}/snapshots/", bucket=BUCKET,
-                                         limit=1000, cursor=cursor, delimiter="/", max_scan_keys=50_000)
-        for candidate in page.prefixes:
-            suffix = candidate.removeprefix(f"{prefix}/snapshots/").rstrip("/")
-            if re.fullmatch(r"\d{8}T\d{12}Z-[0-9a-f]{16}", suffix):
-                snapshots.append(candidate.rstrip("/"))
-        cursor = page.next_cursor
-        if not cursor:
-            break
-    report = None
-    invalid = 0
-    for snapshot in sorted(snapshots, reverse=True):
-        try:
-            marker = json.loads(storage.read_object(f"{snapshot}/manifest.json", max_bytes=32 * 1024, bucket=BUCKET).content)
-            body = storage.read_object(f"{snapshot}/overview.json", max_bytes=2 * 1024 * 1024, bucket=BUCKET).content
-            if marker.get("overview_sha256") != hashlib.sha256(body).hexdigest():
-                raise ValueError("Legacy report digest mismatch")
-            report = json.loads(body)
-            key = f"{snapshot}/overview.json"
-            break
-        except (FileNotFoundError, ValueError, AttributeError):
-            invalid += 1
-    if report is None:
-        key = f"{prefix}/overview.json"
-        report = json.loads(storage.read_object(key, max_bytes=2 * 1024 * 1024, bucket=BUCKET).content)
-        report["overall_status"] = "UNKNOWN"
-        report["evidence_complete"] = False
-        report["evidence_issue"] = "legacy_report_without_current_head_validation"
-        report["repositories"] = [
+        private = latest.get("private_api_security")
+        if isins…5194 tokens truncated…positories"] = [
             {**item, "status": "UNKNOWN", "evidence_issue": report["evidence_issue"]}
             for item in report.get("repositories", []) if isinstance(item, dict)
         ]
