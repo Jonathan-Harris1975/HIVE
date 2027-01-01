@@ -23,6 +23,10 @@ STATUSES = {"pass", "fail", "running", "unknown", "not_applicable"}
 WEEKLY_REQUIRED_CHECKS = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status")
 FINAL_STATES = {"GREEN", "RECOVERING", "REVIEW_REQUIRED", "SERVICE_BLOCKED", "UNKNOWN"}
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _valid_private_run_id(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9]+", value) is not None
 _WEEKLY_REPORT_LOCK = threading.Lock()
 _SNAPSHOT_METRIC_ALIASES = {
     "prs_processed": "pull_request_observations",
@@ -61,14 +65,14 @@ def _valid_record(value: Any, repository: str) -> bool:
             and private.get("isolated_full_scan") in STATUSES
             and (private.get("evidence_run_id") is None
                  or (isinstance(private.get("evidence_run_id"), str)
-                     and bool(re.fullmatch(r"[0-9]+", private.get("evidence_run_id")))))
+                     and _valid_private_run_id(private.get("evidence_run_id"))))
             and (private.get("scope") == "isolated fixture; not live ingress evidence"
                  or (private.get("scope") == "not collected" and private.get("evidence_run_id") is None))
         ))
         and (not (isinstance(private, dict) and private.get("boundary") == "pass"
                   and private.get("isolated_full_scan") == "pass")
              or (isinstance(private.get("evidence_run_id"), str)
-                 and bool(re.fullmatch(r"[0-9]+", private.get("evidence_run_id")))))
+                 and _valid_private_run_id(private.get("evidence_run_id"))))
         and (repository != "RAMS" or security_coverage != "pass" or value.get("dast_status") == "pass"
              or (isinstance(private, dict) and private.get("boundary") == "pass"
                  and private.get("isolated_full_scan") == "pass"
