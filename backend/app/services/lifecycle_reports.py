@@ -77,7 +77,7 @@ def _valid_record(value: Any, repository: str) -> bool:
              or (isinstance(private, dict) and private.get("boundary") == "pass"
                  and private.get("isolated_full_scan") == "pass"
                  and isinstance(private.get("evidence_run_id"), str)
-                 and bool(re.fullmatch(r"[0-9]+", private.get("evidence_run_id")))))
+                 and _valid_private_run_id(private.get("evidence_run_id"))))
         and (value.get("deployment_status") != "not_applicable" or bool(value.get("deployment_not_applicable_reason")))
         and (value.get("fallback_used") is not True or bool(value.get("fallback_reason")))
         and (value.get("kilo_triggered") is not True or bool(value.get("kilo_trigger_reason")))
