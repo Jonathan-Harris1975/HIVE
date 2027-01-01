@@ -186,11 +186,11 @@ class R2Storage:
             raise RuntimeError("R2 upload bucket is not configured")
         self._assert_bucket_allowed(bucket_name)
         try:
-            self.client().upload_file(
-                str(path),
-                bucket_name,
-                key,
-                ExtraArgs=extra_args,
+            self.client().put_object(
+                Bucket=bucket_name,
+                Key=key,
+                Body=path.read_bytes(),
+                **extra_args,
             )
         except ClientError as exc:
             raise RuntimeError(f"R2 upload failed for {bucket_name}/{key}: {_format_client_error(exc)}") from exc

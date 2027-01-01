@@ -5,7 +5,6 @@ import base64
 import json
 import re
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -147,14 +146,6 @@ class SageR2Client:
         if not isinstance(Body, bytes) or len(Body) > MAX_PUT:
             raise ValueError("SAGE R2 put exceeds supported single-object limit")
         return self._call("put", Bucket, {"Key": Key, **args}, Body)
-
-    def upload_file(self, Filename, Bucket, Key, ExtraArgs):
-        path = Path(Filename)
-        if path.stat().st_size > MAX_PUT:
-            raise ValueError("SAGE R2 upload exceeds supported single-object limit")
-        with path.open("rb") as handle:
-            size = path.stat().st_size
-            return self._call("put", Bucket, {"Key": Key, **ExtraArgs}, iter(lambda: handle.read(1024 * 1024), b""), size)
 
     def delete_objects(self, *, Bucket, Delete):
         return self._call("delete", Bucket, {"Delete": Delete})
