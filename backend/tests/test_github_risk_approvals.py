@@ -598,6 +598,8 @@ async def test_sage_owner_preflight_never_posts_or_transfers_owner_token(monkeyp
     audit=store.items["github-pr-review:unique-preflight-key-1234"]["metadata"]
     assert audit["sage_owner_context"]==context and audit["state"]=="submitting"
     assert result["claim"]["claim_token"]==audit["claim_token"] and not client.posted
-    with pytest.raises(HTTPException):
+    with pytest.raises(HTTPException) as exc:
         await approvals.decide_high_risk_pull_request(**{**args,"owner_token":"must-never-forward"})
+    assert exc.value.status_code == 403
+    assert exc.value.detail == "SAGE owner preflight requires private UI context and never accepts an owner token."
     assert not client.posted
