@@ -311,6 +311,25 @@ class D1MetadataStore:
                     break
         return {"ok": True, "enabled": True, "count": len(items), "items": items}
 
+    def read_sage_repository_observer(self) -> dict[str, Any]:
+        """Independent receipt table, select-only named SAGE D1 operation."""
+        from app.services.sage_repository_evidence import project_sage_evidence
+
+        rows: list[dict[str, Any]] = []
+        if self.enabled and self.settings.hive_d1_egress_enabled:
+            result = self.query(
+                """SELECT 'ci' AS kind,receipt_json,producer_run_id,producer_run_attempt FROM sage_repository_ci_receipt WHERE id='SAGE'
+                   UNION ALL SELECT 'native' AS kind,receipt_json,NULL AS producer_run_id,NULL AS producer_run_attempt FROM sage_repository_native_receipt WHERE id='SAGE'""",
+                [],
+            )
+            batch = result.get("result")
+            if (result.get("ok") is True and isinstance(batch, list) and len(batch) == 1
+                    and isinstance(batch[0], dict) and batch[0].get("success") is True
+                    and isinstance(batch[0].get("results"), list)
+                    and all(isinstance(row, dict) for row in batch[0]["results"])):
+                rows = batch[0]["results"]
+        return project_sage_evidence(rows, datetime.now(UTC))
+
     def get_metadata(self, *, item_id: str) -> dict[str, object]:
         """Read one ecosystem record by its primary key."""
         if not self.enabled:

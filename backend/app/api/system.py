@@ -72,6 +72,18 @@ async def production_manager(
     return await build_production_manager_report(settings, force_refresh=force_refresh)
 
 
+@router.get("/system/sage-repository-evidence")
+def sage_repository_evidence(request: Request, response: Response,
+                             settings: Settings = Depends(get_settings)) -> dict[str, object]:
+    """Read-only SAGE observer evidence, not a governed repair repository."""
+    response.headers["Cache-Control"] = "private, no-store"
+    if (request.scope.get("query_string") or request.headers.get("content-length") not in (None, "0")
+            or "transfer-encoding" in request.headers):
+        raise HTTPException(status_code=400, detail="Observer accepts no inputs",
+                            headers={"Cache-Control": "private, no-store"})
+    return D1MetadataStore(settings).read_sage_repository_observer()
+
+
 @router.get("/system/github-repository-status")
 async def github_repository_status(
     response: Response, settings: Settings = Depends(get_settings),
