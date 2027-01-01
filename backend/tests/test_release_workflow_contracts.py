@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-
 ROOT = Path(__file__).parents[2]
 WATCHER_PATH = ROOT / ".github/workflows/koyeb-deployment-watch.yml"
 CI_PATH = ROOT / ".github/workflows/ci.yml"
@@ -23,10 +22,11 @@ def test_immutable_watcher_cannot_wake_or_attest_an_unpromoted_source() -> None:
     text = WATCHER_PATH.read_text(encoding="utf-8")
     assert "name: HIVE immutable provider observation" in text
     observe = _step(text, "Observe exact configured immutable HIVE runtime (read only)")
-    assert "KOYEB_SERVICE:" in observe and "KOYEB_TOKEN:" in observe
+    assert "KOYEB_SERVICE:" not in observe and "KOYEB_TOKEN:" not in observe
+    assert "id-token: write" in text
     assert "HIVE_RUNTIME_IMAGE_SOURCE_SHA:" in observe and "HIVE_RUNTIME_IMAGE_REF:" in observe
     assert "EXPECTED_DEPLOYMENT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}" in observe
-    assert "python3 .github/scripts/observe_koyeb_immutable_release.py" in observe
+    assert "python3 .github/scripts/observe_sage_immutable_release.py" in observe
     assert "hive-immutable-runtime-observation-" in text
     for prohibited in (
         "services exec", "instances exec", "services resume", "ECOSYSTEM_SMOKE_DISPATCH_TOKEN",
@@ -38,7 +38,9 @@ def test_immutable_watcher_cannot_wake_or_attest_an_unpromoted_source() -> None:
 def test_d1_workflow_is_neutral_and_lifecycle_recognises_observer() -> None:
     preflight = (ROOT / ".github/workflows/preflight-governance-worker-d1.yml").read_text(encoding="utf-8")
     assert "hive-worker-d1-preflight-deferred-" in preflight
-    assert "observe_koyeb_immutable_release.py" in preflight
+    assert "observe_sage_immutable_release.py" in preflight
+    assert "KOYEB_SERVICE:" not in preflight and "KOYEB_TOKEN:" not in preflight
+    assert "id-token: write" in preflight
     assert "services exec" not in preflight and "instances exec" not in preflight
     assert "recovery.d1.preflight" not in preflight
     lifecycle = (ROOT / ".github/workflows/lifecycle-evidence.yml").read_text(encoding="utf-8")

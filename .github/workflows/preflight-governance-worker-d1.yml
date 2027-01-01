@@ -16,19 +16,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: Koyeb
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Observe matching configured runtime without wake or exec
         env:
-          KOYEB_SERVICE: ${{ secrets.KOYEB_SERVICE || vars.KOYEB_SERVICE || '' }}
-          KOYEB_TOKEN: ${{ secrets.KOYEB_TOKEN }}
           HIVE_RUNTIME_RELEASE_MODE: ${{ vars.HIVE_RUNTIME_RELEASE_MODE }}
           HIVE_RUNTIME_IMAGE_SOURCE_SHA: ${{ vars.HIVE_RUNTIME_IMAGE_SOURCE_SHA }}
           HIVE_RUNTIME_IMAGE_REF: ${{ vars.HIVE_RUNTIME_IMAGE_REF }}
           EXPECTED_DEPLOYMENT_SHA: ${{ github.sha }}
-        run: python3 .github/scripts/observe_koyeb_immutable_release.py
+        run: python3 .github/scripts/observe_sage_immutable_release.py
       - name: Retain neutral readiness observation (D1 preflight remains separate)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
