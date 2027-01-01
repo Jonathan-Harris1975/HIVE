@@ -41,13 +41,17 @@ def test_private_chat_uses_sage_only_no_external_proxy():
 def test_missing_token_never_falls_back_to_provider_key():
     s=Settings(hive_openrouter_egress_enabled=True, openrouter_api_key="legacy-secret")
     assert not s.openrouter_transport_configured
-    with pytest.raises(Exception): sage_openrouter.headers(s)
+    with pytest.raises(Exception):
+        sage_openrouter.headers(s)
     retained = Settings(hive_openrouter_egress_enabled=True, hive_openrouter_egress_token="c"*43,
                         openrouter_api_key="previous-provider-key")
     assert not retained.openrouter_transport_configured
-    with pytest.raises(Exception): sage_openrouter.headers(retained)
-    with pytest.raises(httpx.HTTPError): sage_openrouter.ensure_response(cfg(),httpx.Response(200,json={"data":[]}))
-    with pytest.raises(httpx.HTTPError): sage_openrouter.ensure_response(cfg(),httpx.Response(302,headers={"location":"https://bad.example"}))
+    with pytest.raises(Exception):
+        sage_openrouter.headers(retained)
+    with pytest.raises(httpx.HTTPError):
+        sage_openrouter.ensure_response(cfg(),httpx.Response(200,json={"data":[]}))
+    with pytest.raises(httpx.HTTPError):
+        sage_openrouter.ensure_response(cfg(),httpx.Response(302,headers={"location":"https://bad.example"}))
     s=cfg(provider_framework_extra_providers_json='[{"name":"extra","base_url":"https://bad.example"}]')
     assert len(discover_providers(s))==1
 

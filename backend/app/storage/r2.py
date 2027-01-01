@@ -186,18 +186,18 @@ class R2Storage:
             raise RuntimeError("R2 upload bucket is not configured")
         self._assert_bucket_allowed(bucket_name)
         upload_size: int | None = None
-        try:
+
+        def capture(handle: BinaryIO, size: int) -> None:
+            nonlocal upload_size
             if self.settings.hive_r2_egress_enabled:
-                client = self.client()
+                self.client().upload_stream(handle, size, bucket_name, key, ExtraArgs=extra_args)
+            upload_size = size
 
-                def upload(handle: BinaryIO, size: int) -> None:
-                    nonlocal upload_size
-                    client.upload_stream(handle, size, bucket_name, key, ExtraArgs=extra_args)
-                    upload_size = size
-
-                digest = sha256_file(path, transfer=upload)
-            else:
-                digest = sha256_file(path)
+        try:
+            # Capture size from the already-open ingestion file descriptor for
+            # both transports; never resolve or stat a second caller path.
+            digest = sha256_file(path, transfer=capture)
+            if not self.settings.hive_r2_egress_enabled:
                 self.client().upload_file(
                     str(path),
                     bucket_name,
@@ -208,10 +208,12 @@ class R2Storage:
             raise RuntimeError(f"R2 upload failed for {bucket_name}/{key}: {_format_client_error(exc)}") from exc
         except BotoCoreError as exc:
             raise RuntimeError(f"R2 upload failed for {bucket_name}/{key}: {exc}") from exc
+        if upload_size is None:
+            raise RuntimeError("R2 upload source size was not verified")
         return StoredObject(
             key=key,
             bucket=bucket_name,
-            size_bytes=upload_size if upload_size is not None else path.stat().st_size,
+            size_bytes=upload_size,
             sha256=digest,
             public_url=self.public_url_for_key(key, public_base_url=public_base_url),
         )
