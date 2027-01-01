@@ -13,8 +13,9 @@ from typing import Any, Awaitable, Callable, cast
 import httpx
 
 from app.core.config import Settings
+from app.services import sage_github_read, sage_github_archive
 from app.core.work_custody import exact_terminal_metadata, require_request_scope, spawn_custodied_task
-from app.core.governed_repositories import GOVERNED_REPOSITORY_ID_SET
+from app.core.governed_repositories import GOVERNED_REPOSITORY_ID_SET, DEFAULT_GITHUB_SOURCES
 from app.services.repository_manager import get_repository
 from app.storage.d1 import D1MetadataStore
 
@@ -66,12 +67,14 @@ def refresh_configuration(settings: Settings) -> dict[str, object]:
     except ValueError as exc:
         sources = {}
         source_error = str(exc)
-    token_configured = bool(settings.github_token.strip())
+    token_configured = sage_github_archive.configured(settings)
     enabled = bool(settings.repository_github_refresh_enabled)
     repository_ids = set(sources)
     missing_repository_ids = sorted(_REQUIRED_GOVERNED_REPOSITORIES - repository_ids)
     unexpected_repository_ids = sorted(repository_ids - _REQUIRED_GOVERNED_REPOSITORIES)
     complete_catalogue = not missing_repository_ids and not unexpected_repository_ids
+    if sage_github_archive.selected(settings):
+        complete_catalogue = complete_catalogue and sources == DEFAULT_GITHUB_SOURCES
     configured = bool(
         enabled
         and sources
@@ -99,6 +102,10 @@ def refresh_configuration(settings: Settings) -> dict[str, object]:
 
 async def download_github_archive(settings: Settings, github_slug: str) -> bytes:
     """Download one GitHub branch archive with bounded size and timeout."""
+    if sage_github_archive.selected(settings):
+        return await sage_github_archive.download(settings, github_slug)
+    if sage_github_read.selected(settings):
+        raise RuntimeError("GitHub archive downloads require a separately accepted SAGE redirect contract.")
     if not _SOURCE_RE.fullmatch(github_slug):
         raise ValueError(f"Invalid GitHub repository slug: {github_slug}")
     branch = settings.repository_github_branch.strip() or "main"
@@ -452,6 +459,8 @@ def _claim_overdue_job(settings: Settings, job_id: str, payload: dict[str, Any])
 def start_refresh_job(settings: Settings, ingest: IngestCallback, *, missing_only: bool = False, recover_overdue: bool = False) -> dict[str, Any]:
     require_request_scope(settings)
     configuration = refresh_configuration(settings)
+    if sage_github_read.selected(settings) and not sage_github_archive.selected(settings):
+        raise RuntimeError("GitHub archive refresh is held pending separate SAGE ZIP acceptance.")
     if not settings.repository_github_refresh_enabled:
         raise RuntimeError("Monthly repository refresh is disabled")
     if not configuration.get("configured"):
@@ -462,7 +471,7 @@ def start_refresh_job(settings: Settings, ingest: IngestCallback, *, missing_onl
                 "Monthly repository refresh catalogue is incomplete: "
                 f"missing={missing}, unexpected={unexpected}"
             )
-        if not settings.github_token.strip():
+        if not sage_github_archive.configured(settings):
             raise RuntimeError("GITHUB_TOKEN is required for governed repository refresh")
         raise RuntimeError("Monthly repository refresh configuration is incomplete")
     sources = github_sources(settings)

@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings
+from app.services import sage_semantic
 
 
 class VectorizeClient:
@@ -23,6 +24,8 @@ class VectorizeClient:
             and settings.vectorize_api_token
             and settings.vectorize_index_name
         )
+        if sage_semantic.selected(settings, "vectorize"):
+            self.enabled = settings.vectorize_enabled and sage_semantic.configured(settings, "vector_info")
 
     @property
     def base_url(self) -> str:
@@ -41,6 +44,8 @@ class VectorizeClient:
             "enabled": self.enabled,
             "account_configured": bool(self.settings.vectorize_account_id),
             "api_token_configured": bool(self.settings.vectorize_api_token),
+            "transport": "sage" if sage_semantic.selected(self.settings, "vectorize") else "direct",
+            "transport_configured": sage_semantic.configured(self.settings, "vector_info") if sage_semantic.selected(self.settings, "vectorize") else bool(self.settings.vectorize_api_token),
             "index_name": self.settings.vectorize_index_name or None,
             "timeout_seconds": self.settings.vectorize_timeout_seconds,
             "max_attempts": self.settings.vectorize_max_attempts,
@@ -64,6 +69,10 @@ class VectorizeClient:
         return payload
 
     async def info(self) -> dict[str, object]:
+        if sage_semantic.selected(self.settings, "vectorize"):
+            if not self.enabled:
+                return {"ok": False, "enabled": False, "error": "SAGE Vectorize read unavailable."}
+            return await sage_semantic.call(self.settings, "vector_info", {}, float(self.settings.vectorize_timeout_seconds))
         return await self._request("GET", f"{self.base_url}/info")
 
     async def upsert_vectors(self, vectors: list[dict[str, Any]]) -> dict[str, Any]:
@@ -71,6 +80,8 @@ class VectorizeClient:
             return {"ok": False, "enabled": False, "reason": "Vectorize disabled or not configured."}
         if not vectors:
             return {"ok": False, "enabled": True, "reason": "No vectors supplied."}
+        if sage_semantic.selected(self.settings, "vectorize"):
+            return await sage_semantic.call(self.settings, "vector_upsert", {"vectors": vectors}, float(self.settings.vectorize_timeout_seconds))
         ndjson = "\n".join(json.dumps(vector, ensure_ascii=False, default=str) for vector in vectors) + "\n"
         files = {"vectors": ("vectors.ndjson", ndjson.encode("utf-8"), "application/x-ndjson")}
         return await self._request(
@@ -96,7 +107,10 @@ class VectorizeClient:
         }
         if metadata_filter:
             payload["filter"] = metadata_filter
-        result = await self._request("POST", f"{self.base_url}/query", json_payload=payload)
+        if sage_semantic.selected(self.settings, "vectorize"):
+            result = await sage_semantic.call(self.settings, "vector_query", payload, float(self.settings.vectorize_timeout_seconds))
+        else:
+            result = await self._request("POST", f"{self.base_url}/query", json_payload=payload)
         result["matches"] = _extract_matches(result.get("raw"))
         result["count"] = len(result["matches"])
         return result
@@ -104,6 +118,8 @@ class VectorizeClient:
     async def delete_by_ids(self, ids: list[str]) -> dict[str, Any]:
         if not self.enabled:
             return {"ok": False, "enabled": False, "reason": "Vectorize disabled or not configured."}
+        if sage_semantic.selected(self.settings, "vectorize"):
+            return await sage_semantic.call(self.settings, "vector_delete", {"ids": ids}, float(self.settings.vectorize_timeout_seconds))
         return await self._request("POST", f"{self.base_url}/delete_by_ids", json_payload={"ids": ids})
 
     async def _request(

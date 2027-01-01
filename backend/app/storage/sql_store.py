@@ -1327,6 +1327,8 @@ class SqlStore:
                 "message": "SQL database is disabled or not configured.",
             }
 
+        if self.dialect == "d1" and self.settings.hive_d1_egress_enabled:
+            return {"ok": False, "message": "Administrative D1 reset requires a separate owner-authorised path."}
         before = self.table_counts()
         if not before.get("ok"):
             return {
@@ -1593,6 +1595,8 @@ class SqlStore:
                 database_id=self.settings.database_d1_database_id,
                 api_key=self.settings.d1_api_key,
                 timeout_seconds=self.settings.d1_timeout_seconds,
+                sage_selected=self.settings.hive_d1_egress_enabled,
+                sage_token=self.settings.hive_d1_egress_token.get_secret_value(),
             )
             try:
                 yield conn

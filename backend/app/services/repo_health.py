@@ -15,6 +15,7 @@ from app.core.production import build_readiness_report
 from app.core.version import BUILD_STAGE
 from app.storage.r2 import R2Storage
 from app.services.koyeb_control import service_status as koyeb_service_status
+from app.services import sage_koyeb, sage_service_health
 
 logger = logging.getLogger("uvicorn.error.hive.repo_health")
 
@@ -188,8 +189,10 @@ async def _probe(
     url: str,
     token: str = "",
     follow_redirects: bool = True,
+    settings: Settings | None = None,
+    sage_operation: str = "",
 ) -> dict[str, Any]:
-    if not url:
+    if not url and not sage_service_health.selected(settings):
         return {
             "status": "not_configured",
             "configured": False,
@@ -211,10 +214,16 @@ async def _probe(
         # reporting degradation so a single edge blip does not poison the whole
         # ecosystem snapshot. Persistent failures still surface unchanged.
         transient_statuses = {408, 409, 425, 429, 500, 502, 503, 504}
-        response = await client.get(url, headers=headers, follow_redirects=follow_redirects)
+        if settings is not None and sage_service_health.selected(settings):
+            response = await sage_service_health.read(settings, sage_operation)
+        else:
+            response = await client.get(url, headers=headers, follow_redirects=follow_redirects)
         if response.status_code in transient_statuses:
             await asyncio.sleep(0.15)
-            response = await client.get(url, headers=headers, follow_redirects=follow_redirects)
+            if settings is not None and sage_service_health.selected(settings):
+                response = await sage_service_health.read(settings, sage_operation)
+            else:
+                response = await client.get(url, headers=headers, follow_redirects=follow_redirects)
 
         latency_ms = round((time.perf_counter() - started) * 1000)
         payload = _safe_payload(response)
@@ -334,6 +343,7 @@ async def _probe_target(
     target: ProbeTarget,
     *,
     lifecycle_hint: dict[str, Any] | None = None,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
     # MAST's lifecycle ledger is authoritative for AIMS/RAMS while paused: a paused
     # Koyeb instance cannot answer any network probe at all, so a failed probe here
@@ -364,10 +374,16 @@ async def _probe_target(
             "operational": probe,
         })
 
-    follow_redirects = target.repo != "RAMS" and not target.private_origin
-    liveness_task = _probe(client, url=target.health_url, follow_redirects=follow_redirects)
+    selected = settings is not None and sage_service_health.selected(settings)
+    follow_redirects = target.repo != "RAMS" and not target.private_origin and not selected
+    live_op = sage_service_health.operation(settings, target.repo) if selected and settings is not None else ""
+    ready_op = (sage_service_health.operation(settings, target.repo, readiness=True)
+                if selected and settings is not None and target.operational_url else "")
+    liveness_task = _probe(client, url=target.health_url, follow_redirects=follow_redirects,
+                           settings=settings, sage_operation=live_op)
     operational_task = (
-        _probe(client, url=target.operational_url, token=target.operational_token, follow_redirects=follow_redirects)
+        _probe(client, url=target.operational_url, token=target.operational_token, follow_redirects=follow_redirects,
+               settings=settings, sage_operation=ready_op)
         if target.operational_url
         else None
     )
@@ -431,7 +447,8 @@ def _mast_monitor_mode(settings: Settings, _target: ProbeTarget) -> str:
     lane = settings.internal_r2_lane(settings.mast_state_r2_lane)
     if lane and (lane.get("readable") or lane.get("public_base_url")):
         return "r2"
-    if settings.koyeb_token.strip() and settings.koyeb_service_id_mast.strip():
+    if (sage_koyeb.configured(settings, wake=False) if settings.hive_koyeb_egress_enabled
+            else settings.koyeb_token.strip() and settings.koyeb_service_id_mast.strip()):
         return "koyeb"
     return "disabled"
 
@@ -550,7 +567,7 @@ async def _fetch_mast_service_ledger(
             )
             raw = None
 
-    if raw is None and public_url:
+    if raw is None and public_url and not sage_service_health.selected(settings):
         raw, _http_status, _error = await _read_public_object(
             client, url=public_url, max_bytes=settings.mast_state_max_bytes,
         )
@@ -592,9 +609,12 @@ async def _probe_mast_worker(
     mode = _mast_monitor_mode(settings, target)
     if mode == "koyeb":
         started = time.perf_counter()
-        status = await koyeb_service_status(
-            client, token=settings.koyeb_token, service_id=settings.koyeb_service_id_mast
-        )
+        if settings.hive_koyeb_egress_enabled:
+            status = await sage_koyeb.mast_status(settings)
+        else:
+            status = await koyeb_service_status(
+                client, token=settings.koyeb_token, service_id=settings.koyeb_service_id_mast
+            )
         probe = {
             "status": status.get("status", "degraded"),
             "configured": bool(status.get("configured")),
@@ -602,7 +622,7 @@ async def _probe_mast_worker(
             "latency_ms": round((time.perf_counter() - started) * 1000),
             "checked_at": _now_iso(),
             "detail": status.get("detail") or "Koyeb Worker status checked.",
-            "payload": {"provider_status": status.get("provider_status"), "source": "koyeb_api"},
+            "payload": {"provider_status": status.get("provider_status"), "source": "sage_koyeb" if settings.hive_koyeb_egress_enabled else "koyeb_api"},
         }
         item = {
             "repo": target.repo,
@@ -616,7 +636,10 @@ async def _probe_mast_worker(
         }
         return _with_readiness(item)
     if mode == "http":
-        return await _probe_target(client, target)
+        if sage_service_health.selected(settings):
+            mode = "disabled"  # MAST is a worker, not an approved external HTTP service.
+        else:
+            return await _probe_target(client, target)
     if mode == "disabled":
         not_configured = {
             "status": "not_configured",
@@ -688,7 +711,7 @@ async def _probe_mast_worker(
         except Exception as exc:  # provider errors are intentionally redacted
             errors.append(f"Scoped R2 state probe failed: {exc.__class__.__name__}.")
 
-    if raw is None and public_url:
+    if raw is None and public_url and not sage_service_health.selected(settings):
         raw, http_status, public_error = await _read_public_object(
             client,
             url=public_url,
@@ -881,6 +904,7 @@ async def build_repo_health_report(
                     else _probe_target(
                         active_client,
                         target,
+                        settings=settings,
                         lifecycle_hint=(service_ledger or {}).get(target.repo.lower())
                         if target.repo in {"AIMS", "RAMS"}
                         else None,

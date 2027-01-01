@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
+import unicodedata
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, Field
 
 from app.core.config import Settings, get_settings
+from app.api.redacted_analysis import _body, _parse, _screen, _JSON_TYPE, _MAX_BODY, _HEADERS
+from app.services import secure_cloudflare
 from app.core.security import require_admin
 from app.core.sse import heartbeat_stream
 from app.services.brand_modes import build_system_prompt
@@ -278,6 +283,72 @@ async def auto_title_conversation(
     return AutoTitleResponse(
         ok=True, conversation_id=conversation_id, title=title, auto_titled=True
     )
+
+
+_REDACTED_CHAT_MODEL = "@cf/openai/gpt-oss-120b"
+_REDACTED_CHAT_IN_FLIGHT = asyncio.Lock()
+
+
+def _screen_redacted_chat(value: object) -> str | None:
+    """Mirror the new UI boundary without altering the reviewed analysis contract."""
+    issue = _screen(value)
+    if issue is not None or not isinstance(value, str):
+        return issue or "invalid"
+    normalized = unicodedata.normalize("NFKC", value)
+    if re.search(r"\bmailto:|\bdata:[^,\s]{0,100},", normalized, re.IGNORECASE):
+        return "invalid"
+    for ch in value + normalized:
+        code = ord(ch)
+        if ((code < 32 and code not in {9, 10, 13}) or 127 <= code <= 159
+                or 0x200B <= code <= 0x200F or 0x202A <= code <= 0x202E
+                or 0x2060 <= code <= 0x206F or 0xD800 <= code <= 0xDFFF or code == 0xFEFF):
+            return "invalid"
+    return _screen(normalized)
+
+
+def _redacted_chat_failure(reason: str) -> JSONResponse:
+    status = {"invalid": 400, "secret_detected": 400, "busy": 429, "quota_exhausted": 429}.get(reason, 503)
+    return JSONResponse({"ok": False, "reason": reason}, status_code=status, headers=_HEADERS)
+
+
+@router.get("/chat/redacted-free/status", include_in_schema=False)
+async def redacted_chat_status(request: Request, settings: Settings = Depends(get_settings)) -> JSONResponse:
+    if request.scope["query_string"] or "content-encoding" in request.headers:
+        return _redacted_chat_failure("invalid")
+    try:
+        await _body(request, 0)
+    except (ValueError, TimeoutError, ClientDisconnect):
+        return _redacted_chat_failure("invalid")
+    return JSONResponse({"enabled": secure_cloudflare.chat_configured(settings)}, headers=_HEADERS)
+
+
+@router.post("/chat/redacted-free", include_in_schema=False)
+async def redacted_free_chat(request: Request, settings: Settings = Depends(get_settings)) -> JSONResponse:
+    """Stateless reviewed text-only Chat; no history, persistence or model fallback."""
+    if not secure_cloudflare.chat_configured(settings):
+        return _redacted_chat_failure("disabled")
+    if (request.scope["query_string"] or len(request.headers.getlist("content-type")) != 1
+            or not _JSON_TYPE.fullmatch(request.headers.get("content-type", ""))
+            or "content-encoding" in request.headers or len(request.headers.getlist("content-length")) > 1):
+        return _redacted_chat_failure("invalid")
+    try:
+        payload = _parse(await _body(request, _MAX_BODY))
+        if set(payload) != {"text", "acknowledged"} or payload["acknowledged"] is not True:
+            return _redacted_chat_failure("invalid")
+        issue = _screen_redacted_chat(payload["text"])
+        if issue:
+            return _redacted_chat_failure(issue)
+    except (ValueError, RecursionError, TimeoutError, ClientDisconnect):
+        return _redacted_chat_failure("invalid")
+    if _REDACTED_CHAT_IN_FLIGHT.locked():
+        return _redacted_chat_failure("busy")
+    async with _REDACTED_CHAT_IN_FLIGHT:
+        reason, reply = await secure_cloudflare.chat(settings, str(payload["text"]))
+    if reason != "ready":
+        return _redacted_chat_failure(reason)
+    if _screen_redacted_chat(reply) is not None:
+        return _redacted_chat_failure("processor_unavailable")
+    return JSONResponse({"ok": True, "reply": reply, "model": _REDACTED_CHAT_MODEL}, headers=_HEADERS)
 
 
 @router.post("/chat/stream")

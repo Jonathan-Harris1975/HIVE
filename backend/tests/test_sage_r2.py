@@ -127,3 +127,10 @@ def test_legacy_upload_uses_same_rewound_descriptor(monkeypatch, tmp_path):
     result = store.put_file(Path(file), "a", "text/plain")
     assert result.size_bytes == 8
     assert result.sha256 == hashlib.sha256(b"original").hexdigest()
+
+
+
+def test_selected_r2_rejects_retained_s3_credentials():
+    assert not sage_r2.configured(settings(cf_r2_access_key_id="legacy-fixture"), True)
+    assert not sage_r2.configured(settings(r2_read_secret_access_key="legacy-fixture"), False)
+

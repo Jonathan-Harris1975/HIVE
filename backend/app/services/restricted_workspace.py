@@ -10,6 +10,7 @@ from typing import Literal
 import httpx
 
 from app.core.config import Settings
+from app.services import sage_service_health
 
 _PATH = "/ops/restricted-workspace/capability"
 _SCHEMA = "restricted-workspace/v1"
@@ -57,6 +58,15 @@ async def read_restricted_workspace_status(settings: Settings) -> dict[str, str 
         # The development router may use its local auth bypass. Only log
         # outcomes in a runtime with the admin bearer boundary enforced.
         return _status("policy_unavailable")
+    if sage_service_health.selected(settings):
+        try:
+            response = await sage_service_health.read(settings, "aims/restricted-policy")
+            payload = response.json()
+            if response.status_code == 200 and payload == _status("processor_unverified"):
+                return _record_outcome("verified")
+        except (httpx.HTTPError, ValueError):
+            pass
+        return _record_outcome("unexpected_body")
     if not settings.aims_api_key or not settings.aims_base_url:
         return _record_outcome("config_missing")
 

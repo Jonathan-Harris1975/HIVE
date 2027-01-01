@@ -90,6 +90,11 @@ class Settings(BaseSettings):
         200, ge=10, le=2000, validation_alias=AliasChoices("OPS_EVENT_MEMORY_LIMIT")
     )
 
+    hive_sage_only_required: bool = Field(False, validation_alias="HIVE_SAGE_ONLY_REQUIRED")
+    hive_service_health_sage_enabled: bool = Field(False, validation_alias="HIVE_SERVICE_HEALTH_SAGE_ENABLED")
+    hive_service_health_sage_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias="HIVE_SERVICE_HEALTH_CALLER_TOKEN")
+    hive_service_policy_sage_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias="HIVE_SERVICE_POLICY_CALLER_TOKEN")
+
     # Read-only ecosystem service monitoring for the HIVE-UI Ops dashboard.
     # Targets are operator-controlled environment values; request callers cannot
     # supply arbitrary URLs. Results are redacted, bounded and cached.
@@ -150,6 +155,10 @@ class Settings(BaseSettings):
     aims_api_key: str = Field("", validation_alias=AliasChoices("AIMS_API_KEY"))
     # Ordinary interactive Chat only. No generic Tavily key or account fallback.
     hive_chat_tavily_enabled: str = Field("", validation_alias="HIVE_CHAT_TAVILY_ENABLED")
+    hive_tavily_egress_enabled: bool = Field(False, validation_alias="HIVE_TAVILY_EGRESS_ENABLED")
+    hive_tavily_egress_caller_token: SecretStr = Field(
+        default_factory=lambda: SecretStr(""), validation_alias="HIVE_TAVILY_EGRESS_CALLER_TOKEN"
+    )
     hive_chat_tavily_api_key: SecretStr = Field(
         default_factory=lambda: SecretStr(""), validation_alias="HIVE_CHAT_TAVILY_API_KEY"
     )
@@ -164,10 +173,15 @@ class Settings(BaseSettings):
     )
     # Separate, opt-in owner-only Cloudflare Workers Free inference account.
     secure_cf_enabled: bool = Field(False, validation_alias="HIVE_SECURE_CF_ENABLED")
+    hive_secure_cf_chat_enabled: bool = Field(False, validation_alias="HIVE_SECURE_CF_CHAT_ENABLED")
     secure_cf_free_verified: bool = Field(False, validation_alias="HIVE_SECURE_CF_FREE_VERIFIED")
     secure_cf_account_id: str = Field("", validation_alias="HIVE_SECURE_CF_ACCOUNT_ID")
     secure_cf_api_token: SecretStr = Field(
         default_factory=lambda: SecretStr(""), validation_alias="HIVE_SECURE_CF_API_TOKEN"
+    )
+    hive_secure_cf_sage_enabled: bool = Field(False, validation_alias="HIVE_SECURE_CF_SAGE_ENABLED")
+    hive_secure_cf_sage_token: SecretStr = Field(
+        default_factory=lambda: SecretStr(""), validation_alias="HIVE_SECURE_CF_SAGE_CALLER_TOKEN"
     )
     # Separately scoped, default-off operator bridge; not a provider/service route.
     redacted_analysis_enabled: bool = Field(
@@ -247,6 +261,9 @@ class Settings(BaseSettings):
     # AIMS/RAMS wake requests and for MAST Worker status. This avoids treating the
     # Koyeb Worker as an HTTP service or using R2 as a command bus.
     koyeb_token: str = Field("", validation_alias=AliasChoices("KOYEB_TOKEN"))
+    hive_koyeb_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_KOYEB_EGRESS_ENABLED"))
+    hive_koyeb_read_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_KOYEB_READ_CALLER_TOKEN"))
+    hive_koyeb_wake_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_KOYEB_WAKE_CALLER_TOKEN"))
     koyeb_service_id_aims: str = Field("", validation_alias=AliasChoices("KOYEB_SERVICE_ID_AIMS"))
     koyeb_service_id_rams: str = Field("", validation_alias=AliasChoices("KOYEB_SERVICE_ID_RAMS"))
     koyeb_service_id_mast: str = Field("", validation_alias=AliasChoices("KOYEB_SERVICE_ID_MAST"))
@@ -673,6 +690,16 @@ class Settings(BaseSettings):
     # Optional Cloudflare D1 metadata store. D1 is kept separate from the SQL
     # conversation store so it can be used for ecosystem indexes/cache snapshots.
     d1_enabled: bool = Field(False, validation_alias=AliasChoices("D1_ENABLED"))
+    hive_d1_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_D1_EGRESS_ENABLED"))
+    hive_d1_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_D1_EGRESS_CALLER_TOKEN"))
+
+    @property
+    def d1_transport_configured(self) -> bool:
+        if self.hive_d1_egress_enabled:
+            from app.storage.sage_d1 import configured
+            return configured(self)
+        return bool(self.d1_account_id and self.d1_api_key)
+
     d1_auto_init: bool = Field(False, validation_alias=AliasChoices("D1_AUTO_INIT"))
     d1_account_id: str = Field(
         "", validation_alias=AliasChoices("D1_ACCOUNT_ID", "CF_ACCOUNT_ID", "R2_ACCOUNT_ID")
@@ -727,6 +754,17 @@ class Settings(BaseSettings):
     vectorize_return_metadata: str | bool = Field(
         "all", validation_alias=AliasChoices("VECTORIZE_RETURN_METADATA")
     )
+
+    hive_embeddings_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_EMBEDDINGS_EGRESS_ENABLED"))
+    hive_embeddings_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_EMBEDDINGS_EGRESS_CALLER_TOKEN"))
+    hive_vectorize_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_VECTORIZE_EGRESS_ENABLED"))
+    hive_vectorize_read_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_VECTORIZE_READ_EGRESS_CALLER_TOKEN"))
+    hive_vectorize_write_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_VECTORIZE_WRITE_EGRESS_ENABLED"))
+    hive_vectorize_write_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_VECTORIZE_WRITE_EGRESS_CALLER_TOKEN"))
+    hive_ai_search_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_AI_SEARCH_EGRESS_ENABLED"))
+    hive_ai_search_read_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_AI_SEARCH_READ_EGRESS_CALLER_TOKEN"))
+    hive_ai_search_edit_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_AI_SEARCH_EDIT_EGRESS_ENABLED"))
+    hive_ai_search_edit_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_AI_SEARCH_EDIT_EGRESS_CALLER_TOKEN"))
 
     embeddings_enabled: bool = Field(False, validation_alias=AliasChoices("EMBEDDINGS_ENABLED"))
     embeddings_provider: str = Field(
@@ -890,6 +928,10 @@ class Settings(BaseSettings):
     github_token: str = Field("", validation_alias=AliasChoices("GITHUB_TOKEN"))
     # Separately scoped connector-status egress. Other GitHub operations retain
     # their existing paths until their own exact contracts are accepted.
+    hive_github_archive_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_GITHUB_ARCHIVE_EGRESS_ENABLED"))
+    hive_github_archive_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_GITHUB_ARCHIVE_EGRESS_CALLER_TOKEN"))
+    hive_github_read_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_GITHUB_READ_EGRESS_ENABLED"))
+    hive_github_read_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_GITHUB_READ_EGRESS_CALLER_TOKEN"))
     hive_github_egress_enabled: bool = Field(
         False, validation_alias=AliasChoices("HIVE_GITHUB_EGRESS_ENABLED")
     )
@@ -899,6 +941,7 @@ class Settings(BaseSettings):
     # Owner identity used by the high-risk GitHub PR approval service. The
     # interactive owner token is supplied per request by the authenticated UI
     # gateway and is never persisted by the backend.
+    hive_github_owner_sage_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_GITHUB_OWNER_SAGE_ENABLED"))
     github_owner_login: str = Field("", validation_alias=AliasChoices("GITHUB_OWNER_LOGIN"))
     github_risk_approvals_enabled: bool = Field(
         False, validation_alias=AliasChoices("GITHUB_RISK_APPROVALS_ENABLED")
@@ -1148,7 +1191,7 @@ class Settings(BaseSettings):
             return False
         if self.selected_database_backend == "d1":
             return bool(
-                self.database_d1_database_id and self.d1_account_id and self.d1_api_key
+                self.database_d1_database_id and self.d1_transport_configured
             )
         if self.selected_database_backend in {"postgres", "sqlite"}:
             return bool(self.sql_database_url)

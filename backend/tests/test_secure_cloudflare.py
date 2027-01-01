@@ -137,3 +137,27 @@ def test_secret_like_output_blocked(monkeypatch):
     result = client().post(_PREFIX + "/analyse", headers=_AUTH, json=_PAYLOAD)
     assert result.status_code == 503 and "FixtureNeverReturned" not in result.text
     assert len(calls) == 2
+
+
+def test_selected_sage_only_and_retired_direct_key(monkeypatch):
+    calls = install(monkeypatch)
+    c = client(HIVE_SECURE_CF_SAGE_ENABLED=True, HIVE_SECURE_CF_SAGE_CALLER_TOKEN="r"*43)
+    assert c.post(_PREFIX + "/analyse", headers=_AUTH, json=_PAYLOAD).status_code == 503
+    assert not calls
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield json.dumps({"success": True, "result": [{"name": _MODEL}]}).encode()
+
+    def respond(request):
+        calls.append(request)
+        assert str(request.url) == cf._SAGE+"readiness"
+        assert request.headers["authorization"] == "Bearer "+"r"*43
+        return httpx.Response(200, stream=Stream(), headers={
+            "content-type": "application/json", "x-sage-secure-cf-contract": "hive-secure-cf-v1"})
+
+    monkeypatch.setattr(cf.httpx, "AsyncClient", lambda **kw: _CLIENT(transport=httpx.MockTransport(respond), **kw))
+    c = client(HIVE_SECURE_CF_SAGE_ENABLED=True, HIVE_SECURE_CF_SAGE_CALLER_TOKEN="r"*43,
+               HIVE_SECURE_CF_API_TOKEN="")
+    assert c.get(_PREFIX + "/readiness", headers=_AUTH).json()["enabled"] is True
+    assert len(calls) == 1

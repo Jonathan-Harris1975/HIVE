@@ -84,7 +84,7 @@ jobs:
           echo "::add-mask::$fixture_admin"
           export ADMIN_BEARER_TOKEN="$fixture_admin"
           docker run -d --name hive-immutable-fixture --network none \
-            -e APP_ENV=test -e HIVE_PRODUCTION_ENV_FILE=/dev/null \
+            -e APP_NAME=HIVE -e APP_ENV=test -e HIVE_PRODUCTION_ENV_FILE=/dev/null \
             -e ADMIN_BEARER_TOKEN -e DATABASE_ENABLED=false -e D1_ENABLED=false \
             -e VECTORIZE_ENABLED=false -e EMBEDDINGS_ENABLED=false -e AI_SEARCH_ENABLED=false \
             -e ALLOWED_HOSTS=127.0.0.1,localhost hive-immutable:verified >/dev/null
@@ -98,7 +98,16 @@ jobs:
             sleep 1
           done
           test "$started" = true
-          docker exec hive-immutable-fixture python -c 'import json,urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:8080/health",timeout=3));assert d["ok"] is True and d["app"]=="HIVE"'
+          docker exec hive-immutable-fixture python -c 'import json,urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:8080/health",timeout=3));assert d["ok"] is True and d["app"]=="HIVE" and d["env"]=="test";assert all(d["storage_flags"][k]["enabled"] is False and d["storage_flags"][k]["configured"] is False for k in ("sql","d1","vectorize","embeddings"));from app.core.config import Settings;assert Settings().ai_search_enabled is False'
+
+      - name: Reconfirm exact current main and selected gate attempts before registry access
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/collect_private_hive_image_evidence.sh "$SOURCE_SHA" "$RUNNER_TEMP/hive-source-evidence-recheck"
+          cmp "$RUNNER_TEMP/hive-source-evidence/selected.json" "$RUNNER_TEMP/hive-source-evidence-recheck/selected.json"
 
       - name: Reconfirm exact current main and selected gate attempts before registry access
         env:

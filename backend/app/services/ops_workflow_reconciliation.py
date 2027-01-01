@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings
+from app.services import sage_github_read
 from app.core.work_custody import begin_work, finish_work
 from app.services.ops_events import normalise_ops_event
 from app.services.sage_ops_correlation import drain_pending_correlations
@@ -124,16 +125,17 @@ def _get_json(client: httpx.Client, path: str, params: dict[str, Any] | None = N
 
 def reconcile(settings: Settings) -> None:
     store = D1MetadataStore(settings)
-    token = settings.github_token.strip()
-    if not store.enabled or not token:
+    token = sage_github_read.token(settings)
+    if not store.enabled or not sage_github_read.configured(settings):
         raise RuntimeError("Operational reconciliation configuration unavailable")
     since = (datetime.now(UTC) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
     counts = {"runs": 0, "observed_failures": 0}
     try:
-        with httpx.Client(timeout=10, follow_redirects=False, headers={
+        with httpx.Client(timeout=10, follow_redirects=False, trust_env=not sage_github_read.selected(settings), headers={
             "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "HIVE-Ops-Reconciliation/1.0",
-        }) as client:
+        }) as raw_client:
+            client = sage_github_read.wrap_sync(settings, raw_client)
             for workflow in WORKFLOWS:
                 for page in range(1, MAX_PAGES + 1):
                     data = _get_json(client, f"actions/workflows/{workflow}/runs", {

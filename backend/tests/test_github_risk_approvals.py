@@ -573,3 +573,33 @@ async def test_self_authored_approval_posts_exact_comment_under_owner_identity(m
     meta = store.items[result["audit_id"]]["metadata"]
     assert meta["github_decision_kind"] == "owner_approval_comment"
     assert meta["head_sha"] == HEAD
+
+
+@pytest.mark.asyncio
+async def test_sage_owner_preflight_never_posts_or_transfers_owner_token(monkeypatch):
+    settings=Settings(hive_github_read_egress_enabled=True, hive_github_read_egress_token="a"*43,
+        hive_github_owner_sage_enabled=True, github_owner_login="Jonathan-Harris1975",
+        github_risk_approvals_enabled=True, github_risk_approvals_governed_writes_enabled=True)
+    store = _AuditStore()
+    client = _FakeGitHub()
+    monkeypatch.setattr(approvals,"D1MetadataStore",lambda _:store)
+    monkeypatch.setattr(approvals.httpx,"AsyncClient",lambda **_: _FakeClientContext(client))
+    monkeypatch.setattr(approvals.sage_github_read,"wrap_async",lambda _,c:c)
+    async def no_owner(*args, **kwargs):
+        raise AssertionError("No owner token or provider identity call at HIVE")
+    monkeypatch.setattr(approvals,"_get_owner",no_owner)
+    context={"actor":"Jonathan-Harris1975","session_digest":"a"*64,"grant_digest":"b"*64,
+        "grant_expires_at":int((datetime.now(UTC)+timedelta(minutes=5)).timestamp()*1000)}
+    args=dict(settings=settings,owner_token="",repository="Jonathan-Harris1975/HIVE",number=42,
+        expected_head_sha=HEAD,decision="approve",note="Exact note",idempotency_key="unique-preflight-key-1234",
+        request_id="req",sage_owner_context=context,**_snapshot_args())
+    result=await approvals.decide_high_risk_pull_request(**args)
+    assert result["state"]=="preflight" and result["provider_action"] is False
+    audit=store.items["github-pr-review:unique-preflight-key-1234"]["metadata"]
+    assert audit["sage_owner_context"]==context and audit["state"]=="submitting"
+    assert result["claim"]["claim_token"]==audit["claim_token"] and not client.posted
+    with pytest.raises(HTTPException) as exc:
+        await approvals.decide_high_risk_pull_request(**{**args,"owner_token":"must-never-forward"})
+    assert exc.value.status_code == 403
+    assert exc.value.detail == "SAGE owner preflight requires private UI context and never accepts an owner token."
+    assert not client.posted

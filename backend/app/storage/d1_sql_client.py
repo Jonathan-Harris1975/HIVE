@@ -24,16 +24,20 @@ class D1Connection:
         database_id: str,
         api_key: str,
         timeout_seconds: int = 3,
+        sage_selected: bool = False,
+        sage_token: str = "",
     ) -> None:
-        self.endpoint = (
+        self.endpoint = "" if sage_selected else (
             "https://api.cloudflare.com/client/v4/accounts/"
             f"{account_id}/d1/database/{database_id}/query"
         )
-        self.headers = {
+        self.headers = {} if sage_selected else {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         self.timeout_seconds = timeout_seconds
+        self.sage_selected = sage_selected
+        self.sage_token = sage_token
         self._pending: list[tuple[dict[str, Any], D1Cursor]] = []
         self._closed = False
 
@@ -75,6 +79,12 @@ class D1Connection:
 
     def _request(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         self._ensure_open()
+        if self.sage_selected:
+            from app.storage.sage_d1 import SageD1Error, request
+            try:
+                return request("sql", self.sage_token, payload, self.timeout_seconds)
+            except SageD1Error as exc:
+                raise D1DatabaseError(str(exc)) from None
         try:
             with httpx.Client(timeout=self.timeout_seconds) as client:
                 response = client.post(self.endpoint, headers=self.headers, json=payload)

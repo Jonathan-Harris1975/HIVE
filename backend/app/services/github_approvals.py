@@ -12,6 +12,7 @@ import httpx
 from fastapi import HTTPException
 
 from app.core.config import Settings
+from app.services import sage_github_read
 from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES
 from app.services.repository_refresh import github_sources
 from app.storage.d1 import D1MetadataStore
@@ -38,10 +39,11 @@ async def get_high_risk_review_detail(settings: Settings, *, repository: str, nu
     if (not settings.github_risk_approvals_enabled or repository not in _allowed_repositories(settings).values()
             or repository.casefold() not in _GOVERNED_WRITE_REPOSITORIES or number < 1):
         raise HTTPException(404, detail="Review target is outside the enabled governed scope.")
-    token = settings.github_token.strip()
-    if not token:
+    token = sage_github_read.token(settings)
+    if not sage_github_read.configured(settings):
         raise HTTPException(503, detail="GitHub read access is unavailable.")
-    async with asyncio.timeout(25), httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5)) as client:
+    async with asyncio.timeout(25), httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5), **sage_github_read.options(settings)) as raw_client:
+        client = sage_github_read.wrap_async(settings, raw_client)
         pr = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", token)
         if not isinstance(pr, dict):
             raise HTTPException(404, detail="Pull request is unavailable.")
@@ -112,6 +114,8 @@ def _pilot_target(settings: Settings) -> tuple[str, int, str] | None:
 
 
 def _write_scope(settings: Settings) -> tuple[str, tuple[str, int, str] | None]:
+    if sage_github_read.selected(settings) and not settings.hive_github_owner_sage_enabled:
+        return "read_only", None
     pilot = _pilot_target(settings)
     if pilot and settings.github_risk_approvals_governed_writes_enabled:
         # Keep visibility if possible, but never broaden a configured pilot implicitly.
@@ -198,8 +202,8 @@ async def list_high_risk_pull_requests(
 ) -> dict[str, Any]:
     if not settings.github_risk_approvals_enabled:
         return {"ok": False, "error_code": "github_risk_approvals_disabled", "message": "The owner-authenticated high-risk review feature is disabled pending production acceptance."}
-    token = settings.github_token.strip()
-    if not token:
+    token = sage_github_read.token(settings)
+    if not sage_github_read.configured(settings):
         return {"ok": False, "error_code": "github_read_not_configured", "message": "GitHub repository read access is not configured."}
     repositories = _allowed_repositories(settings)
     if not repositories:
@@ -208,7 +212,8 @@ async def list_high_risk_pull_requests(
     timeout = httpx.Timeout(15.0, connect=5.0)
     if pilot and not include_read_only:
         slug, number, sha = pilot
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, **sage_github_read.options(settings)) as raw_client:
+            client = sage_github_read.wrap_async(settings, raw_client)
             pr = await _get_json(client, f"{GITHUB_API}/repos/{slug}/pulls/{number}", token)
         item = _summary(slug, pr) if isinstance(pr, dict) and _is_high_risk(pr) and not pr.get("draft") else None
         if item:
@@ -221,7 +226,8 @@ async def list_high_risk_pull_requests(
             "decision_policy": "Production pilot: only the configured repository, PR and exact head can be reviewed.",
         }
     try:
-        async with asyncio.timeout(12), httpx.AsyncClient(timeout=timeout) as client:
+        async with asyncio.timeout(12), httpx.AsyncClient(timeout=timeout, **sage_github_read.options(settings)) as raw_client:
+            client = sage_github_read.wrap_async(settings, raw_client)
             batches = await asyncio.gather(
                 *(_list_repo_prs(client, token, slug) for slug in repositories.values()),
                 return_exceptions=True,
@@ -348,8 +354,19 @@ async def decide_high_risk_pull_request(
     review_snapshot_id: str,
     expected_base_sha: str,
     expected_policy_version: str,
+    sage_owner_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Submit an owner-authenticated GitHub review after refreshing all gates."""
+    """Submit legacy owner review or create an exact non-executing SAGE preflight claim."""
+    sage_selected = sage_github_read.selected(settings)
+    preflight = sage_selected and settings.hive_github_owner_sage_enabled
+    if sage_selected and not preflight:
+        raise HTTPException(403, detail="Interactive GitHub owner writes require a separately accepted SAGE contract.")
+    if settings.hive_github_owner_sage_enabled and not sage_selected:
+        raise HTTPException(503, detail="SAGE owner preflight requires selected SAGE read transport.")
+    if preflight and (owner_token or not sage_owner_context):
+        raise HTTPException(403, detail="SAGE owner preflight requires private UI context and never accepts an owner token.")
+    if not preflight and sage_owner_context is not None:
+        raise HTTPException(403, detail="SAGE owner context is not accepted in legacy mode.")
     if not settings.github_risk_approvals_enabled:
         raise HTTPException(403, detail="Owner-authenticated GitHub reviews remain disabled until the non-production acceptance gates pass.")
     if decision not in {"approve", "request_changes"}:
@@ -379,9 +396,16 @@ async def decide_high_risk_pull_request(
         return {"ok": False, "error_code": "owner_login_not_configured", "message": "GITHUB_OWNER_LOGIN is not configured."}
     if repository.split("/", 1)[0].casefold() != expected_login.casefold():
         raise HTTPException(403, detail="Repository owner does not match the configured GitHub owner.")
-    if not owner_token.strip():
+    context = sage_owner_context or {}
+    if preflight and (str(context.get("actor", "")).casefold() != expected_login.casefold()
+            or set(context) != {"actor", "session_digest", "grant_digest", "grant_expires_at"}
+            or not all(re.fullmatch(r"[0-9a-f]{64}", str(context.get(k, ""))) for k in ("session_digest", "grant_digest"))
+            or type(context.get("grant_expires_at")) is not int
+            or context["grant_expires_at"] <= int(datetime.now(UTC).timestamp() * 1000)):
+        raise HTTPException(403, detail="Private UI context is incomplete or expired.")
+    if not preflight and not owner_token.strip():
         raise HTTPException(401, detail="Connect the configured GitHub owner account before deciding.")
-    if not settings.github_token.strip():
+    if not sage_github_read.configured(settings):
         raise HTTPException(503, detail="The server-side GitHub read token is not configured.")
 
     store = D1MetadataStore(settings)
@@ -393,8 +417,9 @@ async def decide_high_risk_pull_request(
     if not prior.get("ok"):
         raise HTTPException(503, detail="Durable audit history could not be read; no GitHub review was submitted.")
     timeout = httpx.Timeout(15.0, connect=5.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        owner = await _get_owner(client, owner_token, expected_login)
+    async with httpx.AsyncClient(timeout=timeout, **sage_github_read.options(settings)) as raw_client:
+        client = sage_github_read.wrap_async(settings, raw_client)
+        owner = {"login": expected_login} if preflight else await _get_owner(client, owner_token, expected_login)
         if prior.get("item"):
             item = prior["item"]
             metadata = item.get("metadata") if isinstance(item, dict) else None
@@ -434,7 +459,7 @@ async def decide_high_risk_pull_request(
                 or snapshot.get("base_sha") != expected_base_sha or not snapshot.get("eligible_for_decision")
                 or snapshot.get("risk", {}).get("policy_version") != expected_policy_version):
             raise HTTPException(409, detail="The review snapshot expired or its head, base or policy changed. Refresh review details.")
-        fresh = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", settings.github_token.strip())
+        fresh = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", sage_github_read.token(settings))
         if not isinstance(fresh, dict) or fresh.get("state") != "open":
             raise HTTPException(409, detail="The pull request is no longer open; refresh the queue.")
         if fresh.get("draft"):
@@ -458,14 +483,14 @@ async def decide_high_risk_pull_request(
             raise HTTPException(409, detail="Only pull requests targeting main are eligible for this queue.")
         try:
             detail = await collect_review_detail(repository, number, fresh,
-                lambda path: _get_json(client, GITHUB_API + path, settings.github_token.strip()))
+                lambda path: _get_json(client, GITHUB_API + path, sage_github_read.token(settings)))
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
         if (not detail["eligible_for_decision"] or detail["head_sha"] != expected_head_sha
                 or detail["base_sha"] != expected_base_sha or detail["risk"].get("policy_version") != expected_policy_version):
             raise HTTPException(409, detail="The review head, base or policy evidence changed or is incomplete. Refresh review details.")
         if decision == "approve":
-            green, status_message = await _get_status(client, settings.github_token.strip(), repository, expected_head_sha)
+            green, status_message = await _get_status(client, sage_github_read.token(settings), repository, expected_head_sha)
         else:
             green, status_message = True, "Owner requested changes for the exact current head."
         if not green:
@@ -490,6 +515,10 @@ async def decide_high_risk_pull_request(
             "status_evidence": status_message,
             "created_at": now,
         }
+        if preflight:
+            audit_metadata["sage_owner_context"] = context
+            audit_metadata["sage_owner_preflight"] = True
+            audit_metadata["sage_write_scope"] = write_scope
         saved = store.insert_metadata_if_absent(
             item_id=audit_id,
             lane=_AUDIT_LANE,
@@ -529,7 +558,7 @@ async def decide_high_risk_pull_request(
             decision_path = f"issues/{number}/comments"
             payload = {"body": f"/risk-approve-and-merge {expected_head_sha}"}
         # Recheck immediately before the irreversible external submission.
-        final_pr = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", settings.github_token.strip())
+        final_pr = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", sage_github_read.token(settings))
         if (not isinstance(final_pr, dict) or final_pr.get("state") != "open"
                 or final_pr.get("head", {}).get("sha") != expected_head_sha
                 or final_pr.get("base", {}).get("sha") != expected_base_sha):
@@ -537,6 +566,15 @@ async def decide_high_risk_pull_request(
             store.upsert_metadata(item_id=audit_id, lane=_AUDIT_LANE, source_type=_AUDIT_TYPE,
                 source_id=f"{repository}#{number}", title="Superseded review intent", url=str(fresh.get("html_url") or ""), metadata=audit_metadata)
             raise HTTPException(409, detail="The pull request head or base changed before submission; refresh review details.")
+        if preflight:
+            # Only the private SAGE owner executor may consume this exact D1 claim.
+            # It independently verifies real GitHub owner identity and live policy.
+            return {"ok": True, "state": "preflight", "provider_action": False,
+                    "claim": {"repository": repository, "number": number,
+                        "head_sha": expected_head_sha, "base_sha": expected_base_sha,
+                        "policy_version": expected_policy_version, "snapshot_id": review_snapshot_id,
+                        "decision": decision, "note_sha256": hashlib.sha256(note.strip().encode()).hexdigest(),
+                        "idempotency_key": idempotency_key, "claim_token": claim_token}}
         try:
             response = await client.post(
                 f"{GITHUB_API}/repos/{repository}/{decision_path}",
@@ -611,7 +649,7 @@ async def _owner_decisions(client: httpx.AsyncClient, settings: Settings, reposi
     rows: list[dict[str, Any]] = []
     for kind, path in (("review", f"pulls/{number}/reviews"), ("owner_approval_comment", f"issues/{number}/comments")):
         for page in range(1, 11):
-            result = await _get_json(client, f"{GITHUB_API}/repos/{repository}/{path}?per_page=100&page={page}", settings.github_token.strip())
+            result = await _get_json(client, f"{GITHUB_API}/repos/{repository}/{path}?per_page=100&page={page}", sage_github_read.token(settings))
             if not isinstance(result, list) or any(not isinstance(item, dict) for item in result):
                 raise HTTPException(502, detail="Authoritative owner decision history is incomplete.")
             for item in result:
@@ -642,7 +680,7 @@ async def _reconcile_audit_entry(client: httpx.AsyncClient, settings: Settings, 
     repository, number, sha = str(metadata.get("repository") or ""), metadata.get("pull_request"), str(metadata.get("head_sha") or "")
     if repository not in _allowed_repositories(settings).values() or type(number) is not int or not _SAFE_SHA.fullmatch(str(sha or "")):
         raise HTTPException(409, detail="Stored approval identity is outside the governed scope.")
-    pr = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", settings.github_token.strip())
+    pr = await _get_json(client, f"{GITHUB_API}/repos/{repository}/pulls/{number}", sage_github_read.token(settings))
     pr = pr if isinstance(pr, dict) else None
     decisions = await _owner_decisions(client, settings, repository, number, sha)
     if metadata.get("state") == "submitting":
@@ -675,7 +713,7 @@ async def _reconcile_audit_entry(client: httpx.AsyncClient, settings: Settings, 
     policy_verified_at_merge = False
     if pr and pr.get("head", {}).get("sha") == sha:
         from app.services.github_approval_evidence import admission_detail
-        checks = await _get_json(client, f"{GITHUB_API}/repos/{repository}/commits/{sha}/check-runs?filter=latest&per_page=100&page=1", settings.github_token.strip())
+        checks = await _get_json(client, f"{GITHUB_API}/repos/{repository}/commits/{sha}/check-runs?filter=latest&per_page=100&page=1", sage_github_read.token(settings))
         if isinstance(checks, dict) and isinstance(checks.get("check_runs"), list) and checks.get("total_count") == len(checks["check_runs"]):
             policy_version = admission_detail(checks["check_runs"], repository, number, sha, pr.get("base", {}).get("sha"))["policy_version"]
             if pr.get("merged") is True and metadata.get("base_sha"):
@@ -707,8 +745,8 @@ async def _reconcile_audit_entry(client: httpx.AsyncClient, settings: Settings, 
         if repo_id:
             # Reuse the Production Manager's governed workflow catalogue for this
             # actual merge revision, including squash merges; never latest main.
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5), headers=_headers(settings.github_token.strip())) as release_client:
-                release = await _github_repo_evidence(release_client, repo_id=repo_id, branch="main", revision=merge_sha)
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5), headers=_headers(sage_github_read.token(settings)), **sage_github_read.options(settings)) as release_client:
+                release = await _github_repo_evidence(sage_github_read.wrap_async(settings, release_client), repo_id=repo_id, branch="main", revision=merge_sha)
             deployment = release.get("deployment") or {}
             run_id = deployment.get("run_id")
             state = "verified" if release.get("sha") == merge_sha and release.get("verification_status") == "VERIFIED" else (
@@ -726,7 +764,7 @@ async def _reconcile_audit_entry(client: httpx.AsyncClient, settings: Settings, 
         title="Owner decision and release observation", url=metadata.get("review_url"), metadata=observation)
     if not written.get("ok"):
         outcome["evidence"] = {"state": "unavailable", "reason": "Durable outcome observation could not be written."}
-    safe = {key: value for key, value in metadata.items() if key not in {"claim_token", "request_id"}}
+    safe = {key: value for key, value in metadata.items() if key not in {"claim_token", "request_id", "sage_owner_context"}}
     return {"id": audit_id, "metadata": safe, "outcome": outcome, "url": metadata.get("review_url")}
 
 
@@ -740,7 +778,8 @@ async def list_high_risk_review_audit(settings: Settings, *, limit: int = 100) -
     candidates = [item for item in items if isinstance(item, dict) and item.get("source_type") == _AUDIT_TYPE
                   and isinstance(item.get("metadata"), dict)] if isinstance(items, list) else []
     deadline = asyncio.get_running_loop().time() + 25
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5), **sage_github_read.options(settings)) as raw_client:
+        client = sage_github_read.wrap_async(settings, raw_client)
         for item in candidates[:min(limit, 20)]:
             try:
                 remaining = deadline - asyncio.get_running_loop().time()
@@ -749,7 +788,7 @@ async def list_high_risk_review_audit(settings: Settings, *, limit: int = 100) -
                 async with asyncio.timeout(min(12, remaining)):
                     row = await _reconcile_audit_entry(client, settings, store, str(item["id"]), item["metadata"])
             except (HTTPException, httpx.HTTPError, ValueError, TimeoutError):
-                safe = {key: value for key, value in item["metadata"].items() if key not in {"claim_token", "request_id"}}
+                safe = {key: value for key, value in item["metadata"].items() if key not in {"claim_token", "request_id", "sage_owner_context"}}
                 row = {"id": item["id"], "metadata": safe, "outcome": decision_projection(safe, None),
                        "url": item.get("url"), "updated_at": item.get("updated_at")}
             safe_items.append(row)
