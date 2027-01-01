@@ -68,6 +68,15 @@ class LifecycleReportTests(unittest.TestCase):
         boundary_only = {**private, "private_api_security": {
             **private["private_api_security"], "isolated_full_scan": "unknown"}}
         self.assertFalse(_valid_record(boundary_only, "RAMS"))
+        for invalid_id in ("", "not-a-run"):
+            untraceable = {**private, "private_api_security": {
+                **private["private_api_security"], "evidence_run_id": invalid_id}}
+            self.assertFalse(_valid_record(untraceable, "RAMS"))
+        uncollected = {**private, "security_coverage_status": "unknown",
+                       "private_api_security": {
+                           "boundary": "unknown", "isolated_full_scan": "unknown",
+                           "evidence_run_id": None, "scope": "not collected"}}
+        self.assertTrue(_valid_record(uncollected, "RAMS"))
 
         report = build_weekly_overview({"RAMS": [private]}, 2026, 42,
                                        current_heads={name: "a" * 40 for name in REPOSITORIES})
