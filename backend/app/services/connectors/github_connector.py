@@ -8,6 +8,7 @@ import re
 import httpx
 
 from app.core.config import Settings
+from app.services import sage_github_read
 from app.services.connectors.base import ConnectorReport
 
 logger = logging.getLogger("uvicorn.error.hive.github_connector")
@@ -130,7 +131,7 @@ async def report(settings: Settings, *, transport: httpx.AsyncBaseTransport | No
     if settings.hive_github_egress_enabled:
         return await _sage_report(settings, transport=transport)
 
-    if not settings.github_token:
+    if not sage_github_read.configured(settings):
         return ConnectorReport(
             name="github",
             configured=False,
@@ -143,11 +144,12 @@ async def report(settings: Settings, *, transport: httpx.AsyncBaseTransport | No
         )
 
     headers = {
-        "Authorization": f"Bearer {settings.github_token}",
+        "Authorization": f"Bearer {sage_github_read.token(settings)}",
         "Accept": "application/vnd.github+json",
     }
     try:
-        async with httpx.AsyncClient(timeout=10.0, transport=transport) as client:
+        async with httpx.AsyncClient(timeout=10.0, transport=transport, **sage_github_read.options(settings)) as raw_client:
+            client = sage_github_read.wrap_async(settings, raw_client)
             rate_response = await client.get("https://api.github.com/rate_limit", headers=headers)
             rate_response.raise_for_status()
             rate_payload = rate_response.json()

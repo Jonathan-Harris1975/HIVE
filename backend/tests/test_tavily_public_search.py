@@ -199,3 +199,26 @@ def test_worker_rejects_parallel_call_instead_of_queuing(monkeypatch):
             assert attempted == [_QUERY]
 
     asyncio.run(exercise())
+
+
+def test_selected_sage_tavily_retires_provider_key_and_uses_exact_route():
+    caller = "z" * 43
+    assert tavily_public_search.released_key(_settings(
+        hive_tavily_egress_enabled=True, hive_tavily_egress_caller_token=caller
+    ), now=_NOW) is None
+    settings = _settings(hive_tavily_egress_enabled=True, hive_tavily_egress_caller_token=caller,
+                         hive_chat_tavily_api_key="", hive_chat_tavily_verified_key_sha256="")
+    assert tavily_public_search.released_key(settings, now=_NOW) == caller
+    calls = []
+    def provider(request):
+        calls.append(request)
+        assert str(request.url) == "https://sage.jonathan-harris.online/v1/egress/hive/tavily/search"
+        assert request.headers["authorization"] == "Bearer " + caller
+        assert json.loads(request.content) == {"query": _QUERY}
+        return _response({"query": _QUERY, "results": []}, headers={
+            "Content-Type": "application/json", "x-sage-tavily-contract": "hive-tavily-v1"
+        })
+    assert asyncio.run(tavily_public_search.search_public_tavily(
+        _QUERY, api_key=caller, sage=True, transport=httpx.MockTransport(provider)
+    )) == []
+    assert len(calls) == 1

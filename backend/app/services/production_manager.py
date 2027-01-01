@@ -8,6 +8,7 @@ from urllib.parse import quote
 import httpx
 
 from app.core.config import Settings
+from app.services import sage_github_read
 from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES, GOVERNED_REPOSITORY_IDS
 from app.services.repo_health import build_repo_health_report
 
@@ -531,8 +532,8 @@ async def _collect_all_gate_evidence(
     *,
     client: httpx.AsyncClient | None = None,
 ) -> dict[str, dict[str, Any]]:
-    token = settings.github_token.strip()
-    if not token:
+    token = sage_github_read.token(settings)
+    if not sage_github_read.configured(settings):
         return {
             repo_id: {
                 "configured": False,
@@ -556,6 +557,7 @@ async def _collect_all_gate_evidence(
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": f"HIVE/{settings.app_version} production-manager",
         },
+        **sage_github_read.options(settings),
     )
     branch = settings.repository_github_branch.strip() or "main"
     try:
@@ -563,7 +565,7 @@ async def _collect_all_gate_evidence(
             results = await asyncio.wait_for(
                 asyncio.gather(
                     *[
-                        _github_repo_evidence(active_client, repo_id=repo_id, branch=branch)
+                        _github_repo_evidence(sage_github_read.wrap_async(settings, active_client), repo_id=repo_id, branch=branch)
                         for repo_id in GOVERNED_REPOSITORY_IDS
                     ],
                     return_exceptions=True,

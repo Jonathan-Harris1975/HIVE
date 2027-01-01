@@ -24,6 +24,8 @@ from app.services.public_web_search import (
 )
 
 _URL = "https://api.tavily.com/search"
+_SAGE = "https://sage.jonathan-harris.online/v1/egress/hive/tavily/search"
+_CALLER = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _KEY = re.compile(r"tvly-[A-Za-z0-9_-]{24,160}")
 _FINGERPRINT = re.compile(r"[a-f0-9]{64}")
 _EXPIRY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
@@ -45,14 +47,26 @@ def released_key(settings: Settings, *, now: datetime | None = None) -> str | No
     key = settings.hive_chat_tavily_api_key.get_secret_value()
     expected = settings.hive_chat_tavily_verified_key_sha256.get_secret_value()
     expiry = settings.hive_chat_tavily_release_expires_at
-    if not _KEY.fullmatch(key) or not _FINGERPRINT.fullmatch(expected) or not _EXPIRY.fullmatch(expiry):
+    if not _EXPIRY.fullmatch(expiry):
         return None
-    if key in {
+    if settings.hive_tavily_egress_enabled:
+        caller = settings.hive_tavily_egress_caller_token.get_secret_value()
+        if key or expected or not _CALLER.fullmatch(caller):
+            return None
+    else:
+        caller = key
+        if not _KEY.fullmatch(key) or not _FINGERPRINT.fullmatch(expected):
+            return None
+        if not secrets.compare_digest(hashlib.sha256(key.encode("ascii")).hexdigest(), expected):
+            return None
+    if caller in {
         settings.admin_bearer_token, settings.aims_api_key, settings.rams_api_key,
         settings.openrouter_api_key, settings.hive_openrouter_egress_token.get_secret_value(), settings.github_token,
         settings.redacted_analysis_service_token.get_secret_value(),
         settings.redacted_analysis_paid_service_token.get_secret_value(),
-    } or not secrets.compare_digest(hashlib.sha256(key.encode("ascii")).hexdigest(), expected):
+        settings.hive_r2_egress_read_token.get_secret_value(), settings.hive_r2_egress_write_token.get_secret_value(),
+        settings.hive_github_egress_caller_token.get_secret_value(), settings.secure_cf_api_token.get_secret_value(),
+    }:
         return None
     try:
         expires = datetime.fromisoformat(expiry)
@@ -61,7 +75,7 @@ def released_key(settings: Settings, *, now: datetime | None = None) -> str | No
     current = now if now is not None else datetime.now(UTC)
     if not current < expires <= current + timedelta(days=31):
         return None
-    return key
+    return caller
 
 
 def _results(payload: dict[str, object], query: str) -> list[Result]:
@@ -95,18 +109,19 @@ def _results(payload: dict[str, object], query: str) -> list[Result]:
 
 async def search_public_tavily(
     query: str, *, api_key: str, transport: httpx.AsyncBaseTransport | None = None,
+    sage: bool = False,
 ) -> list[Result]:
-    if not is_public_query(query) or not _KEY.fullmatch(api_key):
+    if not is_public_query(query) or not (_CALLER if sage else _KEY).fullmatch(api_key):
         raise SearchUnavailable()
 
     async def request(client: httpx.AsyncBaseTransport) -> list[Result]:
         outgoing = httpx.Request(
-            "POST", _URL,
+            "POST", _SAGE if sage else _URL,
             headers={
                 "Authorization": f"Bearer {api_key}", "Accept": "application/json", "Accept-Encoding": "identity",
                 "Cache-Control": "no-store",
             },
-            json={
+            json={"query": query} if sage else {
                 "query": query, "search_depth": "basic", "max_results": _MAX_RESULTS,
                 "include_answer": False, "include_raw_content": False, "include_images": False,
                 "include_favicon": False, "auto_parameters": False, "topic": "general",
@@ -115,6 +130,8 @@ async def search_public_tavily(
         # Raw transport has no redirects, proxies, or provider-client retries.
         response = await client.handle_async_request(outgoing)
         try:
+            if sage and response.headers.get("x-sage-tavily-contract") != "hive-tavily-v1":
+                raise SearchUnavailable()
             if response.status_code in {429, 432}:
                 raise SearchCapReached()
             if (

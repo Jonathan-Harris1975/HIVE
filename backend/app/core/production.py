@@ -152,6 +152,9 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
     koyeb_monitor_ready = bool(settings.koyeb_token.strip()) and bool(
         settings.koyeb_service_id_mast.strip()
     )
+    if settings.hive_koyeb_egress_enabled:
+        from app.services.sage_koyeb import configured as sage_koyeb_configured
+        koyeb_monitor_ready = sage_koyeb_configured(settings, wake=False)
     r2_monitor_ready = (
         bool(settings.r2_bucket_meta_system.strip())
         and bool(settings.mast_state_object_key.strip())
@@ -179,12 +182,17 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
         and settings.koyeb_service_id_aims.strip()
         and settings.koyeb_service_id_rams.strip()
     )
+    if settings.hive_koyeb_egress_enabled:
+        koyeb_wake_ready = (sage_koyeb_configured(settings, wake=True)
+                            and settings.rams_guarded_wake_enabled
+                            and settings.hive_r2_egress_enabled
+                            and settings.r2_write_credentials_configured)
     checks.append(
         _check(
             "service_wake_control",
             koyeb_wake_ready,
-            "HIVE can resume AIMS/RAMS directly through Koyeb.",
-            "Configure KOYEB_TOKEN plus KOYEB_SERVICE_ID_AIMS and KOYEB_SERVICE_ID_RAMS in HIVE.",
+            ("SAGE AIMS wake and independent guarded RAMS wake are configured." if settings.hive_koyeb_egress_enabled else "HIVE can resume AIMS/RAMS directly through Koyeb."),
+            ("SAGE requires distinct AIMS wake role and guarded RAMS wake through typed R2." if settings.hive_koyeb_egress_enabled else "Configure KOYEB_TOKEN plus KOYEB_SERVICE_ID_AIMS and KOYEB_SERVICE_ID_RAMS in HIVE."),
             required=production and settings.repo_health_enabled,
         )
     )
@@ -196,6 +204,9 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
         and not settings.rams_readiness_bearer_token.strip()
         and not settings.rams_health_bearer_token.strip()
     )
+    if settings.hive_service_health_sage_enabled:
+        from app.services.sage_service_health import configured as sage_service_health_configured
+        rams_readiness_requires_token = not sage_service_health_configured(settings)
     checks.append(
         _check(
             "rams_readiness_auth",
@@ -338,7 +349,7 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
         )
     )
 
-    d1_complete = bool(settings.d1_account_id and settings.d1_api_key and settings.d1_database_id)
+    d1_complete = bool(settings.d1_transport_configured and settings.d1_database_id)
     checks.append(
         _check(
             "d1",
@@ -369,11 +380,15 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
         refresh_source_count = len(refresh_sources) if isinstance(refresh_sources, dict) else 0
     except json.JSONDecodeError:
         refresh_sources_valid = False
+    from app.services import sage_github_archive
+    if sage_github_archive.selected(settings):
+        from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES
+        refresh_sources_valid = refresh_sources_valid and refresh_sources == DEFAULT_GITHUB_SOURCES and settings.repository_github_branch.strip() == "main"
     refresh_ready = bool(
         not settings.repository_github_refresh_enabled
         or (
             refresh_sources_valid
-            and settings.github_token.strip()
+            and sage_github_archive.configured(settings)
             and settings.repository_github_branch.strip()
         )
     )
@@ -434,11 +449,14 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
         )
     )
 
+    from app.services import sage_semantic
     vectorize_complete = bool(
         settings.vectorize_account_id
         and settings.vectorize_api_token
         and settings.vectorize_index_name
     )
+    if sage_semantic.selected(settings, "vectorize"):
+        vectorize_complete = sage_semantic.configured(settings, "vector_info") and sage_semantic.configured(settings, "vector_upsert")
     checks.append(
         _check(
             "vectorize",
@@ -454,6 +472,8 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
         and settings.embeddings_api_token
         and settings.embeddings_model
     )
+    if sage_semantic.selected(settings, "embeddings"):
+        embeddings_complete = sage_semantic.configured(settings, "embed")
     checks.append(
         _check(
             "embeddings",
@@ -463,6 +483,15 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
             required=production and settings.embeddings_enabled,
         )
     )
+
+    if sage_semantic.selected(settings, "ai_search"):
+        checks.append(_check(
+            "ai_search_sage_transport",
+            not settings.ai_search_enabled or sage_semantic.configured(settings, "search_list"),
+            "Scoped SAGE AI Search read transport is coherent.",
+            "SAGE AI Search read transport is incomplete or a legacy provider key remains configured.",
+            required=production and settings.ai_search_enabled,
+        ))
 
     minimum_request_body_bytes = minimum_base64_request_body_bytes(settings.max_upload_bytes)
     checks.append(

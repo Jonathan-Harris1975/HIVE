@@ -19,6 +19,7 @@ import httpx
 
 from app.core.config import Settings
 from app.services.koyeb_control import KoyebControlError, service_action
+from app.services import sage_koyeb, sage_service_health
 from app.storage.r2 import R2Storage
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]] | None
@@ -140,6 +141,14 @@ async def request_service_resume(
     service_key = MANAGED_SERVICES.get(repo.upper())
     if not service_key:
         raise UnknownServiceError(f"Unknown service: {repo}")
+    if settings.hive_koyeb_egress_enabled:
+        if repo.upper() != "AIMS":
+            raise ServiceResumeError("SAGE selected mode requires the independent guarded RAMS wake.")
+        try:
+            result = await sage_koyeb.request(settings, wake=True)
+        except httpx.HTTPError:
+            raise ServiceResumeError("SAGE AIMS wake unconfirmed; no direct retry.") from None
+        return {**result, "transport": "sage_koyeb"}
     service_id = _service_id_for(settings, repo)
     if not settings.koyeb_token.strip() or not service_id:
         raise ServiceResumeError(
@@ -195,6 +204,19 @@ async def ensure_service_ready(
             await on_progress(event)
 
     async def probe_ready() -> tuple[bool, dict[str, Any]]:
+        if sage_service_health.selected(settings):
+            try:
+                response = await sage_service_health.read(
+                    settings, sage_service_health.operation(settings, repo_upper, readiness=True))
+                if response.status_code in {401, 403}:
+                    raise ServiceResumeError("SAGE service readiness authentication was rejected.")
+                payload = response.json()
+                ready = (response.status_code == 200 and isinstance(payload, dict)
+                         and (payload.get("status") == "ready" or
+                              (repo_upper == "AIMS" and payload.get("ready") is True)))
+                return ready, {"ok": ready, "http_status": response.status_code}
+            except (httpx.HTTPError, ValueError):
+                return False, {"ok": False, "reason": "sage-readiness-unavailable"}
         if repo_upper == "RAMS" and settings.rams_private_mesh:
             return await _probe_private_rams(active_client, settings)
         return await _probe_healthy(active_client, health_url, follow_redirects=repo_upper != "RAMS" and not (repo_upper == "AIMS" and settings.aims_private_mesh))
@@ -209,7 +231,8 @@ async def ensure_service_ready(
         # An already responding private RAMS can still be drained. Wait for
         # the MAST-owned fence release; do not issue another Koyeb resume.
         already_running = False
-        if repo_upper == "RAMS" and settings.rams_private_mesh and not settings.rams_guarded_wake_enabled:
+        if (repo_upper == "RAMS" and settings.rams_private_mesh and not settings.rams_guarded_wake_enabled
+                and not sage_service_health.selected(settings)):
             already_running, _ = await _probe_healthy(active_client, health_url, follow_redirects=False)
         if already_running:
             mast_response = {"ok": True, "transport": "private-readiness-observation"}

@@ -9,6 +9,7 @@ from urllib.parse import quote
 import httpx
 
 from app.core.config import Settings
+from app.services import sage_semantic
 
 
 def _safe_json(response: httpx.Response) -> Any:
@@ -98,6 +99,8 @@ class AiSearchClient:
             and settings.ai_search_account_id
             and settings.ai_search_api_token
         )
+        if sage_semantic.selected(settings, "ai_search"):
+            self.enabled = settings.ai_search_enabled and sage_semantic.configured(settings, "search_list")
 
     @property
     def excluded_sources(self) -> set[str]:
@@ -144,6 +147,10 @@ class AiSearchClient:
         missing: list[str] = []
         if not self.settings.ai_search_enabled:
             missing.append("AI_SEARCH_ENABLED")
+        if sage_semantic.selected(self.settings, "ai_search"):
+            if not sage_semantic.configured(self.settings, "search_list"):
+                missing.append("HIVE_AI_SEARCH_READ_EGRESS_CALLER_TOKEN or legacy credential retirement")
+            return missing
         if not self.settings.ai_search_account_id:
             missing.append("AI_SEARCH_ACCOUNT_ID")
         if not self.settings.ai_search_api_token:
@@ -156,6 +163,8 @@ class AiSearchClient:
             "enabled": self.enabled,
             "account_configured": bool(self.settings.ai_search_account_id),
             "api_token_configured": bool(self.settings.ai_search_api_token),
+            "transport": "sage" if sage_semantic.selected(self.settings, "ai_search") else "direct",
+            "transport_configured": sage_semantic.configured(self.settings, "search_list") if sage_semantic.selected(self.settings, "ai_search") else bool(self.settings.ai_search_api_token),
             "primary_instance": self.settings.ai_search_instance or None,
             "manage_source_filter": self.settings.ai_search_manage_source_filter,
             "r2_prefix": self.settings.ai_search_r2_prefix or None,
@@ -310,6 +319,14 @@ class AiSearchClient:
                 "prefix": desired_prefix,
             }
 
+        if sage_semantic.selected(self.settings, "ai_search"):
+            if desired_prefix != "manifests/":
+                return {"ok": False, "enabled": True, "managed": True, "changed": False, "reason": "SAGE source policy is manifests-only."}
+            update = await sage_semantic.call(self.settings, "source_filter", {}, float(self.settings.ai_search_timeout_seconds))
+            receipt = update.get("result")
+            if update.get("ok") and isinstance(receipt, dict) and receipt.get("verified") is True:
+                return {**update, "managed": True, "changed": receipt.get("changed"), "instance": self.settings.ai_search_instance, "prefix": desired_prefix}
+            return {**update, "ok": False, "managed": True, "changed": None, "error_code": "ai_search_source_filter_unverified"}
         source_params["prefix"] = desired_prefix
         if expected_include is not None:
             source_params["include_items"] = expected_include
@@ -601,6 +618,10 @@ class AiSearchClient:
         payload = {"query": query, "ai_search_options": options}
         result = await self._request("POST", f"{self.instance_url(target)}/search", json_payload=payload)
         matches = self._extract_matches(result.get("raw"))
+        if sage_semantic.selected(self.settings, "ai_search"):
+            receipt = result.get("result")
+            if isinstance(receipt, dict) and type(receipt.get("scope_rejected_count")) is int and receipt["scope_rejected_count"] > 0:
+                result["scope_rejected_count"] = receipt["scope_rejected_count"]
         if managed_manifests:
             def in_scope(match: Any) -> bool:
                 if not isinstance(match, dict):
@@ -741,6 +762,19 @@ class AiSearchClient:
     async def _request(
         self, method: str, url: str, *, json_payload: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        if sage_semantic.selected(self.settings, "ai_search"):
+            timeout = float(self.settings.ai_search_timeout_seconds)
+            if method == "GET" and url == self.instances_url + "?page=1&per_page=100":
+                return await sage_semantic.call(self.settings, "search_list", {}, timeout)
+            for instance in sage_semantic.INSTANCES:
+                base = self.instance_url(instance)
+                if method == "GET" and url == base:
+                    return await sage_semantic.call(self.settings, "search_info", {"instance": instance}, timeout)
+                if method == "GET" and url == base + "/stats":
+                    return await sage_semantic.call(self.settings, "search_stats", {"instance": instance}, timeout)
+                if method == "POST" and url == base + "/search" and json_payload is not None:
+                    return await sage_semantic.call(self.settings, "search_query", {"instance": instance, **json_payload}, timeout)
+            return {"ok": False, "enabled": True, "attempt": 0, "error": "AI Search operation outside SAGE scope."}
         attempts = max(1, int(self.settings.ai_search_max_attempts))
         timeout = max(1.0, float(self.settings.ai_search_timeout_seconds))
         last: dict[str, Any] | None = None
