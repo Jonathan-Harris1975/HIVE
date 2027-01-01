@@ -88,7 +88,7 @@ def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 async def _request(
-    settings: Settings, *, metadata: bool, text: str = "",
+    settings: Settings, *, metadata: bool, text: str = "", ordinary_chat: bool = False,
 ) -> tuple[int, dict[str, object]]:
     base = _API + settings.secure_cf_account_id + "/ai"
     headers = {
@@ -97,6 +97,8 @@ async def _request(
         "Cache-Control": "no-store",
     }
     selected = settings.hive_secure_cf_sage_enabled
+    if ordinary_chat and (metadata or not selected or not settings.hive_secure_cf_chat_enabled):
+        raise ValueError("Chat transport unavailable")
     if selected:
         headers["Authorization"] = "Bearer " + settings.hive_secure_cf_sage_token.get_secret_value()
     timeout = (_METADATA_SECONDS if metadata else _SECONDS) + (2.0 if selected else 0.0)
@@ -106,7 +108,7 @@ async def _request(
         if selected and metadata:
             request = client.build_request("GET", _SAGE + "readiness", headers=headers)
         elif selected:
-            request = client.build_request("POST", _SAGE + "analyse", headers=headers,
+            request = client.build_request("POST", _SAGE + ("chat" if ordinary_chat else "analyse"), headers=headers,
                                            json={"text": text, "acknowledged": True})
         elif metadata:
             request = client.build_request(
@@ -181,6 +183,39 @@ async def analyse(settings: Settings, text: str) -> tuple[Reason, str]:
             choice.get("finish_reason") != "stop" or not isinstance(message, dict)
             or message.get("role") != "assistant" or message.get("tool_calls")
             or message.get("function_call") or not isinstance(message.get("content"), str)
+        ):
+            return "processor_unavailable", ""
+        return "ready", message["content"]
+    except (ValueError, RecursionError, TimeoutError, httpx.HTTPError):
+        return "processor_unavailable", ""
+
+
+def chat_configured(settings: Settings) -> bool:
+    return bool(settings.hive_secure_cf_chat_enabled and settings.hive_secure_cf_sage_enabled
+                and settings.hive_sage_only_required and configuration(settings) == "ready")
+
+
+async def chat(settings: Settings, text: str) -> tuple[Reason, str]:
+    """One explicitly reviewed redacted turn. Never use the analysis or direct route."""
+    if not chat_configured(settings):
+        return "disabled", ""
+    if not await ready(settings):
+        return "unverified", ""
+    try:
+        status, data = await _request(settings, metadata=False, text=text, ordinary_chat=True)
+        if status == 429:
+            return "quota_exhausted", ""
+        if status != 200 or data.get("model") != _MODEL:
+            return "processor_unavailable", ""
+        choices = data.get("choices")
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            return "processor_unavailable", ""
+        choice = choices[0]
+        message = choice.get("message")
+        if (
+            choice.get("finish_reason") != "stop" or not isinstance(message, dict)
+            or message.get("role") != "assistant" or set(message) != {"role", "content"}
+            or not isinstance(message.get("content"), str)
         ):
             return "processor_unavailable", ""
         return "ready", message["content"]

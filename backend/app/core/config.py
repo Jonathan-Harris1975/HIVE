@@ -90,6 +90,7 @@ class Settings(BaseSettings):
         200, ge=10, le=2000, validation_alias=AliasChoices("OPS_EVENT_MEMORY_LIMIT")
     )
 
+    hive_sage_only_required: bool = Field(False, validation_alias="HIVE_SAGE_ONLY_REQUIRED")
     hive_service_health_sage_enabled: bool = Field(False, validation_alias="HIVE_SERVICE_HEALTH_SAGE_ENABLED")
     hive_service_health_sage_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias="HIVE_SERVICE_HEALTH_CALLER_TOKEN")
     hive_service_policy_sage_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias="HIVE_SERVICE_POLICY_CALLER_TOKEN")
@@ -172,6 +173,7 @@ class Settings(BaseSettings):
     )
     # Separate, opt-in owner-only Cloudflare Workers Free inference account.
     secure_cf_enabled: bool = Field(False, validation_alias="HIVE_SECURE_CF_ENABLED")
+    hive_secure_cf_chat_enabled: bool = Field(False, validation_alias="HIVE_SECURE_CF_CHAT_ENABLED")
     secure_cf_free_verified: bool = Field(False, validation_alias="HIVE_SECURE_CF_FREE_VERIFIED")
     secure_cf_account_id: str = Field("", validation_alias="HIVE_SECURE_CF_ACCOUNT_ID")
     secure_cf_api_token: SecretStr = Field(
@@ -939,6 +941,7 @@ class Settings(BaseSettings):
     # Owner identity used by the high-risk GitHub PR approval service. The
     # interactive owner token is supplied per request by the authenticated UI
     # gateway and is never persisted by the backend.
+    hive_github_owner_sage_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_GITHUB_OWNER_SAGE_ENABLED"))
     github_owner_login: str = Field("", validation_alias=AliasChoices("GITHUB_OWNER_LOGIN"))
     github_risk_approvals_enabled: bool = Field(
         False, validation_alias=AliasChoices("GITHUB_RISK_APPROVALS_ENABLED")
