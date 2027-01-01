@@ -99,6 +99,10 @@ class R2Storage:
             and settings.cf_r2_secret_access_key
         )
         self.read_enabled = bool(settings.r2_read_credentials_configured)
+        if settings.hive_r2_egress_enabled:
+            self.write_enabled = settings.r2_write_credentials_configured
+            self.read_enabled = settings.r2_read_credentials_configured
+            self.enabled = True  # selected transport must not silently switch storage backend
         self._client = None
         self._read_client = None
 
@@ -111,6 +115,9 @@ class R2Storage:
             )
 
     def client(self, *, read_only: bool = False):
+        if self.settings.hive_r2_egress_enabled:
+            from app.storage.sage_r2 import SageR2Client
+            return SageR2Client(self.settings, read_only)
         if read_only:
             if not self.read_enabled:
                 raise RuntimeError("Cloudflare R2 multi-bucket read access is not configured")
@@ -384,7 +391,10 @@ class R2Storage:
                     f"Object is {size_bytes} bytes; max read size is {max_bytes} bytes"
                 )
             response = self.client(read_only=read_only).get_object(Bucket=bucket_name, Key=key)
-            content = response["Body"].read(max_bytes + 1)
+            try:
+                content = response["Body"].read(max_bytes + 1)
+            finally:
+                response["Body"].close()
         except ValueError:
             raise
         except ClientError as exc:

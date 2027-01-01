@@ -490,6 +490,9 @@ class Settings(BaseSettings):
     r2_read_timeout_seconds: int = 20
     r2_max_attempts: int = 2
     r2_addressing_style: str = "path"
+    hive_r2_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_R2_EGRESS_ENABLED"))
+    hive_r2_egress_read_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_R2_EGRESS_READ_CALLER_TOKEN"))
+    hive_r2_egress_write_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_R2_EGRESS_WRITE_CALLER_TOKEN"))
     r2_multi_bucket_read_enabled: bool = Field(
         False, validation_alias=AliasChoices("R2_MULTI_BUCKET_READ_ENABLED")
     )
@@ -1221,6 +1224,9 @@ class Settings(BaseSettings):
             and self.cf_r2_access_key_id
             and self.cf_r2_secret_access_key
         )
+        if self.hive_r2_egress_enabled:
+            from app.storage.sage_r2 import configured
+            write_credentials_configured = configured(self, False)
         read_credentials_configured = bool(
             write_credentials_configured
             or (
@@ -1230,6 +1236,8 @@ class Settings(BaseSettings):
                 and self.r2_read_secret_access_key
             )
         )
+        if self.hive_r2_egress_enabled:
+            read_credentials_configured = configured(self, True)
         for name, bucket, public_base_url, description in lanes:
             primary = name == "uploads"
             if name in self._PRIVATE_R2_LANES:
@@ -1305,6 +1313,9 @@ class Settings(BaseSettings):
 
     @property
     def r2_read_credentials_configured(self) -> bool:
+        if self.hive_r2_egress_enabled:
+            from app.storage.sage_r2 import configured
+            return configured(self, True)
         return bool(
             self.r2_write_credentials_configured
             or (
@@ -1317,6 +1328,9 @@ class Settings(BaseSettings):
 
     @property
     def r2_write_credentials_configured(self) -> bool:
+        if self.hive_r2_egress_enabled:
+            from app.storage.sage_r2 import configured
+            return configured(self, False)
         return bool(
             self.r2_endpoint_url
             and self.cf_r2_access_key_id

@@ -26,12 +26,18 @@ def check_readiness(settings) -> list[str]:
     missing = []
     if not D1MetadataStore(settings).enabled:
         missing.append("D1_ENABLED, D1_ACCOUNT_ID, D1_DATABASE_ID and D1_API_KEY")
-    for attribute, label in (
-        ("cf_r2_account_id", "CF_R2_ACCOUNT_ID"),
-        ("cf_r2_access_key_id", "CF_R2_ACCESS_KEY_ID"),
-        ("cf_r2_secret_access_key", "CF_R2_SECRET_ACCESS_KEY"),
-        ("r2_bucket_audits", "R2_BUCKET_AUDITS"),
-    ):
+    if getattr(settings, "hive_r2_egress_enabled", False):
+        if not settings.r2_read_credentials_configured or not settings.r2_write_credentials_configured:
+            missing.append("HIVE_R2_EGRESS_READ_CALLER_TOKEN, HIVE_R2_EGRESS_WRITE_CALLER_TOKEN")
+        required_r2 = (("r2_bucket_audits", "R2_BUCKET_AUDITS"),)
+    else:
+        required_r2 = (
+            ("cf_r2_account_id", "CF_R2_ACCOUNT_ID"),
+            ("cf_r2_access_key_id", "CF_R2_ACCESS_KEY_ID"),
+            ("cf_r2_secret_access_key", "CF_R2_SECRET_ACCESS_KEY"),
+            ("r2_bucket_audits", "R2_BUCKET_AUDITS"),
+        )
+    for attribute, label in required_r2:
         if not str(getattr(settings, attribute, "") or "").strip():
             missing.append(label)
     return missing
