@@ -48,6 +48,10 @@ def _valid_record(value: Any, repository: str) -> bool:
     reasons = value.get("not_applicable_reasons") if isinstance(value, dict) else None
     private = value.get("private_api_security") if isinstance(value, dict) else None
     security_coverage = value.get("security_coverage_status") if isinstance(value, dict) else None
+    private_scan = (private.get("isolated_full_scan", private.get("isolatedFullScan"))
+                    if isinstance(private, dict) else None)
+    private_run_id = (private.get("evidence_run_id", private.get("evidenceRunId"))
+                      if isinstance(private, dict) else None)
     return (
         isinstance(value, dict)
         and value.get("repository") == repository
@@ -62,8 +66,8 @@ def _valid_record(value: Any, repository: str) -> bool:
         and (private is None or (
             isinstance(private, dict)
             and private.get("boundary") in STATUSES
-            and private.get("isolated_full_scan") in STATUSES
-            and (private.get("evidence_run_id") is None
+            and private_scan in STATUSES
+            and (private_run_id is None
                  or (isinstance(private.get("evidence_run_id"), str)
                      and _valid_private_run_id(private.get("evidence_run_id"))))
             and (private.get("scope") == "isolated fixture; not live ingress evidence"
@@ -445,8 +449,8 @@ def render_weekly_html(report: dict[str, Any]) -> str:
         private = latest.get("private_api_security")
         if isinstance(private, dict) and latest.get("repository") == "RAMS":
             metric_values["Private API boundary"] = private.get("boundary", "unknown")
-            metric_values["Private full scan"] = private.get("isolated_full_scan", "unknown")
-            metric_values["Private evidence run"] = private.get("evidence_run_id") or "unknown"
+            metric_values["Private full scan"] = private.get("isolated_full_scan", private.get("isolatedFullScan", "unknown"))
+            metric_values["Private evidence run"] = private.get("evidence_run_id", private.get("evidenceRunId")) or "unknown"
     else:
         metric_values = {
             key.replace("_", " ").capitalize(): value
