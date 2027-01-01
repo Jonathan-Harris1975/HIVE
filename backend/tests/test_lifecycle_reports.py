@@ -64,6 +64,13 @@ class LifecycleReportTests(unittest.TestCase):
             completed_at="2026-10-12T07:00:00Z",
         )
         self.assertTrue(_valid_record(private, "RAMS"))
+        camel_case_private = {**private, "private_api_security": {
+            "boundary": "pass",
+            "isolatedFullScan": "pass",
+            "evidenceRunId": "53125020189",
+            "scope": "isolated fixture; not live ingress evidence",
+        }}
+        self.assertTrue(_valid_record(camel_case_private, "RAMS"))
         self.assertEqual(_state(private), "GREEN")
         boundary_only = {**private, "private_api_security": {
             **private["private_api_security"], "isolated_full_scan": "unknown"}}
