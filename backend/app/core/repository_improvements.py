@@ -1473,8 +1473,11 @@ async def _run_job(
             "generated_at": _now_iso(),
         }
 
-        changed_zip = job_root / f"{repository_id}-improved-files.zip"
-        full_zip = job_root / f"{repository_id}-improved-repository.zip"
+        # Job roots are already unique per job (job_id UUID). Keep the local archive
+        # names fixed so the caller-supplied repository id cannot enter a
+        # filesystem path that is later uploaded to R2.
+        changed_zip = job_root / "changed-files.zip"
+        full_zip = job_root / "updated-repository.zip"
         _zip_changed_files(staging, changed_zip, changed, deleted, report)
         _zip_tree(staging, full_zip)
 

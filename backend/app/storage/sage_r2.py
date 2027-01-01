@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 
 import httpx
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError  # type: ignore[import-untyped]
 
 ORIGIN = "https://sage.jonathan-harris.online/v1/egress/hive/r2/"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")

@@ -29,7 +29,7 @@ def check_readiness(settings) -> list[str]:
     if getattr(settings, "hive_r2_egress_enabled", False):
         if not settings.r2_read_credentials_configured or not settings.r2_write_credentials_configured:
             missing.append("HIVE_R2_EGRESS_READ_CALLER_TOKEN, HIVE_R2_EGRESS_WRITE_CALLER_TOKEN")
-        required_r2 = (("r2_bucket_audits", "R2_BUCKET_AUDITS"),)
+        required_r2: tuple[tuple[str, str], ...] = (("r2_bucket_audits", "R2_BUCKET_AUDITS"),)
     else:
         required_r2 = (
             ("cf_r2_account_id", "CF_R2_ACCOUNT_ID"),
