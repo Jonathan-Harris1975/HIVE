@@ -23,6 +23,10 @@ STATUSES = {"pass", "fail", "running", "unknown", "not_applicable"}
 WEEKLY_REQUIRED_CHECKS = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status")
 FINAL_STATES = {"GREEN", "RECOVERING", "REVIEW_REQUIRED", "SERVICE_BLOCKED", "UNKNOWN"}
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _valid_private_run_id(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9]+", value) is not None
 _WEEKLY_REPORT_LOCK = threading.Lock()
 _SNAPSHOT_METRIC_ALIASES = {
     "prs_processed": "pull_request_observations",
@@ -41,13 +45,43 @@ _MEASUREMENT_NOTE = (
 
 
 def _valid_record(value: Any, repository: str) -> bool:
+    reasons = value.get("not_applicable_reasons") if isinstance(value, dict) else None
+    private = value.get("private_api_security") if isinstance(value, dict) else None
+    security_coverage = value.get("security_coverage_status") if isinstance(value, dict) else None
+    private_scan = (private.get("isolated_full_scan", private.get("isolatedFullScan"))
+                    if isinstance(private, dict) else None)
+    private_run_id = (private.get("evidence_run_id", private.get("evidenceRunId"))
+                      if isinstance(private, dict) else None)
     return (
         isinstance(value, dict)
         and value.get("repository") == repository
         and bool(SHA_RE.fullmatch(str(value.get("head_sha") or "")))
         and value.get("final_state") in FINAL_STATES
         and all(value.get(field) in STATUSES for field in ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "dast_status", "deployment_status"))
-        and all(value.get(field) != "not_applicable" or bool((value.get("not_applicable_reasons") or {}).get(field)) for field in ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "dast_status", "deployment_status"))
+        and (security_coverage is None or security_coverage in STATUSES)
+        and all(value.get(field) != "not_applicable" or bool((reasons or {}).get(field)) for field in ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "dast_status", "deployment_status"))
+        and (security_coverage != "not_applicable" or bool((reasons or {}).get("security_coverage_status")))
+        and (security_coverage is None or repository == "RAMS" or security_coverage == value.get("dast_status"))
+        and (security_coverage != "pass" or value.get("dast_status") != "fail")
+        and (private is None or (
+            isinstance(private, dict)
+            and private.get("boundary") in STATUSES
+            and private_scan in STATUSES
+            and (private_run_id is None
+                 or (isinstance(private_run_id, str)
+                     and _valid_private_run_id(private_run_id)))
+            and (private.get("scope") == "isolated fixture; not live ingress evidence"
+                 or (private.get("scope") == "not collected" and private_run_id is None))
+        ))
+        and (not (isinstance(private, dict) and private.get("boundary") == "pass"
+                  and private_scan == "pass")
+             or (isinstance(private_run_id, str)
+                 and _valid_private_run_id(private_run_id)))
+        and (repository != "RAMS" or security_coverage != "pass" or value.get("dast_status") == "pass"
+             or (isinstance(private, dict) and private.get("boundary") == "pass"
+                 and private_scan == "pass"
+                 and isinstance(private_run_id, str)
+                 and _valid_private_run_id(private_run_id)))
         and (value.get("deployment_status") != "not_applicable" or bool(value.get("deployment_not_applicable_reason")))
         and (value.get("fallback_used") is not True or bool(value.get("fallback_reason")))
         and (value.get("kilo_triggered") is not True or bool(value.get("kilo_trigger_reason")))
@@ -62,9 +96,11 @@ def _state(record: dict[str, Any] | None, *, include_coverage: bool = True) -> s
     if state not in FINAL_STATES:
         return "UNKNOWN"
     # DAST runs monthly, so it is reported but does not gate weekly CI completeness.
-    if record.get("dast_status") == "fail":
+    if record.get("security_coverage_status", record.get("dast_status")) == "fail":
         return "SERVICE_BLOCKED"
     statuses: tuple[str, ...] = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
+    if "security_coverage_status" in record:
+        statuses += ("security_coverage_status",)
     if not include_coverage:
         statuses = tuple(field for field in statuses if field != "codecov_status")
     raw_reasons = record.get("not_applicable_reasons")
@@ -305,7 +341,9 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
             else "incomplete_evidence" if status == "UNKNOWN"
             else None
         )
-        fields = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
+        fields: tuple[str, ...] = ("ci_gate", "socket_status", "codeql_status", "gitleaks_status", "trivy_status", "codecov_status", "deployment_status")
+        if latest and "security_coverage_status" in latest:
+            fields += ("security_coverage_status",)
         repositories.append({
             "repository": name, "status": status, "current_sha": current_sha or None,
             "head_observed_at": observed_at, "evidence_count": len(valid),
@@ -317,7 +355,8 @@ def build_weekly_overview(records_by_repository: Mapping[str, Iterable[dict[str,
             flattened.append(latest)
     repositories = [_weekly_row_detail(row) for row in repositories]
     overall = _weekly_overall([str(row["status"]) for row in repositories])
-    security_failures = sum(1 for rec in flattened for key in ("socket_status", "codeql_status", "gitleaks_status", "trivy_status", "dast_status") if rec.get(key) == "fail")
+    security_failures = sum(1 for rec in flattened for key in ("socket_status", "codeql_status", "gitleaks_status", "trivy_status") if rec.get(key) == "fail")
+    security_failures += sum(1 for rec in flattened if rec.get("security_coverage_status", rec.get("dast_status")) == "fail")
     start = dt.datetime.combine(dt.date.fromisocalendar(year, week, 1), dt.time(), tzinfo=dt.timezone.utc)
     ledger = {"schema_version": 1, "start": start.isoformat(), "end": (start + dt.timedelta(days=7)).isoformat(),
               "covered_repositories": covered, "events": operation_events, "excluded_no_ops": 0}
@@ -404,9 +443,14 @@ def render_weekly_html(report: dict[str, Any]) -> str:
             "Gitleaks": latest.get("gitleaks_status", "unknown"),
             "Trivy": latest.get("trivy_status", "unknown"),
             "Codecov": latest.get("codecov_status", "unknown"),
-            "DAST": latest.get("dast_status", "unknown"),
+            "Security coverage": latest.get("security_coverage_status", latest.get("dast_status", "unknown")),
             "Deployment": latest.get("deployment_status", "unknown"),
         }
+        private = latest.get("private_api_security")
+        if isinstance(private, dict) and latest.get("repository") == "RAMS":
+            metric_values["Private API boundary"] = private.get("boundary", "unknown")
+            metric_values["Private full scan"] = private.get("isolated_full_scan", private.get("isolatedFullScan", "unknown"))
+            metric_values["Private evidence run"] = private.get("evidence_run_id", private.get("evidenceRunId")) or "unknown"
     else:
         metric_values = {
             key.replace("_", " ").capitalize(): value

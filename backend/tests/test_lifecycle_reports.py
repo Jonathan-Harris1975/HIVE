@@ -9,6 +9,8 @@ from app.services.lifecycle_reports import (
     _put_immutable,
     _compact_weekly_report,
     WEEKLY_REPORT_MAX_BYTES,
+    _state,
+    _valid_record,
     _recovered_failed_check,
     build_review_objects,
     build_weekly_overview,
@@ -47,6 +49,52 @@ def row(repository: str, **overrides):
 
 
 class LifecycleReportTests(unittest.TestCase):
+    def test_rams_private_security_is_validated_and_rendered_separately_from_dast(self):
+        private = row(
+            "RAMS",
+            dast_status="not_applicable",
+            security_coverage_status="pass",
+            private_api_security={
+                "boundary": "pass",
+                "isolated_full_scan": "pass",
+                "evidence_run_id": "53125020189",
+                "scope": "isolated fixture; not live ingress evidence",
+            },
+            not_applicable_reasons={"dast_status": "Public-origin DAST is disabled; private evidence is separate."},
+            completed_at="2026-10-12T07:00:00Z",
+        )
+        self.assertTrue(_valid_record(private, "RAMS"))
+        camel_case_private = {**private, "private_api_security": {
+            "boundary": "pass",
+            "isolatedFullScan": "pass",
+            "evidenceRunId": "53125020189",
+            "scope": "isolated fixture; not live ingress evidence",
+        }}
+        self.assertTrue(_valid_record(camel_case_private, "RAMS"))
+        self.assertEqual(_state(private), "GREEN")
+        boundary_only = {**private, "private_api_security": {
+            **private["private_api_security"], "isolated_full_scan": "unknown"}}
+        self.assertFalse(_valid_record(boundary_only, "RAMS"))
+        for invalid_id in ("", "not-a-run"):
+            untraceable = {**private, "private_api_security": {
+                **private["private_api_security"], "evidence_run_id": invalid_id}}
+            self.assertFalse(_valid_record(untraceable, "RAMS"))
+        uncollected = {**private, "security_coverage_status": "unknown",
+                       "private_api_security": {
+                           "boundary": "unknown", "isolated_full_scan": "unknown",
+                           "evidence_run_id": None, "scope": "not collected"}}
+        self.assertTrue(_valid_record(uncollected, "RAMS"))
+
+        report = build_weekly_overview({"RAMS": [private]}, 2026, 42,
+                                       current_heads={name: "a" * 40 for name in REPOSITORIES})
+        report["repository_focus"] = "RAMS"
+        report["repositories"] = [item for item in report["repositories"] if item["repository"] == "RAMS"]
+        rendered = render_weekly_html(report)
+        self.assertIn("Security coverage", rendered)
+        self.assertIn("Private API boundary", rendered)
+        self.assertIn("Private full scan", rendered)
+        self.assertIn("53125020189", rendered)
+
     def test_compact_weekly_index_preserves_measurement_and_source_records(self):
         # Large invalid observations still count as invalid; compacting cannot
         # drop them before measurement or turn an incomplete cohort green.
