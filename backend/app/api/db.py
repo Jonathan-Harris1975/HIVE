@@ -182,7 +182,6 @@ def purge_reset_databases(
             "ok": bool(result.get("ok")),
             "confirmation": "accepted",
             "target": payload.target,
-            "result": result,
         }
     finally:
         _PURGE_RESET_LOCK.release()
