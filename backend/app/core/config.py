@@ -173,6 +173,7 @@ class Settings(BaseSettings):
     )
     # Separate, opt-in owner-only Cloudflare Workers Free inference account.
     secure_cf_enabled: bool = Field(False, validation_alias="HIVE_SECURE_CF_ENABLED")
+    hive_secure_cf_chat_enabled: bool = Field(False, validation_alias="HIVE_SECURE_CF_CHAT_ENABLED")
     secure_cf_free_verified: bool = Field(False, validation_alias="HIVE_SECURE_CF_FREE_VERIFIED")
     secure_cf_account_id: str = Field("", validation_alias="HIVE_SECURE_CF_ACCOUNT_ID")
     secure_cf_api_token: SecretStr = Field(
