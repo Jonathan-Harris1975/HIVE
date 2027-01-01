@@ -22,8 +22,11 @@ from app.services.providers.openrouter_provider import (
 def discover_providers(settings: Settings) -> list[ProviderAdapter]:
     providers: list[ProviderAdapter] = []
 
-    if settings.openrouter_api_key:
+    if settings.openrouter_transport_configured:
         providers.append(OpenRouterProvider(settings))
+
+    if settings.hive_openrouter_egress_enabled:
+        return providers
 
     for extra in _parse_extra_providers(settings.provider_framework_extra_providers_json):
         providers.append(

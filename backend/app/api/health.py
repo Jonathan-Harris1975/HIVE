@@ -23,7 +23,7 @@ async def health() -> dict[str, object]:
 
     # Derive the top-level flags the HIVE-UI OpsPage reads directly from the
     # /health payload. These must match the HealthResponse TS interface.
-    openrouter_configured = bool(settings.openrouter_api_key)
+    openrouter_configured = settings.openrouter_transport_configured
     database_configured = sql.enabled
     r2_configured = (bool(r2.write_enabled and r2.read_enabled and settings.cf_r2_bucket)
                      if settings.hive_r2_egress_enabled else r2.enabled)

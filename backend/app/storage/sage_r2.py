@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 
 import httpx
-from botocore.exceptions import ClientError  # type: ignore[import-untyped]
+from app.storage.r2 import ClientError
 
 ORIGIN = "https://sage.jonathan-harris.online/v1/egress/hive/r2/"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
@@ -146,6 +146,14 @@ class SageR2Client:
         if not isinstance(Body, bytes) or len(Body) > MAX_PUT:
             raise ValueError("SAGE R2 put exceeds supported single-object limit")
         return self._call("put", Bucket, {"Key": Key, **args}, Body)
+
+    def upload_stream(self, handle, size: int, Bucket, Key, ExtraArgs):
+        # The existing R2Storage ingestion boundary owns the file descriptor.
+        # Never accept or resolve a caller-provided filesystem path here.
+        if type(size) is not int or not 0 <= size <= MAX_PUT:
+            raise ValueError("SAGE R2 upload exceeds supported single-object limit")
+        return self._call("put", Bucket, {"Key": Key, **ExtraArgs},
+                          iter(lambda: handle.read(1024 * 1024), b""), size)
 
     def delete_objects(self, *, Bucket, Delete):
         return self._call("delete", Bucket, {"Delete": Delete})

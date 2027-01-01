@@ -284,6 +284,14 @@ class Settings(BaseSettings):
     )
 
     openrouter_api_key: str = Field("", validation_alias=AliasChoices("OPENROUTER_API_KEY"))
+    hive_openrouter_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_OPENROUTER_EGRESS_ENABLED"))
+    hive_openrouter_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_OPENROUTER_EGRESS_CALLER_TOKEN"))
+
+    @property
+    def openrouter_transport_configured(self) -> bool:
+        from app.services.sage_openrouter import configured
+        return configured(self)
+
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_site_url: str = "https://jonathan-harris.online"
     openrouter_app_title: str = Field(
@@ -1225,8 +1233,8 @@ class Settings(BaseSettings):
             and self.cf_r2_secret_access_key
         )
         if self.hive_r2_egress_enabled:
-            from app.storage.sage_r2 import configured
-            write_credentials_configured = configured(self, False)
+            from app.storage.sage_r2 import configured as sage_r2_configured
+            write_credentials_configured = sage_r2_configured(self, False)
         read_credentials_configured = bool(
             write_credentials_configured
             or (
@@ -1237,12 +1245,12 @@ class Settings(BaseSettings):
             )
         )
         if self.hive_r2_egress_enabled:
-            read_credentials_configured = configured(self, True)
+            read_credentials_configured = sage_r2_configured(self, True)
         for name, bucket, public_base_url, description in lanes:
             primary = name == "uploads"
             if name in self._PRIVATE_R2_LANES:
                 public_base_url = ""
-            lane_configured = bool(bucket or public_base_url)
+            configured = bool(bucket or public_base_url)
             readable = bool(bucket) and read_credentials_configured
             writable = bool(bucket) and write_credentials_configured and (
                 primary or self.r2_multi_bucket_write_enabled
@@ -1251,7 +1259,7 @@ class Settings(BaseSettings):
                 access_mode = "read_write"
             elif readable:
                 access_mode = "read_only"
-            elif lane_configured:
+            elif configured:
                 access_mode = "registry_only"
             else:
                 access_mode = "unavailable"
@@ -1260,7 +1268,7 @@ class Settings(BaseSettings):
                     "lane": name,
                     "bucket": bucket or None,
                     "public_base_url": public_base_url.rstrip("/") if public_base_url else None,
-                    "configured": lane_configured,
+                    "configured": configured,
                     "description": description,
                     "primary_upload_lane": primary,
                     "readable": readable,

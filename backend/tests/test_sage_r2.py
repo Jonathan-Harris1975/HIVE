@@ -78,3 +78,25 @@ def test_stream_and_size_validation(monkeypatch):
     assert stream.body.read(2)==b"ab"
     assert stream.body.read()==b"c"
     stream.body.close()
+
+
+def test_upload_uses_existing_descriptor_not_a_second_path_open(monkeypatch, tmp_path):
+    import hashlib
+    file = tmp_path / "known-staged-data.txt"
+    file.write_bytes(b"synthetic")
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        assert request.headers["Content-Length"] == "9"
+        assert request.content == b"synthetic"
+        return httpx.Response(200, json={"contract": "hive-r2-v1", "operation": "put",
+                                        "result": {"ETag": '"a"'}})
+
+    mock(monkeypatch, handle)
+    store = R2Storage(settings())
+    result = store.put_file(file, "a", "text/plain")
+    assert result.size_bytes == 9
+    assert result.sha256 == hashlib.sha256(b"synthetic").hexdigest()
+    assert len(calls) == 1
+    assert not hasattr(store.client(), "upload_file")

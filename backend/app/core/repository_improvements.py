@@ -1473,11 +1473,8 @@ async def _run_job(
             "generated_at": _now_iso(),
         }
 
-        # Job roots are already unique per job (job_id UUID). Keep the local archive
-        # names fixed so the caller-supplied repository id cannot enter a
-        # filesystem path that is later uploaded to R2.
-        changed_zip = job_root / "changed-files.zip"
-        full_zip = job_root / "updated-repository.zip"
+        changed_zip = job_root / f"{repository_id}-improved-files.zip"
+        full_zip = job_root / f"{repository_id}-improved-repository.zip"
         _zip_changed_files(staging, changed_zip, changed, deleted, report)
         _zip_tree(staging, full_zip)
 
@@ -1607,7 +1604,7 @@ def start_improvement_job(
     require_request_scope(settings)
     if not settings.repository_manager_enabled:
         raise RepositoryImprovementError("Repository Manager is disabled")
-    if not settings.openrouter_api_key.strip():
+    if not settings.openrouter_transport_configured:
         raise RepositoryImprovementError(
             "OPENROUTER_API_KEY is required for automatic repository improvements"
         )

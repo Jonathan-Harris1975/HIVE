@@ -45,7 +45,7 @@ def configuration(settings: Settings) -> Reason:
         or token in (
             settings.admin_bearer_token, settings.ai_search_api_token,
             settings.embeddings_api_token, settings.vectorize_api_token,
-            settings.d1_api_key, settings.openrouter_api_key, settings.aims_api_key,
+            settings.d1_api_key, settings.openrouter_api_key, settings.hive_openrouter_egress_token.get_secret_value(), settings.aims_api_key,
             settings.rams_api_key, settings.github_token,
             settings.redacted_analysis_service_token.get_secret_value(),
             settings.redacted_analysis_paid_service_token.get_secret_value(),

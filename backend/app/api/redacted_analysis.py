@@ -66,7 +66,7 @@ def _config(settings: Settings, *, paid: bool = False) -> tuple[str, str]:
             settings.admin_bearer_token, settings.aims_api_key, settings.rams_api_key,
             settings.rams_readiness_bearer_token, settings.rams_health_bearer_token,
             settings.rams_qa_ingest_token, settings.ops_event_ingest_token,
-            settings.openrouter_api_key, settings.github_token,
+            settings.openrouter_api_key, settings.hive_openrouter_egress_token.get_secret_value(), settings.github_token,
         )
     ):
         return "unverified", ""

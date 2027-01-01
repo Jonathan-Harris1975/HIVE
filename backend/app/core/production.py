@@ -226,7 +226,7 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
     checks.append(
         _check(
             "openrouter",
-            bool(settings.openrouter_api_key) or not settings.production_require_openrouter,
+            settings.openrouter_transport_configured or not settings.production_require_openrouter,
             "OpenRouter is configured.",
             "OPENROUTER_API_KEY is missing while PRODUCTION_REQUIRE_OPENROUTER=true.",
             required=production and settings.production_require_openrouter,

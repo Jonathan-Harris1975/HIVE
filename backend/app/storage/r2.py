@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 from urllib.parse import quote, unquote
 
 import boto3
@@ -179,19 +180,30 @@ class R2Storage:
         bucket: str | None = None,
         public_base_url: str | None | object = _DEFAULT_PUBLIC_BASE,
     ) -> StoredObject:
-        digest = sha256_file(path)
         extra_args = {"ContentType": content_type} if content_type else {}
         bucket_name = bucket or self.settings.cf_r2_bucket
         if not bucket_name:
             raise RuntimeError("R2 upload bucket is not configured")
         self._assert_bucket_allowed(bucket_name)
+        upload_size: int | None = None
         try:
-            self.client().put_object(
-                Bucket=bucket_name,
-                Key=key,
-                Body=path.read_bytes(),
-                **extra_args,
-            )
+            if self.settings.hive_r2_egress_enabled:
+                client = self.client()
+
+                def upload(handle: BinaryIO, size: int) -> None:
+                    nonlocal upload_size
+                    client.upload_stream(handle, size, bucket_name, key, ExtraArgs=extra_args)
+                    upload_size = size
+
+                digest = sha256_file(path, transfer=upload)
+            else:
+                digest = sha256_file(path)
+                self.client().upload_file(
+                    str(path),
+                    bucket_name,
+                    key,
+                    ExtraArgs=extra_args,
+                )
         except ClientError as exc:
             raise RuntimeError(f"R2 upload failed for {bucket_name}/{key}: {_format_client_error(exc)}") from exc
         except BotoCoreError as exc:
@@ -199,7 +211,7 @@ class R2Storage:
         return StoredObject(
             key=key,
             bucket=bucket_name,
-            size_bytes=path.stat().st_size,
+            size_bytes=upload_size if upload_size is not None else path.stat().st_size,
             sha256=digest,
             public_url=self.public_url_for_key(key, public_base_url=public_base_url),
         )
@@ -512,11 +524,17 @@ def _clean_etag(value: Any) -> str | None:
     return str(value).strip('"')
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, *, transfer: Callable[[BinaryIO, int], None] | None = None) -> str:
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             hasher.update(chunk)
+        if transfer is not None:
+            size = os.fstat(handle.fileno()).st_size
+            if handle.tell() != size:
+                raise OSError("R2 upload source changed during hashing")
+            handle.seek(0)
+            transfer(handle, size)
     return hasher.hexdigest()
 
 

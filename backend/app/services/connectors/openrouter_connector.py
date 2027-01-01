@@ -6,7 +6,7 @@ from app.services.providers.openrouter_provider import OpenRouterProvider
 
 
 async def report(settings: Settings) -> ConnectorReport:
-    configured = bool(settings.openrouter_api_key)
+    configured = settings.openrouter_transport_configured
     if not configured:
         return ConnectorReport(
             name="openrouter",
