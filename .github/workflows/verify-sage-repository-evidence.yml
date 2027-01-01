@@ -80,11 +80,32 @@ jobs:
                   if (workflow.get('id') != workflow_id or workflow.get('path') != path
                           or workflow.get('state') != 'active'):
                       raise EvidenceError('required workflow identity or state mismatch')
-                  query = urllib.parse.urlencode({'branch': 'main', 'head_sha': revision, 'per_page': 100})
-                  result = get('/actions/workflows/' + str(workflow_id) + '/runs?' + query)
-                  runs = result.get('workflow_runs', [])
-                  total = result.get('total_count')
-                  if type(total) is not int or total != len(runs) or not runs:
+                  runs = []
+                  total = None
+                  run_ids = set()
+                  for page in range(1, 11):
+                      query = urllib.parse.urlencode({'branch': 'main', 'head_sha': revision,
+                                                      'per_page': 100, 'page': page})
+                      result = get('/actions/workflows/' + str(workflow_id) + '/runs?' + query)
+                      rows = result.get('workflow_runs')
+                      count = result.get('total_count')
+                      if (type(count) is not int or not 1 <= count <= 1000
+                              or (total is not None and count != total)
+                              or not isinstance(rows, list)):
+                          raise EvidenceError('missing or unstable workflow history')
+                      total = count
+                      expected = min(100, total - len(runs))
+                      if len(rows) != expected:
+                          raise EvidenceError('incomplete workflow history page')
+                      for row in rows:
+                          if (not isinstance(row, dict) or type(row.get('id')) is not int
+                                  or row['id'] <= 0 or row['id'] in run_ids):
+                              raise EvidenceError('invalid or duplicate workflow run identity')
+                          run_ids.add(row['id'])
+                      runs.extend(rows)
+                      if len(runs) == total:
+                          break
+                  if total != len(runs) or not runs:
                       raise EvidenceError('missing or incomplete workflow history')
                   eligible = [r for r in runs if r.get('event') in EVENTS
                               and r.get('head_branch') == 'main'
