@@ -68,13 +68,13 @@ def _valid_record(value: Any, repository: str) -> bool:
             and private.get("boundary") in STATUSES
             and private_scan in STATUSES
             and (private_run_id is None
-                 or (isinstance(private.get("evidence_run_id"), str)
-                     and _valid_private_run_id(private.get("evidence_run_id"))))
+                 or (isinstance(private_run_id, str)
+                     and _valid_private_run_id(private_run_id)))
             and (private.get("scope") == "isolated fixture; not live ingress evidence"
-                 or (private.get("scope") == "not collected" and private.get("evidence_run_id") is None))
+                 or (private.get("scope") == "not collected" and private_run_id is None))
         ))
         and (not (isinstance(private, dict) and private.get("boundary") == "pass"
-                  and private.get("isolated_full_scan") == "pass")
+                  and private_scan == "pass")
              or (isinstance(private.get("evidence_run_id"), str)
                  and _valid_private_run_id(private.get("evidence_run_id"))))
         and (repository != "RAMS" or security_coverage != "pass" or value.get("dast_status") == "pass"
