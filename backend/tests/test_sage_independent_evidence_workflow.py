@@ -3,6 +3,7 @@ import copy
 import datetime as dt
 import pathlib
 import unittest
+import urllib.parse
 
 WORKFLOW = pathlib.Path(__file__).resolve().parents[2] / '.github/workflows/verify-sage-repository-evidence.yml'
 source = WORKFLOW.read_text().split("          python3 - <<'PYTHON'\n", 1)[1].split('          PYTHON\n', 1)[0]
@@ -40,7 +41,8 @@ class EvidenceTests(unittest.TestCase):
         if len(parts) == 4:
             return self.states[key]
         self.assertIn('head_sha=' + SHA, path)
-        return {'total_count': len(self.runs[key]), 'workflow_runs': self.runs[key]}
+        page = int(urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)['page'][0])
+        return {'total_count': len(self.runs[key]), 'workflow_runs': self.runs[key][(page - 1) * 100:page * 100]}
 
     def go(self):
         return verify(self.get, SHA, NOW)
@@ -128,6 +130,37 @@ class EvidenceTests(unittest.TestCase):
         next(iter(self.runs.values())).clear()
         with self.assertRaises(EvidenceError):
             self.go()
+
+    def test_complete_paginated_history_uses_latest_run(self):
+        rows = next(iter(self.runs.values()))
+        for i in range(2, 102):
+            row = copy.deepcopy(rows[0])
+            row['id'] = i + 1000
+            rows.append(row)
+        result = self.go()
+        self.assertEqual(result['checks'][next(iter(WORKFLOWS))]['run_id'], 1101)
+        rows[-1]['conclusion'] = 'failure'
+        with self.assertRaises(EvidenceError):
+            self.go()
+
+    def test_duplicate_across_pages_rejected(self):
+        rows = next(iter(self.runs.values()))
+        for i in range(2, 101):
+            row = copy.deepcopy(rows[0])
+            row['id'] = i + 1000
+            rows.append(row)
+        rows.append(copy.deepcopy(rows[0]))
+        with self.assertRaises(EvidenceError):
+            self.go()
+
+    def test_pagination_budget_fails_closed(self):
+        def excessive(path):
+            response = self.get(path)
+            if 'workflow_runs' in response:
+                response['total_count'] = 1001
+            return response
+        with self.assertRaises(EvidenceError):
+            verify(excessive, SHA, NOW)
 
     def test_paginated_history_rejected(self):
         def partial(path):
