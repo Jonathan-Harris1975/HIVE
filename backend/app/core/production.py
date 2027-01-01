@@ -507,6 +507,16 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
         )
     )
 
+    if settings.hive_sage_only_required:
+        from app.core.sage_only import violations
+        missing = violations(settings)
+        checks.append(_check(
+            "sage_only_application_config",
+            not missing,
+            "Strict SAGE application configuration verified (not host egress enforcement).",
+            "Strict SAGE application configuration incomplete: " + ", ".join(missing),
+            required=True,
+        ))
     errors = tuple(item for item in checks if item.status == "error")
     return ReadinessReport(
         ready=not errors,
@@ -518,7 +528,7 @@ def build_readiness_report(settings: Settings) -> ReadinessReport:
 
 def enforce_production_readiness(settings: Settings) -> ReadinessReport:
     report = build_readiness_report(settings)
-    if not settings.is_dev and not report.ready:
+    if (not settings.is_dev or settings.hive_sage_only_required) and not report.ready:
         summary = "; ".join(f"{item.name}: {item.message}" for item in report.errors)
         raise ProductionConfigurationError(f"HIVE production configuration is invalid: {summary}")
     return report

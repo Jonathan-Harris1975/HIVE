@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Header, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import Settings, get_settings
 from app.core.security import require_admin
@@ -15,6 +15,14 @@ from app.services.github_approvals import (
 router = APIRouter(tags=["github-risk-approvals"], dependencies=[Depends(require_admin)])
 
 
+class SageOwnerContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    actor: str = Field(..., pattern=r"^[A-Za-z0-9-]{1,39}$")
+    session_digest: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    grant_digest: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    grant_expires_at: int = Field(..., ge=1)
+
+
 class GitHubRiskDecisionRequest(BaseModel):
     repository: str = Field(..., min_length=3, max_length=200)
     number: int = Field(..., ge=1)
@@ -25,6 +33,7 @@ class GitHubRiskDecisionRequest(BaseModel):
     review_snapshot_id: str = Field(..., pattern=r"^[0-9a-f]{64}$")
     expected_base_sha: str = Field(..., pattern=r"^[0-9a-f]{40}$")
     expected_policy_version: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    sage_owner_context: SageOwnerContext | None = None
 
 
 @router.get("/github-approvals/detail")
@@ -71,4 +80,5 @@ async def github_approval_decision(
         review_snapshot_id=payload.review_snapshot_id,
         expected_base_sha=payload.expected_base_sha,
         expected_policy_version=payload.expected_policy_version,
+        sage_owner_context=payload.sage_owner_context.model_dump() if payload.sage_owner_context else None,
     )
