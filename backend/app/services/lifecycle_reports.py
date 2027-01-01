@@ -62,7 +62,8 @@ def _valid_record(value: Any, repository: str) -> bool:
             and (private.get("evidence_run_id") is None
                  or (isinstance(private.get("evidence_run_id"), str)
                      and bool(re.fullmatch(r"[0-9]+", private.get("evidence_run_id")))))
-            and private.get("scope") == "isolated fixture; not live ingress evidence"
+            and (private.get("scope") == "isolated fixture; not live ingress evidence"
+                 or (private.get("scope") == "not collected" and private.get("evidence_run_id") is None))
         ))
         and (not (isinstance(private, dict) and private.get("boundary") == "pass"
                   and private.get("isolated_full_scan") == "pass")
