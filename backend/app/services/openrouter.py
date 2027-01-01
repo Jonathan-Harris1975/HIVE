@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
-import secrets
 import json
 import logging
 import time
@@ -25,10 +23,6 @@ from app.services import sage_openrouter
 
 logger = logging.getLogger("uvicorn.error.hive.openrouter")
 
-
-# Cache namespace is an opaque keyed identifier for already high-entropy
-# provider credentials, not a password hash. It is never retained or logged.
-_CACHE_NAMESPACE_KEY = secrets.token_bytes(32)
 
 RETRYABLE_STATUS_CODES = {400, 404, 408, 409, 425, 429, 500, 502, 503, 504}
 
@@ -85,10 +79,8 @@ class OpenRouterClient:
         )
 
     def _cache_key(self) -> str:
-        token = (self.settings.hive_openrouter_egress_token.get_secret_value()
-                 if self.settings.hive_openrouter_egress_enabled else self.settings.openrouter_api_key)
-        key_digest = hmac.digest(_CACHE_NAMESPACE_KEY, token.encode("utf-8"), "sha256").hex()
-        return f"{sage_openrouter.target(self.settings, 'models')}:{key_digest}"
+        namespace = self.settings.openrouter_cache_identity()
+        return f"{sage_openrouter.target(self.settings, 'models')}:{namespace}"
 
     @classmethod
     def _lock_for_cache_key(cls, cache_key: str) -> asyncio.Lock:

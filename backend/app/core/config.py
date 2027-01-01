@@ -1,9 +1,10 @@
 import re
+import secrets
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, unquote
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.governed_repositories import DEFAULT_GITHUB_SOURCES_JSON
@@ -286,6 +287,21 @@ class Settings(BaseSettings):
     openrouter_api_key: str = Field("", validation_alias=AliasChoices("OPENROUTER_API_KEY"))
     hive_openrouter_egress_enabled: bool = Field(False, validation_alias=AliasChoices("HIVE_OPENROUTER_EGRESS_ENABLED"))
     hive_openrouter_egress_token: SecretStr = Field(default_factory=lambda: SecretStr(""), validation_alias=AliasChoices("HIVE_OPENROUTER_EGRESS_CALLER_TOKEN"))
+
+    # The process-wide cached Settings object shares a random cache namespace
+    # across clients. Changing a credential rotates it without hashing that
+    # credential or exposing it in any cache key.
+    _openrouter_cache_lease: tuple[bool, SecretStr, str] | None = PrivateAttr(default=None)
+
+    def openrouter_cache_identity(self) -> str:
+        selected = self.hive_openrouter_egress_enabled
+        credential = (self.hive_openrouter_egress_token if selected
+                      else SecretStr(self.openrouter_api_key))
+        lease = self._openrouter_cache_lease
+        if lease is None or lease[0] != selected or lease[1] != credential:
+            lease = (selected, credential, secrets.token_hex(32))
+            self._openrouter_cache_lease = lease
+        return lease[2]
 
     @property
     def openrouter_transport_configured(self) -> bool:

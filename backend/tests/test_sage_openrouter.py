@@ -92,3 +92,20 @@ def test_selected_chat_and_stream_actual_transport(monkeypatch):
     assert any(e.get("event")=="token" and e.get("content")=="ok" for e in events)
     assert events[-1]["ok"] is True
     assert [v["stream"] for v in calls]==[False,True]
+
+
+def test_cache_namespace_is_shared_only_with_same_settings_and_rotates():
+    from pydantic import SecretStr
+
+    s = cfg()
+    first = OpenRouterClient(s)
+    second = OpenRouterClient(s)
+    previous = first._cache_key()
+    assert second._cache_key() == previous
+    assert "c" * 43 not in previous
+    assert OpenRouterClient(cfg())._cache_key() != previous
+    s.hive_openrouter_egress_token = SecretStr("d" * 43)
+    rotated = first._cache_key()
+    assert rotated != previous and second._cache_key() == rotated
+    assert "d" * 43 not in rotated
+    assert "_openrouter_cache_lease" not in s.model_dump()
