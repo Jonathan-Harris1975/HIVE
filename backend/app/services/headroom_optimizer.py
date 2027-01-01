@@ -62,6 +62,11 @@ class HeadroomOptimizer:
             return HeadroomOutcome(messages=original, skipped_reason="disabled")
         if exact_context:
             return HeadroomOutcome(messages=original, skipped_reason="exact_context")
+        # Exact third-party tokenizer/cache offline behavior is not proven.
+        # Keep local deterministic fallback and exact-context messages; never
+        # import the asset-fetching dependency in strict SAGE-only mode.
+        if self._settings.hive_sage_only_required:
+            return HeadroomOutcome(messages=original, skipped_reason="strict_sage_unverified_offline_assets")
 
         input_chars = sum(len(str(message.get("content", ""))) for message in original)
         if input_chars > self._settings.headroom_max_input_chars:
