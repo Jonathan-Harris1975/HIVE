@@ -7,7 +7,7 @@ httpx==0.29.0
 # Direct security pin: retain the audited fixes for CVE-2026-63374, CVE-2026-64847 and CVE-2026-63349.
 anyio==4.16.0
 pydantic-settings==2.16.4
-python-multipart==0.0.34
+python-multipart==0.0.37
 # Keep the HTTP transport above the audited 2026 advisory floor.
 urllib3==2.8.0
 boto3==1.44.22
