@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import re
 import zipfile
+from dataclasses import dataclass
 
 import httpx
 
@@ -36,7 +37,14 @@ def configured(settings) -> bool:
     }
 
 
-async def download(settings, repository: str, *, transport=None) -> bytes:
+@dataclass(frozen=True)
+class VerifiedGitHubArchive:
+    content: bytes
+    repository: str
+    revision: str
+
+
+async def download_verified(settings, repository: str, *, transport=None) -> VerifiedGitHubArchive:
     if not configured(settings) or not selected(settings):
         raise RuntimeError("SAGE GitHub archive identity is unavailable")
     if repository not in DEFAULT_GITHUB_SOURCES.values() or settings.repository_github_branch.strip() not in {"", "main"}:
@@ -72,4 +80,9 @@ async def download(settings, repository: str, *, transport=None) -> bytes:
                 raise ValueError("ZIP extraction bounds exceeded")
     except (zipfile.BadZipFile, OSError) as exc:
         raise ValueError("Invalid SAGE GitHub archive") from exc
-    return bytes(data)
+    return VerifiedGitHubArchive(bytes(data), repository, revision)
+
+
+async def download(settings, repository: str, *, transport=None) -> bytes:
+    """Compatibility bytes-only helper; ordinary refresh retains the receipt."""
+    return (await download_verified(settings, repository, transport=transport)).content
