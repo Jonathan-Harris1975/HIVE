@@ -53,6 +53,9 @@ class Fixture:
             return Reply(req.full_url, {"value": "fixture.token.signature"})
         assert req.full_url == OBSERVE
         assert req.get_header("Authorization") == "Bearer fixture.token.signature"
+        if isinstance(self.denied, tuple):
+            status, headers, raw = self.denied
+            raise HTTPError(req.full_url, status, "private-provider-error", headers, io.BytesIO(raw))
         if self.denied == "native":
             raise HTTPError(req.full_url, 503, "private-provider-error",
                             {"x-sage-hive-observation": "v1", "Content-Type": "application/json"},
@@ -92,6 +95,45 @@ class SageObservationTests(unittest.TestCase):
     def test_sage_projects_only_fixed_native_authorization_denial(self):
         f = Fixture(denied="native")
         with self.assertRaisesRegex(Held, "^sage-native-provider-http-403$"):
+            observe(ENV, f, now=NOW)
+        self.assertEqual(len(f.calls), 2)
+
+    def test_sage_projects_only_fixed_conflict_reasons(self):
+        headers = {"x-sage-hive-observation": "v1", "Content-Type": "application/json; charset=utf-8"}
+        for code in ("main_revision_unverified", "native_gate_unverified", "observation_epoch_changed"):
+            with self.subTest(code=code):
+                f = Fixture(denied=(409, headers, json.dumps({"ok": False, "code": code}).encode()))
+                with self.assertRaisesRegex(Held, "^sage-" + code.replace("_", "-") + "$"):
+                    observe(ENV, f, now=NOW)
+                self.assertEqual(len(f.calls), 2)
+
+    def test_sage_conflicts_never_project_foreign_or_unverified_detail(self):
+        headers = {"x-sage-hive-observation": "v1", "Content-Type": "application/json"}
+        valid = b'{"ok":false,"code":"main_revision_unverified"}'
+        for attrs, raw in [
+            ({}, valid),
+            ({**headers, "x-sage-hive-observation": "v2"}, valid),
+            ({**headers, "Content-Type": "application/json-foreign"}, valid),
+            (headers, b'{"ok":false,"code":"native_provider_http_403"}'),
+            (headers, b'{"ok":false,"code":"foreign_private_detail"}'),
+            (headers, b'{"ok":false,"code":"main_revision_unverified","private":"detail"}'),
+            (headers, b'{"ok":true,"code":"main_revision_unverified"}'),
+            (headers, b'{"ok":0,"code":"main_revision_unverified"}'),
+            (headers, b'{"ok":false,"code":["main_revision_unverified"]}'),
+            (headers, b'{"ok":false,"code":"main_revision_unverified","code":"main_revision_unverified"}'),
+            (headers, b'{"ok":false,"code":'),
+            (headers, valid + b" " * 257),
+        ]:
+            with self.subTest(headers=attrs, length=len(raw)):
+                f = Fixture(denied=(409, attrs, raw))
+                with self.assertRaisesRegex(Held, "^sage-http-409$"):
+                    observe(ENV, f, now=NOW)
+                self.assertEqual(len(f.calls), 2)
+
+    def test_sage_conflict_code_not_projected_for_native_provider_error(self):
+        headers = {"x-sage-hive-observation": "v1", "Content-Type": "application/json"}
+        f = Fixture(denied=(503, headers, b'{"ok":false,"code":"main_revision_unverified"}'))
+        with self.assertRaisesRegex(Held, "^sage-http-503$"):
             observe(ENV, f, now=NOW)
         self.assertEqual(len(f.calls), 2)
 
