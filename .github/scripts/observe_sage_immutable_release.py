@@ -74,15 +74,21 @@ def read_json(endpoint, bearer, opener, *, maximum=16384, timeout=15, stage="oid
                 raise Held(stage + "-response-limit")
             result = json.loads(raw, object_pairs_hook=unique_pairs)
     except urllib.error.HTTPError as exc:
-        # SAGE may project only the known native provider-auth denial. Never
-        # print upstream response data, and do not attempt another transport.
-        if (stage == "sage" and exc.code == 503 and exc.headers.get("x-sage-hive-observation") == "v1"
-                and exc.headers.get("Content-Type", "").lower().startswith("application/json")):
+        # Project only fixed status-specific SAGE diagnostics. Never print
+        # upstream response data or attempt another transport.
+        allowed = {
+            503: ("native_provider_http_401", "native_provider_http_403"),
+            409: ("main_revision_unverified", "native_gate_unverified", "observation_epoch_changed"),
+        }.get(exc.code, ())
+        content_type = exc.headers.get("Content-Type", "").lower() if exc.headers else ""
+        if (stage == "sage" and allowed and exc.headers and exc.headers.get("x-sage-hive-observation") == "v1"
+                and (content_type.startswith("application/json") if exc.code == 503
+                     else exc.geturl() == endpoint and content_type.split(";", 1)[0].strip() == "application/json")):
             try:
                 raw = exc.read(257)
                 reason = json.loads(raw, object_pairs_hook=unique_pairs) if len(raw) <= 256 else None
                 if (isinstance(reason, dict) and set(reason) == {"ok", "code"} and reason["ok"] is False
-                        and reason["code"] in ("native_provider_http_401", "native_provider_http_403")):
+                        and reason["code"] in allowed):
                     raise Held("sage-" + reason["code"].replace("_", "-")) from None
             except (OSError, ValueError, TypeError):
                 pass
