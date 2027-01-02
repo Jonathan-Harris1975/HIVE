@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from native_merge_receipt import verify_receipt
 
 PREFIX = "<!-- maintenance-classification-v1:"
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -159,6 +160,9 @@ def collect_operation_attribution(pr, read, event):
         event["attribution"] = {"mode": "unknown", "verified": False,
             "origin": origins[0]["mode"], "origin_verified": True, "evidence_url": origins[0].get("evidence_url"),
             "reason": "provider_result_and_complete_intervention_chain_required"}
+    native_attribution = verify_receipt(pr, event, read, comments)
+    if native_attribution is not None:
+        event["attribution"] = native_attribution
     event["event_id"] = digest({key: value for key, value in event.items() if key != "event_id"})
 
 

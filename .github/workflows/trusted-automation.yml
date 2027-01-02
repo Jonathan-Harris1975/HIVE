@@ -205,6 +205,7 @@ jobs:
           persist-credentials: false
 
       - name: Reconcile GitHub native auto-merge requests
+        id: direct_merge
         env:
           NATIVE_MERGE_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -215,3 +216,11 @@ jobs:
             exit 1
           fi
           python .github/scripts/native_auto_merge.py
+      - name: Retain direct routine merge receipt
+        if: ${{ steps.direct_merge.outputs.receipt_name != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.direct_merge.outputs.receipt_name }}
+          path: native-routine-merge.json
+          if-no-files-found: error
+          retention-days: 90

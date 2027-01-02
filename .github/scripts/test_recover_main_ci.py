@@ -280,6 +280,15 @@ class RecoverMainCITests(unittest.TestCase):
                 self.assertFalse(recovery.recover())
                 self.assertEqual(self.github.posts, [])
 
+    def test_skipped_only_automatic_downstream_is_explicitly_held_without_passive_direct_scope(self):
+        self.completed_inventory()
+        workflow = recovery.DOWNSTREAM_WORKFLOWS[REPO]
+        self.github.runs[workflow] = [run(workflow, event="workflow_run", conclusion="skipped")]
+        with patch("builtins.print") as log:
+            self.assertFalse(recovery.recover())
+        self.assertTrue(any("skipped-only downstream evidence missing" in str(call) for call in log.call_args_list))
+        self.assertEqual(self.github.posts, [])
+
     def test_missing_ci_completion_time_cannot_authorise_chain_reemission(self):
         self.completed_inventory()
         del self.github.runs["ci.yml"][0]["updated_at"]
