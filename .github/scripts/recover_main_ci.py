@@ -236,7 +236,14 @@ def missing_downstream(sha, inventory):
     latest = [max(rows, key=lambda row: row["id"]) for rows in inventory.values()]
     if any(row.get("status") != "completed" or row.get("conclusion") != "success" for row in latest):
         return False
-    if recorded_runs(workflow, sha, downstream=True):
+    downstream = recorded_runs(workflow, sha, downstream=True)
+    if downstream:
+        if not all(row.get("status") == "completed" and row.get("conclusion") == "skipped"
+                   and row.get("event") == "workflow_run" for row in downstream):
+            return False
+        # This controller has no passive direct verification allowlist.
+        # Preserve the existing hold; do not re-emit CI on skipped-only evidence.
+        print(f"Main {sha}: skipped-only downstream evidence missing; automatic recovery held")
         return False
     # Give the native workflow_run consumer time to appear. Existing schedules
     # reconcile later; no polling loop or fresh schedule is introduced.
