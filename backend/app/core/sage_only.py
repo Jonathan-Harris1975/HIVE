@@ -7,7 +7,7 @@ import re
 from app.core.config import Settings
 from app.services import sage_github_archive, sage_github_read, sage_koyeb, sage_openrouter
 from app.services import sage_semantic, sage_service_health, secure_cloudflare
-from app.services.tavily_public_search import released_key
+from app.services.tavily_public_search import typed_release_admissible
 from app.storage import sage_d1, sage_r2
 
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
@@ -50,7 +50,7 @@ def violations(s: Settings) -> tuple[str, ...]:
             and s.aims_private_mesh and s.rams_private_mesh and s.mast_monitor_mode in {"auto","r2","koyeb"},
             "ecosystem_private_named_health_and_policy")
     if s.hive_chat_tavily_enabled == "true":
-        require(s.hive_tavily_egress_enabled and released_key(s) is not None, "tavily_typed_free_role")
+        require(typed_release_admissible(s), "tavily_typed_free_role")
     if s.secure_cf_enabled:
         require(s.hive_secure_cf_sage_enabled and secure_cloudflare.configuration(s) == "ready",
                 "secure_cf_typed_free_role")

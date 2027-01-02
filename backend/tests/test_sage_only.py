@@ -1,10 +1,15 @@
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from app.core.config import Settings
+from app.api import public_web_search
+from app.core.config import Settings, get_settings
 from app.core.sage_only import violations
 from app.services.headroom_optimizer import HeadroomOptimizer
+from app.services.tavily_public_search import released_key
 
 
 def complete(**overrides):
@@ -47,6 +52,50 @@ def complete(**overrides):
 def test_exact_strict_application_mode(monkeypatch):
     monkeypatch.delenv("HIVE_PAID_AUTHORITY_ENABLED", raising=False)
     assert violations(complete()) == ()
+
+
+def expired_release():
+    return (datetime.now(timezone.utc) - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_expired_optional_tavily_does_not_block_strict_startup_or_call_provider(monkeypatch):
+    settings = complete(hive_chat_tavily_release_expires_at=expired_release())
+    assert violations(settings) == ()
+    assert released_key(settings) is None
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Expired search attempted provider transport")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", forbidden)
+    monkeypatch.setattr(public_web_search, "search_public_tavily", forbidden)
+    app = FastAPI()
+    app.include_router(public_web_search.router, prefix="/v1")
+    app.dependency_overrides[get_settings] = lambda: settings
+    client = TestClient(app, headers={"Authorization": f"Bearer {settings.admin_bearer_token}"})
+    assert client.get("/v1/chat/web-search/status").json() == {"available": False}
+    response = client.post("/v1/chat/web-search", json={"query": "Latest UK electricity production statistics"})
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "public_search_unavailable"}}
+
+
+@pytest.mark.parametrize("overrides,reason", [
+    ({"hive_tavily_egress_enabled": False}, "tavily_typed_free_role"),
+    ({"hive_tavily_egress_caller_token": ""}, "tavily_typed_free_role"),
+    ({"hive_tavily_egress_caller_token": "bad-token"}, "tavily_typed_free_role"),
+    ({"hive_tavily_egress_caller_token": "Z" * 43}, "tavily_typed_free_role"),
+    ({"hive_tavily_egress_caller_token": "k" * 43}, "distinct_sage_runtime_role_identities"),
+    ({"hive_chat_tavily_free_no_overages_key_limit_verified": "false"}, "tavily_typed_free_role"),
+    ({"hive_chat_tavily_api_key": "tvly-synthetic-never-deployed-key"}, "tavily_typed_free_role"),
+    ({"hive_chat_tavily_verified_key_sha256": "0" * 64}, "tavily_typed_free_role"),
+    ({"hive_chat_tavily_release_expires_at": ""}, "tavily_typed_free_role"),
+    ({"hive_chat_tavily_release_expires_at": "2026-12-70T00:00:00Z"}, "tavily_typed_free_role"),
+    ({"hive_chat_tavily_release_expires_at": "9999-12-31T00:00:00Z"}, "tavily_typed_free_role"),
+    ({"hive_r2_egress_enabled": False}, "r2_typed_roles"),
+])
+def test_expired_tavily_preserves_all_strict_startup_gates(overrides, reason):
+    settings = complete(**({"hive_chat_tavily_release_expires_at": expired_release()} | overrides))
+    assert reason in violations(settings)
+    assert released_key(settings) is None
 
 
 @pytest.mark.parametrize("overrides,expected", [

@@ -34,8 +34,8 @@ _MAX_BYTES = 65_536
 _MAX_RESULTS = 5
 
 
-def released_key(settings: Settings, *, now: datetime | None = None) -> str | None:
-    """Validate operator attestation, not an independent read of provider billing."""
+def _release(settings: Settings, *, now: datetime | None = None) -> tuple[str, str | None]:
+    """Classify the operator attestation, never return an expired caller key."""
     if (
         settings.app_env.lower() != "production"
         or settings.hive_chat_tavily_enabled != "true"
@@ -43,22 +43,22 @@ def released_key(settings: Settings, *, now: datetime | None = None) -> str | No
         or settings.admin_bearer_token == "change-me-local-only"
         or not settings.admin_bearer_token.strip()
     ):
-        return None
+        return "invalid", None
     key = settings.hive_chat_tavily_api_key.get_secret_value()
     expected = settings.hive_chat_tavily_verified_key_sha256.get_secret_value()
     expiry = settings.hive_chat_tavily_release_expires_at
     if not _EXPIRY.fullmatch(expiry):
-        return None
+        return "invalid", None
     if settings.hive_tavily_egress_enabled:
         caller = settings.hive_tavily_egress_caller_token.get_secret_value()
         if key or expected or not _CALLER.fullmatch(caller):
-            return None
+            return "invalid", None
     else:
         caller = key
         if not _KEY.fullmatch(key) or not _FINGERPRINT.fullmatch(expected):
-            return None
+            return "invalid", None
         if not secrets.compare_digest(hashlib.sha256(key.encode("ascii")).hexdigest(), expected):
-            return None
+            return "invalid", None
     if caller in {
         settings.admin_bearer_token, settings.aims_api_key, settings.rams_api_key,
         settings.openrouter_api_key, settings.hive_openrouter_egress_token.get_secret_value(), settings.github_token,
@@ -67,15 +67,27 @@ def released_key(settings: Settings, *, now: datetime | None = None) -> str | No
         settings.hive_r2_egress_read_token.get_secret_value(), settings.hive_r2_egress_write_token.get_secret_value(),
         settings.hive_github_egress_caller_token.get_secret_value(), settings.secure_cf_api_token.get_secret_value(),
     }:
-        return None
+        return "invalid", None
     try:
         expires = datetime.fromisoformat(expiry)
     except ValueError:
-        return None
+        return "invalid", None
     current = now if now is not None else datetime.now(UTC)
-    if not current < expires <= current + timedelta(days=31):
-        return None
-    return caller
+    if expires <= current:
+        return "expired", None
+    if expires > current + timedelta(days=31):
+        return "invalid", None
+    return "active", caller
+
+
+def typed_release_admissible(settings: Settings) -> bool:
+    """An expired optional SAGE authorization denies search, not core startup."""
+    return settings.hive_tavily_egress_enabled and _release(settings)[0] in {"active", "expired"}
+
+
+def released_key(settings: Settings, *, now: datetime | None = None) -> str | None:
+    """Validate operator attestation, not an independent read of provider billing."""
+    return _release(settings, now=now)[1]
 
 
 def _results(payload: dict[str, object], query: str) -> list[Result]:
