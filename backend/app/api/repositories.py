@@ -136,6 +136,7 @@ def _repository_memory_readiness(
             "ai_search_status": "not_ready",
             "latest_refresh_time": None,
             "source_fingerprint": None,
+            "source_commit_verified": False,
             "indexed_version": None,
             "last_pipeline_failure": None,
             "repair_required": True,
@@ -248,10 +249,16 @@ def _repository_memory_readiness(
             else None
         )
         latest_refresh_time = None
+        verified_source = False
         if isinstance(project_manifest, dict):
             identity = project_manifest.get("snapshot_identity")
             if isinstance(identity, dict):
                 latest_refresh_time = identity.get("refresh_timestamp")
+                verified_source = bool(record is not None and snapshot_current
+                    and getattr(record.manifest, "source_commit_verified", False) is True
+                    and not is_rehydrated(record)
+                    and identity.get("source_commit_verified") is True
+                    and identity.get("source_commit_sha") == record.manifest.source_commit_sha)
 
         memory_ready = profile_ready and snapshot_current
         repair_required = not (memory_ready and qa_current and council_current and intelligence_current)
@@ -269,6 +276,7 @@ def _repository_memory_readiness(
             "source_fingerprint": current_fingerprint or None,
             "indexed_version": getattr(record.manifest, "indexed_version", None) if record is not None else None,
             "source_commit_sha": getattr(record.manifest, "source_commit_sha", None) if record is not None else None,
+            "source_commit_verified": verified_source,
             "last_pipeline_failure": last_failure,
             "repair_required": repair_required,
             "memory_populated_fields": populated,
@@ -307,6 +315,7 @@ async def _ingest_repository_content(
     settings: Settings,
     *,
     expected_repository_id: str | None = None,
+    verified_source_sha: str | None = None,
 ) -> dict[str, Any]:
     """Register, durably persist and fully analyse one repository archive."""
     try:
@@ -316,6 +325,8 @@ async def _ingest_repository_content(
             source_filename=source_filename,
             max_files=settings.repository_max_files,
             max_uncompressed_bytes=settings.repository_max_uncompressed_bytes,
+            verified_source_sha=verified_source_sha,
+            expected_repository_id=expected_repository_id,
         )
     except RepositoryManagerError:
         raise
@@ -614,9 +625,11 @@ async def post_repository_refresh_all(
 ) -> dict[str, object]:
     """Start a full monthly refresh, or bootstrap only missing governed snapshots."""
 
-    async def ingest(content: bytes, filename: str, expected_id: str) -> dict[str, Any]:
+    async def ingest(content: bytes, filename: str, expected_id: str,
+                     verified_source_sha: str | None = None) -> dict[str, Any]:
         return await _ingest_repository_content(
-            content, filename, settings, expected_repository_id=expected_id
+            content, filename, settings, expected_repository_id=expected_id,
+            verified_source_sha=verified_source_sha,
         )
 
     try:

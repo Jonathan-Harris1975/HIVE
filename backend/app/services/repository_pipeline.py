@@ -72,6 +72,7 @@ def _seed_repository_memory(settings: Settings, manifest: RepositoryManifest) ->
                 "updated_at": manifest.updated_at,
                 "indexed_version": manifest.indexed_version,
                 "source_commit_sha": manifest.source_commit_sha,
+                "source_commit_verified": manifest.source_commit_verified,
                 "snapshot_identity": repository_snapshot_identity(manifest),
             },
             **build_repository_memory_profile(record),

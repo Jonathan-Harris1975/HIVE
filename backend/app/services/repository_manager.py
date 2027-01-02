@@ -145,6 +145,7 @@ class RepositoryManifest:
     updated_at: float
     indexed_version: int
     source_commit_sha: str | None = None
+    source_commit_verified: bool = False
 
     def public_payload(self) -> dict[str, object]:
         payload = asdict(self)
@@ -183,6 +184,7 @@ def repository_snapshot_identity(manifest: RepositoryManifest) -> dict[str, obje
         "indexed_version": manifest.indexed_version,
         "refresh_timestamp": datetime.fromtimestamp(manifest.updated_at, tz=UTC).isoformat(),
         "source_commit_sha": manifest.source_commit_sha,
+        "source_commit_verified": manifest.source_commit_verified,
     }
 
 
@@ -384,6 +386,15 @@ def _language_counts(workdir: Path) -> dict[str, int]:
     return counts
 
 
+def _require_verified_zip_revision(archive_path: Path, revision: str | None) -> None:
+    """Recheck trusted acquisition receipt against the exact archive bytes."""
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RepositoryManagerError("Verified GitHub archive revision is invalid")
+    with zipfile.ZipFile(archive_path) as archive:
+        if archive.comment != revision.encode("ascii"):
+            raise RepositoryManagerError("Verified GitHub archive revision mismatch")
+
+
 def register_repository(
     zip_bytes: bytes,
     *,
@@ -391,6 +402,8 @@ def register_repository(
     source_filename: str,
     max_files: int = 20_000,
     max_uncompressed_bytes: int = 512 * 1024 * 1024,
+    verified_source_sha: str | None = None,
+    expected_repository_id: str | None = None,
 ) -> RepositoryManifest:
     """Extract an uploaded repository ZIP and register it in the repository registry.
 
@@ -406,15 +419,17 @@ def register_repository(
         tmp_zip_path = Path(tmp_zip.name)
 
     try:
+        if verified_source_sha is not None:
+            _require_verified_zip_revision(tmp_zip_path, verified_source_sha)
         wrapper_name = _extract_repository_archive(
             tmp_zip_path,
             staging_dir,
             max_files=max_files,
             max_uncompressed_bytes=max_uncompressed_bytes,
         )
-    except (UnsafeZipError, zipfile.BadZipFile) as error:
+    except (UnsafeZipError, zipfile.BadZipFile, RepositoryManagerError) as error:
         shutil.rmtree(staging_dir, ignore_errors=True)
-        message = str(error) if isinstance(error, UnsafeZipError) else "Invalid ZIP archive"
+        message = str(error) if isinstance(error, (UnsafeZipError, RepositoryManagerError)) else "Invalid ZIP archive"
         raise RepositoryManagerError(message) from error
     finally:
         tmp_zip_path.unlink(missing_ok=True)
@@ -428,6 +443,12 @@ def register_repository(
     repository_id = repository_id_from_filename(identity_filename)
     commit_match = re.search(r"-([0-9a-f]{7,40})$", wrapper_name or "", flags=re.IGNORECASE)
     source_commit_sha = commit_match.group(1).lower() if commit_match else None
+    if verified_source_sha is not None:
+        if ((source_commit_sha is not None and not verified_source_sha.startswith(source_commit_sha))
+                or expected_repository_id != repository_id):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise RepositoryManagerError("Verified GitHub archive identity mismatch")
+        source_commit_sha = verified_source_sha
 
     files_index = _build_file_index(staging_dir)
     fingerprint = _fingerprint_from_index(files_index)
@@ -456,6 +477,7 @@ def register_repository(
         indexed_version=indexed_version,
         # An archive without commit provenance must not inherit an earlier archive's SHA.
         source_commit_sha=source_commit_sha,
+        source_commit_verified=verified_source_sha is not None,
     )
 
     workdir = root / repository_id
@@ -498,6 +520,8 @@ def restore_repository_snapshot(
     staging_dir = root / f".{manifest.repository_id}-{uuid.uuid4().hex}.restore"
     staging_dir.mkdir(parents=True, exist_ok=False)
     try:
+        if manifest.source_commit_verified:
+            _require_verified_zip_revision(archive_path, manifest.source_commit_sha)
         _extract_repository_archive(
             archive_path,
             staging_dir,
@@ -595,6 +619,7 @@ def reindex_repository(repository_id: str) -> RepositoryManifest:
         updated_at=now,
         indexed_version=version,
         source_commit_sha=record.manifest.source_commit_sha,
+        source_commit_verified=record.manifest.source_commit_verified and fingerprint == record.manifest.fingerprint,
     )
 
     with _REGISTRY_LOCK:
@@ -805,6 +830,9 @@ def rehydrate_registry_from_r2(settings: "Settings") -> int:  # noqa: F821 (forw
                 updated_at=float(data.get("updated_at", 0)),
                 indexed_version=int(data.get("indexed_version", 1)),
                 source_commit_sha=(str(data.get("source_commit_sha")) if data.get("source_commit_sha") else None),
+                source_commit_verified=(data.get("source_commit_verified") is True
+                    and isinstance(data.get("source_commit_sha"), str)
+                    and bool(re.fullmatch(r"[0-9a-f]{40}", data["source_commit_sha"]))),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(

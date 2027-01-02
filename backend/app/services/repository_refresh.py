@@ -8,7 +8,7 @@ import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
-from typing import Any, Awaitable, Callable, cast
+from typing import Any, Awaitable, Protocol, cast
 
 import httpx
 
@@ -31,7 +31,10 @@ _MAX_JOBS = 20
 _REQUIRED_GOVERNED_REPOSITORIES = GOVERNED_REPOSITORY_ID_SET
 
 
-IngestCallback = Callable[[bytes, str, str], Awaitable[dict[str, Any]]]
+class IngestCallback(Protocol):
+    def __call__(self, content: bytes, filename: str, expected_id: str,
+                 verified_source_sha: str | None = None) -> Awaitable[dict[str, Any]]: ...
+
 
 
 def _now_iso() -> str:
@@ -100,10 +103,10 @@ def refresh_configuration(settings: Settings) -> dict[str, object]:
     }
 
 
-async def download_github_archive(settings: Settings, github_slug: str) -> bytes:
+async def download_github_archive(settings: Settings, github_slug: str) -> bytes | sage_github_archive.VerifiedGitHubArchive:
     """Download one GitHub branch archive with bounded size and timeout."""
     if sage_github_archive.selected(settings):
-        return await sage_github_archive.download(settings, github_slug)
+        return await sage_github_archive.download_verified(settings, github_slug)
     if sage_github_read.selected(settings):
         raise RuntimeError("GitHub archive downloads require a separately accepted SAGE redirect contract.")
     if not _SOURCE_RE.fullmatch(github_slug):
@@ -279,9 +282,18 @@ async def _run_refresh_job(
             started = _now_iso()
             stage = "download"
             try:
-                content = await download_github_archive(settings, slug)
+                downloaded = await download_github_archive(settings, slug)
                 stage = "ingestion"
-                payload = await ingest(content, f"{repository_id}-main.zip", repository_id)
+                if sage_github_archive.selected(settings):
+                    if (not isinstance(downloaded, sage_github_archive.VerifiedGitHubArchive)
+                            or downloaded.repository != slug):
+                        raise ValueError("Verified SAGE archive receipt unavailable")
+                    payload = await ingest(downloaded.content, f"{repository_id}-main.zip", repository_id,
+                                           downloaded.revision)
+                else:
+                    if not isinstance(downloaded, bytes):
+                        raise ValueError("Unexpected unverified archive receipt")
+                    payload = await ingest(downloaded, f"{repository_id}-main.zip", repository_id)
                 raw_pipeline = payload.get("pipeline")
                 pipeline: dict[str, Any] = (
                     cast(dict[str, Any], raw_pipeline) if isinstance(raw_pipeline, dict) else {}
@@ -319,6 +331,7 @@ async def _run_refresh_job(
                         "current_fingerprint": payload.get("fingerprint"),
                         "indexed_version": payload.get("indexed_version"),
                         "source_commit_sha": payload.get("source_commit_sha"),
+                        "source_commit_verified": payload.get("source_commit_verified") is True,
                         "memory_status": "ready" if memory.get("ok") is True else "failed",
                         "qa_status": "ready" if qa.get("ok") is True else "failed",
                         "council_status": "ready" if council.get("ok") is True else "failed",
